@@ -646,6 +646,8 @@ sandbox:
   bash_output_max_chars: 20000
   read_file_output_max_chars: 50000
   ls_output_max_chars: 20000
+  # Files larger than this many bytes are rejected by read_file before loading. 0 disables the guard.
+  read_file_max_bytes: 5242880
 
 # Option 2: Container-based AIO Sandbox
 # Executes commands in isolated containers (Docker or Apple Container)
@@ -935,6 +937,10 @@ skill_evolution:
   enabled: true # Set to true to allow agent-managed writes under skills/custom
   moderation_model_name: null # Model for LLM-based security scanning (null = use default model)
   security_scan_concurrency: 3 # Max files scanned concurrently during skill upload (1-32)
+  security_rescan_enabled: true # Background loop rescans skills left in "unscanned" state
+  security_rescan_interval_seconds: 300 # Minimum seconds between two rescan batches
+  security_rescan_batch_size: 5 # Max unscanned skills processed per batch
+  security_rescan_concurrency: 1 # Max skills scanned concurrently per batch
 
 # ============================================================================
 # Checkpointer Configuration (DEPRECATED — use `database` instead)
@@ -1005,8 +1011,8 @@ skill_evolution:
 #   backend: postgres
 #   postgres_url: $DATABASE_URL
 database:
-  backend: postgres
-  postgres_url: $DATABASE_URL
+  backend: sqlite
+  # postgres_url: $DATABASE_URL
 
 # ============================================================================
 # Run Events Configuration
@@ -1206,3 +1212,27 @@ connectors:
       max_rows: 10000
       statement_timeout_ms: 30000
       require_limit: true
+  # Oversized connector results are spilled to workspace/connector_results/.
+  result_inline_max_chars: 50000
+  result_preview_rows: 5
+  result_spill_retention_hours: 24
+
+# ============================================================================
+# Outbound LLM Request Budget
+# ============================================================================
+# Trims the longest tool results in the current model request only; conversation
+# state and checkpoints are not modified.
+request_budget:
+  enabled: true
+  max_request_chars: 800000
+  keep_head_chars: 2000
+  keep_tail_chars: 2000
+
+# ============================================================================
+# '@' Referenced Files
+# ============================================================================
+# Byte counts are integers: 4194304 = 4 MiB, 52428800 = 50 MiB.
+referenced_files:
+  inline_max_bytes: 4194304
+  max_copy_bytes: 52428800
+  copy_retention_hours: 24
