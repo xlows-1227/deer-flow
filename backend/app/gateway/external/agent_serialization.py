@@ -338,16 +338,48 @@ def serialize_agent_run(row: Any, *, conversation_id: str) -> dict[str, Any]:
     return _finish(payload)
 
 
-def sanitize_stream_payload(value: Any) -> Any:
-    """Keep only public message content/status fields in SSE payloads."""
+def _flatten_stream_content_for_public(content: list[Any]) -> str:
+    """Flatten Anthropic-style content blocks into plain text.
+
+    Keeps blocks that carry a ``text`` string (including the non-standard
+    ``{"type": "thinking", "text": ...}`` shape used by some
+    Anthropic-compatible gateways) and drops thinking-only blocks together
+    with their ``signature``.
+    """
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+            continue
+        if isinstance(block, dict):
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts)
+
+
+def sanitize_stream_payload(value: Any, *, event: str | None = None) -> Any:
+    """Keep only public message content/status fields in SSE payloads.
+
+    ``event`` enables mode-specific normalisation: ``messages`` events flatten
+    Anthropic-style content blocks into plain text deltas, while other events
+    (e.g. ``values``) keep their original structure.
+    """
     if value is None or isinstance(value, (str, int, float, bool, datetime, date)):
         return value.isoformat() if isinstance(value, (datetime, date)) else value
     if isinstance(value, (list, tuple)):
         result = []
         for item in value:
-            cleaned = sanitize_stream_payload(item)
-            # If item had a content field that was cleaned to empty string, filter it
-            if isinstance(cleaned, dict) and "content" in cleaned and cleaned["content"] == "":
+            cleaned = sanitize_stream_payload(item, event=event)
+            # If item had a content field that was cleaned to empty string, filter it.
+            # Keep `messages` events intact: an empty content delta still marks a
+            # message boundary for stream consumers.
+            if (
+                event != "messages"
+                and isinstance(cleaned, dict)
+                and "content" in cleaned
+                and cleaned["content"] == ""
+            ):
                 # Skip items where content was fully cleaned (e.g., tool call markers only)
                 continue
             result.append(cleaned)
@@ -370,7 +402,13 @@ def sanitize_stream_payload(value: Any) -> Any:
     for key, item in value.items():
         if str(key) not in allowed:
             continue
-        cleaned_item = sanitize_stream_payload(item)
+        if str(key) == "content" and isinstance(item, list) and event == "messages":
+            # Flatten raw blocks before the allowlist strips their `text` field.
+            sanitized["content"] = _clean_content_for_public(
+                _flatten_stream_content_for_public(item)
+            )
+            continue
+        cleaned_item = sanitize_stream_payload(item, event=event)
         if str(key) == "content" and isinstance(cleaned_item, str):
             cleaned_item = _clean_content_for_public(cleaned_item)
         elif str(key) == "content" and isinstance(cleaned_item, list):

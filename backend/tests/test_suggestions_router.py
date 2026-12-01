@@ -45,7 +45,11 @@ def test_generate_suggestions_parses_and_limits(monkeypatch):
     )
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(return_value=MagicMock(content='```json\n["Q1", "Q2", "Q3", "Q4"]\n```'))
-    monkeypatch.setattr(suggestions, "create_chat_model", lambda **kwargs: fake_model)
+    # The router resolves the model through the factory cache at call time.
+    monkeypatch.setattr(
+        "deerflow.models.factory.get_cached_chat_model",
+        lambda name=None, thinking_enabled=False, app_config=None, **kwargs: fake_model,
+    )
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
@@ -67,7 +71,11 @@ def test_generate_suggestions_parses_list_block_content(monkeypatch):
     )
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=[{"type": "text", "text": '```json\n["Q1", "Q2"]\n```'}]))
-    monkeypatch.setattr(suggestions, "create_chat_model", lambda **kwargs: fake_model)
+    # The router resolves the model through the factory cache at call time.
+    monkeypatch.setattr(
+        "deerflow.models.factory.get_cached_chat_model",
+        lambda name=None, thinking_enabled=False, app_config=None, **kwargs: fake_model,
+    )
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
@@ -89,7 +97,11 @@ def test_generate_suggestions_parses_output_text_block_content(monkeypatch):
     )
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=[{"type": "output_text", "text": '```json\n["Q1", "Q2"]\n```'}]))
-    monkeypatch.setattr(suggestions, "create_chat_model", lambda **kwargs: fake_model)
+    # The router resolves the model through the factory cache at call time.
+    monkeypatch.setattr(
+        "deerflow.models.factory.get_cached_chat_model",
+        lambda name=None, thinking_enabled=False, app_config=None, **kwargs: fake_model,
+    )
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
@@ -108,10 +120,46 @@ def test_generate_suggestions_returns_empty_on_model_error(monkeypatch):
     )
     fake_model = MagicMock()
     fake_model.ainvoke = AsyncMock(side_effect=RuntimeError("boom"))
-    monkeypatch.setattr(suggestions, "create_chat_model", lambda **kwargs: fake_model)
+    # The router resolves the model through the factory cache at call time.
+    monkeypatch.setattr(
+        "deerflow.models.factory.get_cached_chat_model",
+        lambda name=None, thinking_enabled=False, app_config=None, **kwargs: fake_model,
+    )
 
     # Bypass the require_permission decorator (which needs request +
     # thread_store) — these tests cover the parsing logic.
     result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace()))
 
     assert result.suggestions == []
+
+
+def test_generate_suggestions_parses_nonstandard_thinking_block_content(monkeypatch):
+    # Qwen MaaS (Anthropic-compatible) returns the answer inside a
+    # non-standard block: {"type": "thinking", "thinking": null, "text": ...}.
+    req = suggestions.SuggestionsRequest(
+        messages=[
+            suggestions.SuggestionMessage(role="user", content="Hi"),
+            suggestions.SuggestionMessage(role="assistant", content="Hello"),
+        ],
+        n=2,
+        model_name=None,
+    )
+    fake_model = MagicMock()
+    fake_model.ainvoke = AsyncMock(
+        return_value=MagicMock(
+            content=[{"type": "thinking", "thinking": None, "text": '["Q1", "Q2"]'}]
+        )
+    )
+    # The router resolves the model through the factory cache at call time.
+    monkeypatch.setattr(
+        "deerflow.models.factory.get_cached_chat_model",
+        lambda name=None, thinking_enabled=False, app_config=None, **kwargs: fake_model,
+    )
+
+    # Bypass the require_permission decorator (which needs request +
+    # thread_store) — these tests cover the parsing logic.
+    result = asyncio.run(suggestions.generate_suggestions.__wrapped__("t1", req, request=None, config=SimpleNamespace()))
+
+    assert result.suggestions == ["Q1", "Q2"]
+    fake_model.ainvoke.assert_awaited_once()
+    assert fake_model.ainvoke.await_args.kwargs["config"] == {"run_name": "suggest_agent"}

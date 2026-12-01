@@ -1046,7 +1046,7 @@ async def _public_sse_consumer(
             if entry.event == "metadata":
                 data = {"run_id": record.run_id, "conversation_id": conversation_id}
             else:
-                data = sanitize_stream_payload(entry.data)
+                data = sanitize_stream_payload(entry.data, event=entry.event)
             yield format_sse(entry.event, data, event_id=entry.id or None)
     finally:
         if record.status in (RunStatus.pending, RunStatus.running):

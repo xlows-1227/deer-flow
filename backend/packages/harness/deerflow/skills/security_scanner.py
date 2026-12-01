@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
@@ -22,6 +23,13 @@ logger = logging.getLogger(__name__)
 
 
 SECURITY_SCAN_MODEL_TIMEOUT_SECONDS = 10
+
+# Where the model used for a scan came from.  Persisted in the security report
+# so an "unscanned" skill can be explained without reading server logs.
+SCAN_MODEL_SOURCE_CREATOR = "creator"
+SCAN_MODEL_SOURCE_SYSTEM = "system"
+SCAN_MODEL_SOURCE_SYSTEM_FALLBACK = "system_fallback"
+SCAN_MODEL_SOURCE_UNAVAILABLE = "unavailable"
 
 
 @dataclass(slots=True)
@@ -140,6 +148,31 @@ def _extract_json_object(raw: str) -> dict | None:
     return None
 
 
+def _response_content_text(response: Any) -> str:
+    """Extract the answer text from a chat-model response.
+
+    Anthropic-protocol providers can put the answer inside a list of content
+    blocks (for example a Qwen ``thinking`` block whose answer lives in its
+    ``text`` field), so ``str(response.content)`` would return the Python repr
+    of the block list and the JSON verdict could never be parsed.
+    """
+    content = getattr(response, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                text = block.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        if parts:
+            return "\n".join(parts)
+    return str(content or "")
+
+
 def _create_scan_model_with_limits(name: str | None, config: AppConfig) -> BaseChatModel:
     """Instantiate a scan model with retries disabled and a short timeout.
 
@@ -187,6 +220,46 @@ def create_scan_model(app_config: AppConfig | None = None, model_name: str | Non
             f"Security scan model '{label}' is unavailable: {exc}",
             model_name=requested,
         ) from exc
+
+
+def get_effective_scan_model_name(app_config: AppConfig, model_name: str | None = None) -> str | None:
+    """Return the model name :func:`create_scan_model` would actually use."""
+    requested = (model_name or "").strip() or None
+    if requested is None:
+        requested = getattr(getattr(app_config, "skill_evolution", None), "moderation_model_name", None)
+        requested = (requested or "").strip() or None
+    if requested is not None:
+        return requested
+    models = getattr(app_config, "models", None) or ()
+    return models[0].name if models else None
+
+
+async def resolve_creator_scan_model(user_id: str | None, app_config: AppConfig) -> tuple[str | None, str, bool]:
+    """Pick the uploader/creator's own model for a security scan.
+
+    Returns ``(model_name, source, allow_system_fallback)``.  The newest enabled
+    custom model wins.  When the user has no custom model (or the lookup fails)
+    the caller keeps the configured system scan model.
+    """
+    from deerflow.runtime.user_context import DEFAULT_USER_ID
+
+    if not user_id or user_id == DEFAULT_USER_ID:
+        return None, SCAN_MODEL_SOURCE_SYSTEM, False
+    try:
+        from deerflow.config.effective_config import load_user_model_configs
+
+        user_models = await load_user_model_configs(user_id)
+    except Exception:  # noqa: BLE001 - a scan must never fail because of model discovery
+        logger.warning("Unable to load custom models for user %s; using the system scan model", user_id, exc_info=True)
+        return None, SCAN_MODEL_SOURCE_SYSTEM, False
+    get_model_config = getattr(app_config, "get_model_config", None)
+    if get_model_config is None:
+        return None, SCAN_MODEL_SOURCE_SYSTEM, False
+    for user_model in user_models:
+        # ``list_model_configs`` returns enabled models newest-first.
+        if get_model_config(user_model.name) is not None:
+            return user_model.name, SCAN_MODEL_SOURCE_CREATOR, True
+    return None, SCAN_MODEL_SOURCE_SYSTEM, False
 
 
 def get_scan_concurrency(app_config: AppConfig | None = None) -> int:
@@ -240,7 +313,7 @@ async def scan_skill_content(
             config={"run_name": "security_agent"},
         )
         model_responded = True
-        raw = str(getattr(response, "content", "") or "")
+        raw = _response_content_text(response)
         parsed = _extract_json_object(raw)
         if parsed:
             verdict = _parse_verdict(parsed, content=content)

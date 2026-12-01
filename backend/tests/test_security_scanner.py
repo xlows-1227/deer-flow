@@ -3,7 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from deerflow.skills.security_scanner import _extract_json_object, scan_skill_content
+from deerflow.skills import installer
+from deerflow.skills.security_report import STATUS_PASSED
+from deerflow.skills.security_scanner import (
+    _extract_json_object,
+    get_effective_scan_model_name,
+    resolve_creator_scan_model,
+    scan_skill_content,
+)
 
 
 def _make_env(monkeypatch, response_content):
@@ -170,6 +177,132 @@ async def test_scan_handles_prose_wrapped_json(monkeypatch):
     assert result.decision == "allow"
 
 
+# --- creator-model resolution / fallback ---
+
+
+def _config_with_models(names=("system-model",), moderation=None):
+    models = [SimpleNamespace(name=name) for name in names]
+    return SimpleNamespace(
+        models=models,
+        skill_evolution=SimpleNamespace(moderation_model_name=moderation),
+        get_model_config=lambda name: next((model for model in models if model.name == name), None),
+    )
+
+
+def test_effective_scan_model_name_prefers_moderation_then_first_model():
+    assert get_effective_scan_model_name(_config_with_models(("system-model",), moderation="mod")) == "mod"
+    assert get_effective_scan_model_name(_config_with_models(("system-model",))) == "system-model"
+
+
+@pytest.mark.anyio
+async def test_resolve_creator_scan_model_prefers_newest_custom_model(monkeypatch):
+    config = _config_with_models(("system-model", "newest", "older"))
+
+    async def _load(user_id: str):
+        return [SimpleNamespace(name="newest"), SimpleNamespace(name="older")]
+
+    monkeypatch.setattr("deerflow.config.effective_config.load_user_model_configs", _load)
+
+    assert await resolve_creator_scan_model("user-1", config) == ("newest", "creator", True)
+
+
+@pytest.mark.anyio
+async def test_resolve_creator_scan_model_uses_system_without_custom_models(monkeypatch):
+    config = _config_with_models(("system-model",))
+
+    async def _load(user_id: str):
+        return []
+
+    monkeypatch.setattr("deerflow.config.effective_config.load_user_model_configs", _load)
+
+    assert await resolve_creator_scan_model("user-1", config) == (None, "system", False)
+    assert await resolve_creator_scan_model("default", config) == (None, "system", False)
+
+
+@pytest.mark.anyio
+async def test_resolve_creator_scan_model_skips_models_missing_from_config(monkeypatch):
+    config = _config_with_models(("system-model",))
+
+    async def _load(user_id: str):
+        return [SimpleNamespace(name="stale-model")]
+
+    monkeypatch.setattr("deerflow.config.effective_config.load_user_model_configs", _load)
+
+    assert await resolve_creator_scan_model("user-1", config) == (None, "system", False)
+
+
+def test_build_scan_model_falls_back_to_system_when_creator_unavailable(monkeypatch):
+    config = _config_with_models(("system-model",))
+    calls: list[str | None] = []
+
+    def _create(app_config=None, model_name=None):
+        calls.append(model_name)
+        if model_name:
+            raise installer.SkillScanModelError("quota", model_name=model_name)
+        return object()
+
+    monkeypatch.setattr(installer, "create_scan_model", _create)
+
+    model, source = installer._build_scan_model(config, "my-model", "demo", allow_system_fallback=True)
+
+    assert model is not None
+    assert source == "system_fallback"
+    assert calls == ["my-model", None]
+
+
+def test_build_scan_model_degrades_when_creator_unavailable_without_fallback(monkeypatch):
+    config = _config_with_models(("system-model",))
+    calls: list[str | None] = []
+
+    def _create(app_config=None, model_name=None):
+        calls.append(model_name)
+        raise installer.SkillScanModelError("quota", model_name=model_name)
+
+    monkeypatch.setattr(installer, "create_scan_model", _create)
+
+    model, source = installer._build_scan_model(config, "my-model", "demo", allow_system_fallback=False)
+
+    assert model is None
+    assert source == "unavailable"
+    assert calls == ["my-model"]
+
+
+@pytest.mark.anyio
+async def test_screen_archive_retries_with_system_model_after_call_failure(tmp_path, monkeypatch):
+    skill_dir = tmp_path / "demo-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\ndescription: demo\n---\n", encoding="utf-8")
+    config = _config_with_models(("system-model",))
+    calls: list[str | None] = []
+
+    class _FailingModel:
+        async def ainvoke(self, *args, **kwargs):
+            raise RuntimeError("429 quota exceeded")
+
+    class _AllowingModel:
+        async def ainvoke(self, *args, **kwargs):
+            return SimpleNamespace(content='{"decision":"allow","reason":"ok"}')
+
+    def _create(app_config=None, model_name=None):
+        calls.append(model_name)
+        return _FailingModel() if model_name else _AllowingModel()
+
+    monkeypatch.setattr(installer, "create_scan_model", _create)
+
+    outcome = await installer._screen_skill_archive_contents(
+        skill_dir,
+        "demo-skill",
+        model_name="my-model",
+        app_config=config,
+        allow_system_fallback=True,
+    )
+
+    assert outcome.status == STATUS_PASSED
+    assert outcome.scan_model == "system-model"
+    assert outcome.scan_model_source == "system_fallback"
+    assert calls == ["my-model", None]
+
+
 @pytest.mark.anyio
 async def test_scan_distinguishes_unparseable_from_unavailable(monkeypatch):
     _make_env(monkeypatch, "I can't decide, this is just prose without any JSON at all.")
@@ -184,6 +317,43 @@ async def test_scan_distinguishes_unparseable_executable(monkeypatch):
     _make_env(monkeypatch, "no json here")
     result = await scan_skill_content(SKILL_CONTENT, executable=True)
     # Advisory only: unparseable output never blocks, even for executables.
+    assert result.decision == "warn"
+    assert result.skipped is True
+    assert "unparseable" in result.reason
+
+
+@pytest.mark.anyio
+async def test_scan_parses_qwen_thinking_block_content(monkeypatch):
+    # Anthropic-protocol Qwen deployments return the answer inside a
+    # non-standard "thinking" block: {"type": "thinking", "thinking": null, "text": ANSWER}.
+    _make_env(
+        monkeypatch,
+        [{"type": "thinking", "thinking": None, "text": '{"decision":"allow","reason":"clean"}', "index": 0}],
+    )
+    result = await scan_skill_content(SKILL_CONTENT, executable=False)
+    assert result.decision == "allow"
+    assert result.reason == "clean"
+
+
+@pytest.mark.anyio
+async def test_scan_parses_anthropic_text_blocks(monkeypatch):
+    _make_env(
+        monkeypatch,
+        [
+            {"type": "text", "text": '{"decision":"block",', "index": 0},
+            {"type": "text", "text": '"category":"exfiltration","line":2,"reason":"curl secret"}', "index": 1},
+        ],
+    )
+    result = await scan_skill_content(SKILL_CONTENT, executable=False)
+    assert result.decision == "block"
+    assert result.category == "exfiltration"
+    assert result.line == 2
+
+
+@pytest.mark.anyio
+async def test_scan_warns_when_block_content_has_no_text(monkeypatch):
+    _make_env(monkeypatch, [{"type": "tool_use", "input": {"a": 1}}])
+    result = await scan_skill_content(SKILL_CONTENT, executable=False)
     assert result.decision == "warn"
     assert result.skipped is True
     assert "unparseable" in result.reason

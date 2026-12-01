@@ -178,11 +178,16 @@ class SkillStorage(ABC):
         archive_path: str | Path,
         *,
         model_name: str | None = None,
+        app_config: object | None = None,
+        allow_system_fallback: bool = False,
     ) -> dict:
         """Async install of a skill from a ``.skill`` ZIP archive.
 
         ``model_name`` optionally overrides the model used for the security
-        scan. ``None`` keeps the configured/default scan model.
+        scan. ``None`` keeps the configured/default scan model.  When it is the
+        creator's model and ``allow_system_fallback`` is true, a broken model
+        degrades to the system scan model instead of leaving the skill
+        unscanned.
 
         Origin: ``deerflow.skills.installer.ainstall_skill_from_archive``.
         """
@@ -192,6 +197,8 @@ class SkillStorage(ABC):
         archive_path: str | Path,
         *,
         model_name: str | None = None,
+        app_config: object | None = None,
+        allow_system_fallback: bool = False,
     ) -> dict:
         """Sync wrapper — delegates to :meth:`ainstall_skill_from_archive`."""
         from deerflow.skills.installer import _run_async_install
@@ -200,6 +207,8 @@ class SkillStorage(ABC):
             self.ainstall_skill_from_archive(
                 archive_path,
                 model_name=model_name,
+                app_config=app_config,
+                allow_system_fallback=allow_system_fallback,
             )
         )
 

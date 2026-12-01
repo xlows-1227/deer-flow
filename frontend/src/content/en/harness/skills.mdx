@@ -141,6 +141,7 @@ DeerFlow includes an optional **skill evolution** feature that allows the agent 
 skill_evolution:
   enabled: false # Set to true to allow agent-managed skill creation
   moderation_model_name: null # Model for security scanning (null = use default)
+  security_rescan_max_attempts: 6 # Max background scans per skill before it leaves the queue
 ```
 
 <Callout type="warning">

@@ -78,6 +78,8 @@ def write_security_report(
     status: str = STATUS_PASSED,
     reason: str | None = None,
     reason_code: str | None = None,
+    scan_model: str | None = None,
+    scan_model_source: str | None = None,
 ) -> dict:
     now = datetime.now(UTC).isoformat()
     report = {
@@ -90,6 +92,9 @@ def write_security_report(
         "checked_at": now,
         "warnings": warnings,
         "dismissals": [],
+        "scan_model": scan_model,
+        "scan_model_source": scan_model_source,
+        "scan_attempts": 0,
     }
     _write_report_file(skill_dir, report)
     return report
@@ -146,6 +151,9 @@ def record_scan_result(
     warnings: list[dict],
     content_hash: str | None = None,
     reason_code: str | None = None,
+    scan_model: str | None = None,
+    scan_model_source: str | None = None,
+    scan_attempts: int | None = None,
 ) -> dict:
     """Merge a (re)scan result into the report, preserving existing dismissals."""
     report = read_security_report(skill_dir) or {
@@ -163,6 +171,9 @@ def record_scan_result(
             "scanned_at": now,
             "checked_at": now,
             "warnings": warnings,
+            "scan_model": scan_model,
+            "scan_model_source": scan_model_source,
+            "scan_attempts": int(scan_attempts or 0),
         }
     )
     report.setdefault("dismissals", [])
@@ -172,13 +183,20 @@ def record_scan_result(
 
 def mark_skill_unscanned(skill_dir: Path, *, reason: str = "content changed; pending background rescan") -> dict:
     """Reset a skill to ``unscanned`` after an edit (no model call here)."""
-    return update_security_status(
+    report = update_security_status(
         skill_dir,
         status=STATUS_UNSCANNED,
         reason=reason,
         content_hash=compute_content_hash(skill_dir),
         warnings=[],
     )
+    # New content gets a fresh scan budget, otherwise a skill edited after a
+    # failed scan would immediately be evicted from the rescan queue.
+    report["scan_attempts"] = 0
+    report["scan_model"] = None
+    report["scan_model_source"] = None
+    _write_report_file(skill_dir, report)
+    return report
 
 
 def effective_reason_code(report: dict | None) -> str | None:
@@ -224,6 +242,9 @@ def read_security_status(skill_dir: Path) -> dict:
         "reason_code": effective_reason_code(report),
         "checked_at": report.get("checked_at") or report.get("scanned_at"),
         "override": override,
+        "scan_model": report.get("scan_model"),
+        "scan_model_source": report.get("scan_model_source"),
+        "scan_attempts": int(report.get("scan_attempts") or 0),
     }
 
 

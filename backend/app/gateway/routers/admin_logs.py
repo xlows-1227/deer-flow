@@ -11,6 +11,8 @@ bounded even when the log file has grown large. Requires an admin session.
 from __future__ import annotations
 
 import logging
+import os
+import sys
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -51,6 +53,68 @@ async def _require_admin_user(
     return user
 
 
+def _resolve_log_path(source: str) -> tuple[str, Path]:
+    normalized = source.strip().lower()
+    if normalized not in _LOG_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid log source '{source}'. Expected one of: {', '.join(sorted(_LOG_FILES))}",
+        )
+    return normalized, project_root() / "logs" / _LOG_FILES[normalized]
+
+
+def _truncate_log_file(log_path: Path) -> None:
+    """Truncate ``log_path`` in place so running writers keep the same file.
+
+    Logs here are produced by shell redirection (``cmd > logs/gateway.log``),
+    i.e. the writer holds a non-append fd whose offset does not track the file
+    size. Truncating from the outside would make its next write land at the old
+    offset and leave a NUL-filled gap. When the gateway process itself owns the
+    fd (stdout/stderr of gateway.log), reset the shared offset to 0 so logging
+    resumes cleanly. Other writers (Next.js for frontend.log) cannot be
+    realigned from here; readers skip the leading NUL padding instead.
+
+    On Windows the shell redirect holds the file with a read-only share mode,
+    so reopening it with ``open("r+b")`` fails with PermissionError. Try the
+    fd realignment first and only fall back to reopening the path.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    try:
+        target = log_path.stat()
+    except OSError:
+        target = None
+    if target is not None:
+        realigned = False
+        for fd in (1, 2):
+            try:
+                stat = os.fstat(fd)
+            except OSError:
+                continue
+            if stat.st_dev != target.st_dev or stat.st_ino != target.st_ino:
+                continue
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                # Re-truncate after the seek to drop anything written in between.
+                os.ftruncate(fd, 0)
+            except OSError:
+                continue
+            realigned = True
+        if realigned:
+            return
+
+    try:
+        with log_path.open("r+b") as handle:
+            handle.truncate(0)
+    except OSError as exc:
+        logger.warning("Failed to truncate log file %s: %s", log_path, exc, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Failed to clear log: {exc}") from exc
+
+
 @router.get(
     "",
     response_model=LogViewResponse,
@@ -66,14 +130,7 @@ async def get_log(
     source: str = "backend",
     admin: User = Depends(_require_admin_user),
 ) -> LogViewResponse:
-    normalized = source.strip().lower()
-    if normalized not in _LOG_FILES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid log source '{source}'. Expected one of: {', '.join(sorted(_LOG_FILES))}",
-        )
-    log_file_name = _LOG_FILES[normalized]
-    log_path = project_root() / "logs" / log_file_name
+    normalized, log_path = _resolve_log_path(source)
     if not log_path.exists():
         # File not found is not a 500 — return an empty payload so the UI
         # can render "no logs yet" instead of an error.
@@ -98,7 +155,7 @@ async def get_log(
                     raw = raw[first_nl + 1 :]
             else:
                 raw = f.read()
-        content = raw.decode("utf-8", errors="replace")
+        content = raw.lstrip(b"\x00").decode("utf-8", errors="replace")
     except OSError as exc:
         logger.warning("Failed to read log file %s: %s", log_path, exc, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Failed to read log: {exc}") from exc
@@ -108,4 +165,30 @@ async def get_log(
         truncated=truncated,
         size=size,
         content=content,
+    )
+
+
+@router.post(
+    "/clear",
+    response_model=LogViewResponse,
+    summary="Clear Server Log (admin)",
+    description=(
+        "Truncate a server log file in place and return an empty payload. The "
+        "file keeps its inode, so processes already writing to it keep "
+        "working. Admin only."
+    ),
+)
+async def clear_log(
+    source: str = "backend",
+    admin: User = Depends(_require_admin_user),
+) -> LogViewResponse:
+    normalized, log_path = _resolve_log_path(source)
+    if log_path.exists():
+        _truncate_log_file(log_path)
+    return LogViewResponse(
+        source=normalized,
+        path=str(log_path),
+        truncated=False,
+        size=0,
+        content="",
     )

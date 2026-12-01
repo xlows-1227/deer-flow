@@ -3,12 +3,15 @@ import { expect, test } from "vitest";
 
 import { extractMessageChoiceOptions } from "@/core/messages/choice-options";
 import {
+  extractContentFromMessage,
+  extractReasoningContentFromMessage,
   getAssistantTurnCopyData,
   getAssistantTurnUsageMessages,
   getMessageGroupRenderKey,
   getMessageGroups,
   getMessageRenderKey,
   getStreamingMessageLookup,
+  hasRenderableText,
   isAssistantMessageGroupStreaming,
   repairDynamicContextUserMessageOrder,
   stripInternalMarkers,
@@ -741,4 +744,115 @@ test("hides view_image middleware context messages from the chat UI", () => {
       } as Message,
     ]).map((group) => group.type),
   ).toEqual(["assistant"]);
+});
+
+test("keeps a plain text answer in the assistant group", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "hi" },
+    { id: "ai-1", type: "ai", content: "hello" },
+  ] as Message[];
+
+  expect(hasRenderableText(messages[1]!)).toBe(true);
+  expect(getMessageGroups(messages).map((group) => group.type)).toEqual([
+    "human",
+    "assistant",
+  ]);
+});
+
+test("renders an Anthropic thinking + text answer as assistant content", () => {
+  const message = {
+    id: "ai-1",
+    type: "ai",
+    content: [
+      { type: "thinking", thinking: "internal reasoning", signature: "sig" },
+      { type: "text", text: "the answer" },
+    ],
+  } as Message;
+
+  expect(hasRenderableText(message)).toBe(true);
+  expect(extractContentFromMessage(message)).toBe("the answer");
+  expect(extractReasoningContentFromMessage(message)).toBe("internal reasoning");
+  expect(
+    getMessageGroups([
+      { id: "human-1", type: "human", content: "q" },
+      message,
+    ]).map((group) => group.type),
+  ).toEqual(["human", "assistant"]);
+});
+
+test("renders a gateway thinking block that carries text as assistant content", () => {
+  const message = {
+    id: "ai-1",
+    type: "ai",
+    content: [
+      {
+        type: "thinking",
+        text: "the answer from a Qwen-style gateway",
+        signature: "sig",
+      },
+    ],
+  } as unknown as Message;
+
+  expect(hasRenderableText(message)).toBe(true);
+  expect(extractContentFromMessage(message)).toBe(
+    "the answer from a Qwen-style gateway",
+  );
+  expect(extractReasoningContentFromMessage(message)).toBe(
+    "the answer from a Qwen-style gateway",
+  );
+  expect(
+    getMessageGroups([
+      { id: "human-1", type: "human", content: "q" },
+      message,
+    ]).map((group) => group.type),
+  ).toEqual(["human", "assistant"]);
+});
+
+test("keeps thinking-only messages in the processing group", () => {
+  const message = {
+    id: "ai-1",
+    type: "ai",
+    content: [{ type: "thinking", thinking: "still thinking", signature: "sig" }],
+  } as unknown as Message;
+
+  expect(hasRenderableText(message)).toBe(false);
+  expect(
+    getMessageGroups([
+      { id: "human-1", type: "human", content: "q" },
+      message,
+    ]).map((group) => group.type),
+  ).toEqual(["human", "assistant:processing"]);
+});
+
+test("keeps tool-calling messages in the processing group even with preamble text", () => {
+  const message = {
+    id: "ai-1",
+    type: "ai",
+    content: "let me look that up",
+    tool_calls: [{ id: "tool-1", name: "web_search", args: {} }],
+  } as Message;
+
+  expect(hasRenderableText(message)).toBe(true);
+  expect(
+    getMessageGroups([
+      { id: "human-1", type: "human", content: "q" },
+      message,
+    ]).map((group) => group.type),
+  ).toEqual(["human", "assistant:processing"]);
+});
+
+test("renders reasoning_content messages that also carry an answer", () => {
+  const message = {
+    id: "ai-1",
+    type: "ai",
+    content: "the answer",
+    additional_kwargs: { reasoning_content: "internal reasoning" },
+  } as Message;
+
+  expect(
+    getMessageGroups([
+      { id: "human-1", type: "human", content: "q" },
+      message,
+    ]).map((group) => group.type),
+  ).toEqual(["human", "assistant"]);
 });

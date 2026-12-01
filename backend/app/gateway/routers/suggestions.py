@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config
 from deerflow.config.app_config import AppConfig
-from deerflow.models import create_chat_model
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +71,18 @@ def _extract_response_text(content: object) -> str:
         for block in content:
             if isinstance(block, str):
                 parts.append(block)
-            elif isinstance(block, dict) and block.get("type") in {"text", "output_text"}:
+            elif isinstance(block, dict):
+                # Anthropic-compatible gateways (e.g. Qwen MaaS) may deliver
+                # the answer inside a non-standard block type; any block
+                # carrying a plain ``text`` string counts, mirroring
+                # journal.py::_message_text.
                 text = block.get("text")
                 if isinstance(text, str):
                     parts.append(text)
+                else:
+                    nested = block.get("content")
+                    if isinstance(nested, str):
+                        parts.append(nested)
         return "\n".join(parts) if parts else ""
     if content is None:
         return ""

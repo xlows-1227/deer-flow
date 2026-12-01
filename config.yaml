@@ -941,6 +941,7 @@ skill_evolution:
   security_rescan_interval_seconds: 300 # Minimum seconds between two rescan batches
   security_rescan_batch_size: 5 # Max unscanned skills processed per batch
   security_rescan_concurrency: 1 # Max skills scanned concurrently per batch
+  security_rescan_max_attempts: 6 # Max background scans per skill before it leaves the queue
 
 # ============================================================================
 # Checkpointer Configuration (DEPRECATED — use `database` instead)

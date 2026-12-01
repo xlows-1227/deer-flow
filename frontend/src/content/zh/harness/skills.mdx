@@ -135,6 +135,7 @@ DeerFlow 包含一个可选的**技能进化**功能，允许 Agent 在 `skills/
 skill_evolution:
   enabled: false # 设为 true 允许 Agent 管理技能创建
   moderation_model_name: null # 安全扫描模型（null = 使用默认模型）
+  security_rescan_max_attempts: 6 # 单个技能后台补扫次数上限，超过后退出补扫队列
 ```
 
 <Callout type="warning">

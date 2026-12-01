@@ -12,6 +12,9 @@ Rate limiting has three layers:
   drained gradually,
 * per-batch concurrency (``security_rescan_concurrency``), plus the per-skill
   in-flight lock in ``deerflow.skills.security_rescan``.
+* per-skill attempt budget (``security_rescan_max_attempts``), so a skill whose
+  model is permanently unavailable leaves the queue instead of retrying
+  forever.
 """
 
 from __future__ import annotations
@@ -49,7 +52,8 @@ async def skill_security_rescan_loop(app: FastAPI, *, tick_seconds: float = _TIC
                         _skills_root(config),
                         batch_size=getattr(skill_config, "security_rescan_batch_size", 5),
                         concurrency=getattr(skill_config, "security_rescan_concurrency", 1),
-                        model_name=skill_config.moderation_model_name,
+                        app_config=config,
+                        max_attempts=getattr(skill_config, "security_rescan_max_attempts", 6),
                     )
                     if summary["processed"]:
                         logger.info(

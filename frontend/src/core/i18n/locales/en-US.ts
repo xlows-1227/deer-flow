@@ -1326,11 +1326,12 @@ export const enUS: Translations = {
     },
     logViewer: {
       title: "Logs",
-      description:
-        "View backend (gateway.log) or frontend (frontend.log) log output.",
       backend: "Backend",
       frontend: "Frontend",
       refresh: "Refresh",
+      clear: "Clear",
+      clearConfirm: "Clear the current log? This cannot be undone.",
+      clearError: "Failed to clear log",
       loadError: "Failed to load logs",
       empty: "No log content yet",
       truncatedHint: "Log file is large; showing only the last 256 KB.",
