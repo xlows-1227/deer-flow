@@ -26,12 +26,24 @@ from deerflow.skills.security_report import (
     STATUS_PASSED,
     STATUS_UNSCANNED,
 )
-from deerflow.skills.security_scanner import SkillScanModelError, create_scan_model, get_scan_concurrency, scan_skill_content
+from deerflow.skills.security_scanner import (
+    SCAN_MODEL_SOURCE_CREATOR,
+    SCAN_MODEL_SOURCE_SYSTEM,
+    SCAN_MODEL_SOURCE_SYSTEM_FALLBACK,
+    SCAN_MODEL_SOURCE_UNAVAILABLE,
+    SkillScanModelError,
+    create_scan_model,
+    get_effective_scan_model_name,
+    get_scan_concurrency,
+    scan_skill_content,
+)
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from langchain.chat_models import BaseChatModel
+
+    from deerflow.config.app_config import AppConfig
 
 _PROMPT_INPUT_DIRS = {"references", "templates"}
 _PROMPT_INPUT_SUFFIXES = frozenset({".json", ".markdown", ".md", ".rst", ".txt", ".yaml", ".yml"})
@@ -252,6 +264,7 @@ async def _screen_skill_file(
     *,
     executable: bool,
     model: "BaseChatModel | None" = None,
+    raise_on_model_error: bool = False,
 ) -> list[dict]:
     """Screen one file and return advisory warnings.
 
@@ -306,7 +319,32 @@ async def _screen_skill_file(
         return warnings
 
     try:
-        result = await scan_skill_content(content=content, executable=executable, location=location, model=model)
+        result = await scan_skill_content(
+            content=content,
+            executable=executable,
+            location=location,
+            model=model,
+            raise_on_model_error=raise_on_model_error,
+        )
+    except SkillScanModelError:
+        # Only the primary (creator) attempt asks for this; it aborts the batch
+        # so the caller can retry once with the system model.
+        if raise_on_model_error:
+            raise
+        # Advisory only: a failed review must not fail the upload.
+        logger.warning("LLM skill review failed for %s; continuing with warnings only", location, exc_info=True)
+        warnings.append(
+            {
+                "code": "llm_scan_skipped",
+                "severity": "warn",
+                "file": location,
+                "line": None,
+                "message": "LLM advisory review failed or timed out; review was not blocking.",
+                "excerpt_hash": None,
+                "source": "llm",
+            }
+        )
+        return warnings
     except Exception:  # noqa: BLE001 - advisory must never block an upload
         logger.warning("LLM skill review failed for %s; continuing with warnings only", location, exc_info=True)
         warnings.append(
@@ -362,6 +400,7 @@ async def _screen_paths(
     *,
     model: "BaseChatModel | None",
     max_concurrency: int,
+    raise_on_model_error: bool = False,
 ) -> list[dict]:
     """Screen support files concurrently; every verdict is returned as a warning."""
     semaphore = asyncio.Semaphore(max_concurrency)
@@ -374,6 +413,7 @@ async def _screen_paths(
                 skill_name,
                 executable=executable,
                 model=model,
+                raise_on_model_error=raise_on_model_error,
             )
 
     tasks = [asyncio.create_task(_screen_one(path, executable)) for path, executable in targets]
@@ -417,6 +457,11 @@ class ScreeningOutcome:
     # ``llm_block`` / ``rule_block`` / ``structural``: informational, shown to
     # the uploader.  All of them are overridable by the skill owner or an admin.
     reason_code: str | None = None
+    # Model that produced the LLM verdict and where it came from
+    # (``creator`` / ``system`` / ``system_fallback`` / ``unavailable``).
+    # Persisted in the security report for auditability.
+    scan_model: str | None = None
+    scan_model_source: str | None = None
 
 
 async def _screen_skill_archive_contents(
@@ -424,6 +469,8 @@ async def _screen_skill_archive_contents(
     skill_name: str,
     *,
     model_name: str | None = None,
+    app_config: "AppConfig | None" = None,
+    allow_system_fallback: bool = False,
 ) -> ScreeningOutcome:
     """Screen all installable text and script files and return advisory warnings.
 
@@ -431,18 +478,33 @@ async def _screen_skill_archive_contents(
     not abort the install: they produce ``failed`` plus a ``reason_code`` that
     the uploader can override.  Only a nested ``SKILL.md`` still raises, because
     that is a package-structure problem the loader would silently misread.
+
+    ``model_name`` is the creator's own model (or ``None`` for the system scan
+    model).  When it is set and ``allow_system_fallback`` is true, a broken
+    creator model degrades to the system model with a log line and a persisted
+    ``scan_model_source`` instead of leaving the skill unscanned.
     """
-    skill_md = skill_dir / "SKILL.md"
-    try:
-        scan_model = create_scan_model(model_name=model_name)
-    except SkillScanModelError as e:
-        # Advisory only: a missing/broken model must not fail the upload.
-        logger.warning("Skill security review model unavailable: %s", e)
-        scan_model = None
+    config = app_config
+    if config is None:
+        from deerflow.config import get_app_config
+
+        config = get_app_config()
+
+    scan_model, model_source = _build_scan_model(
+        config,
+        model_name,
+        skill_name,
+        allow_system_fallback=allow_system_fallback,
+    )
+    used_model_name = _used_scan_model_name(config, model_name, model_source)
+    # Only the creator model may abort the batch (so we can retry once with the
+    # system model).  A failing system model degrades to ``unscanned`` instead.
+    raise_on_model_error = model_source == SCAN_MODEL_SOURCE_CREATOR and scan_model is not None
 
     # SKILL.md is screened first for ordering, but all targets run concurrently
     # so a blocking verdict is detected immediately instead of waiting for a
     # slow LLM review of another file.
+    skill_md = skill_dir / "SKILL.md"
     scan_targets: list[tuple[Path, bool]] = [(skill_md, False)]
     for path in sorted(skill_dir.rglob("*")):
         if not path.is_file():
@@ -468,14 +530,45 @@ async def _screen_skill_archive_contents(
 
         scan_targets.append((path, _is_script_support_file(rel_path)))
 
-    logger.info("Skill security scan started: skill=%s targets=%d", skill_name, len(scan_targets))
-    warnings = await _screen_paths(
-        skill_dir,
-        scan_targets,
+    logger.info(
+        "Skill security scan started: skill=%s targets=%d model=%s source=%s",
         skill_name,
-        model=scan_model,
-        max_concurrency=get_scan_concurrency(),
+        len(scan_targets),
+        used_model_name,
+        model_source,
     )
+    try:
+        warnings = await _screen_paths(
+            skill_dir,
+            scan_targets,
+            skill_name,
+            model=scan_model,
+            max_concurrency=get_scan_concurrency(),
+            raise_on_model_error=raise_on_model_error,
+        )
+    except SkillScanModelError as exc:
+        logger.warning(
+            "Creator scan model %r call failed for skill %s; retrying with the system model: %s",
+            model_name,
+            skill_name,
+            exc,
+        )
+        try:
+            scan_model = create_scan_model(app_config=config)
+            model_source = SCAN_MODEL_SOURCE_SYSTEM_FALLBACK
+            used_model_name = get_effective_scan_model_name(config)
+        except SkillScanModelError as fallback_exc:
+            logger.warning("System scan model unavailable for skill %s: %s", skill_name, fallback_exc)
+            scan_model = None
+            model_source = SCAN_MODEL_SOURCE_UNAVAILABLE
+            used_model_name = None
+        warnings = await _screen_paths(
+            skill_dir,
+            scan_targets,
+            skill_name,
+            model=scan_model,
+            max_concurrency=get_scan_concurrency(),
+        )
 
     blocking_flags = [warning for warning in warnings if warning.get("decision") == "block"]
     if blocking_flags:
@@ -484,6 +577,8 @@ async def _screen_skill_archive_contents(
             status=STATUS_FAILED,
             reason=_blocking_reason(blocking_flags[0]),
             reason_code=_blocking_reason_code(blocking_flags),
+            scan_model=used_model_name,
+            scan_model_source=model_source,
         )
 
     skipped_warnings = [warning for warning in warnings if warning.get("code") == "llm_scan_skipped"]
@@ -492,8 +587,53 @@ async def _screen_skill_archive_contents(
             warnings=warnings,
             status=STATUS_UNSCANNED,
             reason="LLM advisory review was unavailable; pending background rescan",
+            scan_model=used_model_name,
+            scan_model_source=model_source,
         )
-    return ScreeningOutcome(warnings=warnings, status=STATUS_PASSED, reason=None)
+    return ScreeningOutcome(
+        warnings=warnings,
+        status=STATUS_PASSED,
+        reason=None,
+        scan_model=used_model_name,
+        scan_model_source=model_source,
+    )
+
+
+def _build_scan_model(
+    config: "AppConfig",
+    model_name: str | None,
+    skill_name: str,
+    *,
+    allow_system_fallback: bool,
+) -> tuple["BaseChatModel | None", str]:
+    """Create the primary scan model, degrading to the system model once."""
+    if model_name:
+        try:
+            return create_scan_model(app_config=config, model_name=model_name), SCAN_MODEL_SOURCE_CREATOR
+        except SkillScanModelError as exc:
+            if not allow_system_fallback:
+                logger.warning("Skill security review model unavailable for %s: %s", skill_name, exc)
+                return None, SCAN_MODEL_SOURCE_UNAVAILABLE
+            logger.warning(
+                "Creator scan model %r unavailable for skill %s; falling back to the system model: %s",
+                model_name,
+                skill_name,
+                exc,
+            )
+    try:
+        model = create_scan_model(app_config=config)
+    except SkillScanModelError as exc:
+        logger.warning("Skill security review model unavailable for %s: %s", skill_name, exc)
+        return None, SCAN_MODEL_SOURCE_UNAVAILABLE
+    return model, SCAN_MODEL_SOURCE_SYSTEM if not model_name else SCAN_MODEL_SOURCE_SYSTEM_FALLBACK
+
+
+def _used_scan_model_name(config: "AppConfig", model_name: str | None, model_source: str) -> str | None:
+    if model_source == SCAN_MODEL_SOURCE_UNAVAILABLE:
+        return None
+    if model_source == SCAN_MODEL_SOURCE_CREATOR:
+        return model_name
+    return get_effective_scan_model_name(config)
 
 
 def _blocking_reason(flag: dict) -> str:

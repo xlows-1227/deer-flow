@@ -170,7 +170,10 @@ export function getMessageGroups(messages: Message[]): MessageGroup[] {
           type: "assistant:subagent",
           messages: [message],
         });
-      } else if (hasReasoning(message) || hasToolCalls(message)) {
+      } else if (
+        hasToolCalls(message) ||
+        (hasReasoning(message) && !hasRenderableText(message))
+      ) {
         const lastGroup = groups[groups.length - 1];
         // Accumulate consecutive intermediate AI messages into one processing group.
         if (lastGroup?.type !== "assistant:processing") {
@@ -191,7 +194,7 @@ export function getMessageGroups(messages: Message[]): MessageGroup[] {
 
       // Only add to the assistant group when the message was NOT already
       // consumed by a processing group above.
-      if (hasContent(message) && !hasToolCalls(message)) {
+      if (hasRenderableText(message) && !hasToolCalls(message)) {
         groups.push({ id: message.id, type: "assistant", messages: [message] });
       }
     }
@@ -405,7 +408,11 @@ export function extractContentFromMessage(message: Message) {
             const imageURL = extractURLFromImageURLContent(content.image_url);
             return `![image](${imageURL})`;
           default:
-            return "";
+            // Some Anthropic-compatible gateways (e.g. Qwen MaaS) put the
+            // assistant answer in a `thinking` block that carries `text`.
+            return typeof (content as { text?: unknown }).text === "string"
+              ? (content as { text: string }).text
+              : "";
         }
       })
       .join("\n")
@@ -425,9 +432,23 @@ export function extractReasoningContentFromMessage(message: Message) {
     return message.additional_kwargs.reasoning_content as string | null;
   }
   if (Array.isArray(message.content)) {
-    const part = message.content[0];
-    if (part && typeof part === "object" && "thinking" in part) {
-      return part.thinking as string;
+    for (const part of message.content) {
+      if (!part || typeof part !== "object") {
+        continue;
+      }
+      const block = part as unknown as {
+        type?: unknown;
+        thinking?: unknown;
+        text?: unknown;
+      };
+      // Standard Anthropic thinking block: {"type":"thinking","thinking":...}
+      if (typeof block.thinking === "string") {
+        return block.thinking;
+      }
+      // Anthropic-compatible gateways may expose the block text via `text`.
+      if (block.type === "thinking" && typeof block.text === "string") {
+        return block.text;
+      }
     }
   }
   if (typeof message.content === "string") {
@@ -467,6 +488,34 @@ export function hasContent(message: Message) {
   }
   if (Array.isArray(message.content)) {
     return message.content.length > 0;
+  }
+  return false;
+}
+
+export function hasRenderableText(message: Message) {
+  if (typeof message.content === "string") {
+    return (
+      (
+        splitInlineReasoningFromAIMessage(message)?.content ??
+        message.content.trim()
+      ).length > 0
+    );
+  }
+  if (Array.isArray(message.content)) {
+    return (message.content as unknown[]).some((content) => {
+      if (typeof content === "string") {
+        return content.trim().length > 0;
+      }
+      if (!content || typeof content !== "object") {
+        return false;
+      }
+      // A block is renderable when it carries a text string.  This covers
+      // both `{"type":"text"}` and the non-standard
+      // `{"type":"thinking","text":...}` shape used by some gateways, while
+      // excluding thinking-only blocks that only expose `thinking`.
+      const text = (content as unknown as { text?: unknown }).text;
+      return typeof text === "string" && text.trim().length > 0;
+    });
   }
   return false;
 }

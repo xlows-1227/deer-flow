@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { RefreshCwIcon } from "lucide-react";
+import { RefreshCwIcon, Trash2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -33,6 +33,7 @@ export function LogViewerSettingsPage() {
   const [source, setSource] = useState<LogSource>("backend");
   const [data, setData] = useState<LogViewResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [clearing, setClearing] = useState<boolean>(false);
   const [error, setError] = useState<string>("");
 
   const loadLog = useCallback(
@@ -64,16 +65,45 @@ export function LogViewerSettingsPage() {
     void loadLog(source);
   }, [source, loadLog]);
 
+  const clearLog = useCallback(async () => {
+    if (!window.confirm(t.settings.logViewer.clearConfirm)) {
+      return;
+    }
+    setClearing(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/admin/logs/clear?source=${source}`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const detail =
+          body?.detail ?? body?.message ?? t.settings.logViewer.clearError;
+        setError(typeof detail === "string" ? detail : t.settings.logViewer.clearError);
+        return;
+      }
+      setData((await res.json()) as LogViewResponse);
+    } catch {
+      setError(t.settings.logViewer.clearError);
+    } finally {
+      setClearing(false);
+    }
+  }, [
+    source,
+    t.settings.logViewer.clearConfirm,
+    t.settings.logViewer.clearError,
+  ]);
+
   const content = data?.content ?? "";
   const isEmpty = !content && !loading && !error;
 
   return (
-    <div className="space-y-8">
+    <div className="flex h-full min-h-0 flex-col">
       <SettingsSection
+        className="flex min-h-0 flex-1 flex-col [&>main]:flex [&>main]:min-h-0 [&>main]:flex-1 [&>main]:flex-col"
         title={t.settings.logViewer.title}
-        description={t.settings.logViewer.description}
       >
-        <div className="mb-3 flex items-center gap-3">
+        <div className="mb-3 flex flex-wrap items-center gap-3">
           <ToggleGroup
             type="single"
             value={source}
@@ -102,6 +132,17 @@ export function LogViewerSettingsPage() {
             <RefreshCwIcon className={loading ? "animate-spin" : ""} />
             {t.settings.logViewer.refresh}
           </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="ml-auto text-red-600"
+            disabled={clearing || loading}
+            onClick={() => void clearLog()}
+          >
+            <Trash2Icon />
+            {t.settings.logViewer.clear}
+          </Button>
         </div>
 
         {error && <p className="mb-3 text-sm text-red-500">{error}</p>}
@@ -122,7 +163,24 @@ export function LogViewerSettingsPage() {
           </div>
         )}
 
-        <div className="max-h-[60vh] overflow-auto rounded-lg border bg-zinc-950">
+        <div
+          className="min-h-0 flex-1 overflow-auto rounded-lg border bg-zinc-950 outline-none focus-visible:ring-2 focus-visible:ring-zinc-500"
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (
+              (event.ctrlKey || event.metaKey) &&
+              event.key.toLowerCase() === "a"
+            ) {
+              event.preventDefault();
+              const selection = window.getSelection();
+              if (!selection) return;
+              const range = document.createRange();
+              range.selectNodeContents(event.currentTarget);
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+          }}
+        >
           {loading && content === "" ? (
             <pre className="p-3 text-muted-foreground text-xs">
               {t.common.loading}...

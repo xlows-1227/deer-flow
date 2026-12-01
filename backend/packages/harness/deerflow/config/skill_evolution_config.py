@@ -38,6 +38,14 @@ class SkillEvolutionConfig(BaseModel):
         default=1,
         description="Maximum number of skills scanned concurrently per background batch.",
     )
+    security_rescan_max_attempts: int = Field(
+        default=6,
+        ge=1,
+        description=(
+            "Maximum background scan attempts per skill content. Once reached the skill "
+            "leaves the rescan queue instead of retrying forever."
+        ),
+    )
 
     @field_validator("security_scan_concurrency", mode="before")
     @classmethod

@@ -1,6 +1,7 @@
 """Security-status state machine: persistence, rescan selection, visibility."""
 
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from deerflow.skills.security_report import (
     STATUS_PASSED,
     STATUS_UNSCANNED,
     mark_skill_unscanned,
+    read_security_report,
     read_security_status,
     record_scan_result,
     write_security_report,
@@ -217,6 +219,85 @@ def test_rescan_does_not_refresh_prompt_cache_without_a_status_change(tmp_path, 
 
     assert summary["changed"] == 0
     assert refreshes == []
+
+
+class _FakeConfig:
+    """Minimal AppConfig stand-in for the rescan owner-config merge."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.models = [SimpleNamespace(name=name) for name in names]
+        self.skill_evolution = SimpleNamespace(moderation_model_name=None)
+
+    def get_model_config(self, name: str):
+        return next((model for model in self.models if model.name == name), None)
+
+    def model_copy(self, update: dict | None = None):
+        clone = _FakeConfig([])
+        clone.models = list((update or {}).get("models", self.models))
+        clone.skill_evolution = self.skill_evolution
+        return clone
+
+
+def test_rescan_uses_owner_newest_custom_model(tmp_path, monkeypatch):
+    skills_root = tmp_path / "skills"
+    skill_dir = _make_skill_dir(tmp_path, "owned-skill")
+    mark_skill_unscanned(skill_dir)
+    owners_dir = skill_dir.parent / ".owners"
+    owners_dir.mkdir()
+    (owners_dir / "owned-skill.json").write_text(json.dumps({"owner_id": "user-1"}), encoding="utf-8")
+
+    captured: dict[str, object] = {}
+
+    async def _screen(path: Path, name: str, **kwargs: object) -> ScreeningOutcome:
+        captured.update(kwargs)
+        return ScreeningOutcome(
+            warnings=[],
+            status=STATUS_PASSED,
+            reason=None,
+            scan_model=kwargs.get("model_name"),
+            scan_model_source="creator",
+        )
+
+    async def _load(user_id: str):
+        return [SimpleNamespace(name="my-model")]
+
+    monkeypatch.setattr("deerflow.skills.security_rescan._screen_skill_archive_contents", _screen)
+    monkeypatch.setattr("deerflow.config.effective_config.load_user_model_configs", _load)
+
+    asyncio.run(rescan_unscanned_skills(skills_root, batch_size=1, app_config=_FakeConfig(["sys-model"])))
+
+    assert captured["model_name"] == "my-model"
+    assert captured["allow_system_fallback"] is True
+    report = read_security_report(skill_dir)
+    assert report["scan_model"] == "my-model"
+    assert report["scan_model_source"] == "creator"
+    assert report["scan_attempts"] == 1
+
+
+def test_skills_that_exhausted_scan_attempts_leave_the_queue(tmp_path):
+    skills_root = tmp_path / "skills"
+    skill_dir = _make_skill_dir(tmp_path, "exhausted-skill")
+    mark_skill_unscanned(skill_dir)
+    record_scan_result(
+        skill_dir,
+        status=STATUS_UNSCANNED,
+        reason="model unavailable",
+        warnings=[],
+        scan_attempts=6,
+    )
+
+    assert list_unscanned_skill_dirs(skills_root) == []
+    assert list_unscanned_skill_dirs(skills_root, max_attempts=7) == [skill_dir]
+
+
+def test_content_edit_resets_scan_attempts(tmp_path):
+    skill_dir = _make_skill_dir(tmp_path)
+    mark_skill_unscanned(skill_dir)
+    record_scan_result(skill_dir, status=STATUS_UNSCANNED, reason="model unavailable", warnings=[], scan_attempts=6)
+
+    mark_skill_unscanned(skill_dir, reason="edited")
+
+    assert read_security_report(skill_dir)["scan_attempts"] == 0
 
 
 def _skill(name: str, skill_dir: Path) -> Skill:

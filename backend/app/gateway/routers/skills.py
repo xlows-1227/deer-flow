@@ -20,6 +20,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig, SkillStateConfig, get_extensions_config, reload_extensions_config
 from deerflow.models import create_chat_model
 from deerflow.persistence.skill_share.store import SkillShareRepository
+from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills import Skill
 from deerflow.skills.content_rules import scan_content_rules
 from deerflow.skills.installer import SkillAlreadyExistsError, SkillSecurityScanError
@@ -36,6 +37,7 @@ from deerflow.skills.security_report import (
     warning_count,
     write_override,
 )
+from deerflow.skills.security_scanner import resolve_creator_scan_model
 from deerflow.skills.storage import get_or_new_skill_storage
 from deerflow.skills.types import SKILL_MD_FILE, SkillCategory
 
@@ -53,21 +55,19 @@ def _format_upload_limit(size: int) -> str:
     return f"{size} bytes"
 
 
-def _resolve_scan_model_name(config: AppConfig, model_name: str | None) -> str | None:
-    """Resolve an optional security-scan model override.
+async def _resolve_upload_scan_model(config: AppConfig) -> tuple[str | None, bool]:
+    """Pick the uploader's own model for the security scan.
 
-    Only names in the request-scoped effective config are honoured, so a caller
-    cannot reach another user's model.  An unknown name is advisory noise only:
-    it falls back to the configured default instead of failing the upload.
+    Returns ``(model_name, allow_system_fallback)``.  ``None`` means "use the
+    configured system scan model".  The caller's custom models are already
+    merged into ``config`` by :class:`EffectiveConfigMiddleware`, so a name
+    returned here is always resolvable by ``create_chat_model``.
     """
-    requested = (model_name or "").strip() or None
-    if requested is None:
-        return None
-    available = {model.name for model in getattr(config, "models", ()) or ()}
-    if requested not in available:
-        logger.warning("Requested security-scan model %s is unavailable; using the default model", requested)
-        return None
-    return requested
+    model_name, _source, allow_system_fallback = await resolve_creator_scan_model(
+        get_effective_user_id(),
+        config,
+    )
+    return model_name, allow_system_fallback
 
 
 async def _write_skill_archive_upload_to_temp_file(file: UploadFile, suffix: str) -> Path:
@@ -828,7 +828,13 @@ async def install_skill(request: SkillInstallRequest, config: AppConfig = Depend
     try:
         skill_file_path = resolve_thread_virtual_path(request.thread_id, request.path)
         storage = get_or_new_skill_storage(app_config=config)
-        result = await storage.ainstall_skill_from_archive(skill_file_path)
+        scan_model_name, allow_system_fallback = await _resolve_upload_scan_model(config)
+        result = await storage.ainstall_skill_from_archive(
+            skill_file_path,
+            model_name=scan_model_name,
+            app_config=config,
+            allow_system_fallback=allow_system_fallback,
+        )
         skill_name = result.get("skill_name")
         if skill_name:
             try:
@@ -966,14 +972,13 @@ async def draft_custom_skill_with_ai(request: SkillAIDraftRequest, config: AppCo
 @router.post("/skills/upload", response_model=SkillInstallResponse, summary="Upload Skill Archive")
 async def upload_skill_archive(
     file: UploadFile = File(...),
-    model_name: str | None = Form(None, description="Optional model name used for the security scan; omit to use the configured default."),
     config: AppConfig = Depends(get_config),
 ) -> SkillInstallResponse:
     filename = file.filename or "skill.skill"
     suffix = Path(filename).suffix.lower()
     if suffix not in {".skill", ".zip"}:
         raise HTTPException(status_code=400, detail="File must have .skill or .zip extension")
-    scan_model_name = _resolve_scan_model_name(config, model_name)
+    scan_model_name, allow_system_fallback = await _resolve_upload_scan_model(config)
     try:
         tmp_path = await _write_skill_archive_upload_to_temp_file(file, suffix)
         try:
@@ -981,6 +986,8 @@ async def upload_skill_archive(
             result = await storage.ainstall_skill_from_archive(
                 tmp_path,
                 model_name=scan_model_name,
+                app_config=config,
+                allow_system_fallback=allow_system_fallback,
             )
             skill_name = result.get("skill_name")
             if skill_name:

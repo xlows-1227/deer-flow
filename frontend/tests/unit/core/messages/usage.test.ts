@@ -61,9 +61,12 @@ test("keeps header and per-turn aggregation consistent for duplicated UI groups"
   const usageMessagesByGroupIndex = getAssistantTurnUsageMessages(groups);
   const turnUsageMessages = usageMessagesByGroupIndex.at(-1);
 
+  // An AI message that carries both inline reasoning and renderable answer
+  // text renders as a regular assistant message (the answer must be visible,
+  // not only the reasoning banner), so the turn is a single assistant group.
   expect(groups.map((group) => group.type)).toEqual([
     "human",
-    "assistant:processing",
+    "assistant",
   ]);
   expect(turnUsageMessages?.map((message) => message.id)).toEqual([
     "ai-1",

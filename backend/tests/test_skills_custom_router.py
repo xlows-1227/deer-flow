@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -18,6 +19,20 @@ from deerflow.skills.types import Skill
 
 def _skill_content(name: str, description: str = "Demo skill") -> str:
     return f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"
+
+
+@pytest.fixture(autouse=True)
+def _stub_user_email_index(monkeypatch):
+    """Owner emails are display metadata resolved from the users table.
+
+    Router-level tests have no DB engine, so the share-aware loader's id→email
+    hydration is stubbed out instead of initialising SQLAlchemy.
+    """
+
+    async def _index(user_ids: set[str]) -> dict[str, tuple[str, str]]:
+        return {}
+
+    monkeypatch.setattr(skills_router, "_build_user_email_index", _index)
 
 
 def _make_skill(name: str, *, enabled: bool) -> Skill:
@@ -34,9 +49,42 @@ def _make_skill(name: str, *, enabled: bool) -> Skill:
     )
 
 
+class _EmptyShareRepo:
+    """Share-grant stub: every query returns nothing."""
+
+    async def _empty(self, *args: object, **kwargs: object) -> list:
+        return []
+
+    def __getattr__(self, name: str):
+        return self._empty
+
+
+# Stable owner identity: the share-aware visibility filter only shows a custom
+# skill when the caller's user id matches the on-disk owner metadata, so every
+# CRUD lifecycle test needs one user plus matching .owners/<name>.json files.
+_OWNER = User(
+    email="skill-owner@example.com",
+    password_hash="x",
+    system_role="user",
+    id=uuid4(),
+)
+
+
+def _write_owner_file(skills_root: Path, skill_name: str, owner_id: str | None = None) -> None:
+    owners_dir = skills_root / "custom" / ".owners"
+    owners_dir.mkdir(parents=True, exist_ok=True)
+    (owners_dir / f"{skill_name}.json").write_text(
+        json.dumps({"owner_id": owner_id or str(_OWNER.id)}), encoding="utf-8"
+    )
+
+
 def _make_test_app(config) -> FastAPI:
-    app = FastAPI()
+    app = make_authed_test_app(user_factory=lambda: _OWNER)
     app.state.config = config  # kept for any startup-style reads
+    # The custom-skill list/create/delete/rollback endpoints need the
+    # share-grants repository; an empty stub keeps them working without a
+    # database (same pattern as test_skill_security_override.py).
+    app.state.skill_share_repo = _EmptyShareRepo()
     app.dependency_overrides[get_config] = lambda: config
     app.include_router(skills_router.router)
     return app
@@ -249,6 +297,7 @@ def test_custom_skills_router_lifecycle(monkeypatch, tmp_path):
     custom_dir = skills_root / "custom" / "demo-skill"
     custom_dir.mkdir(parents=True, exist_ok=True)
     (custom_dir / "SKILL.md").write_text(_skill_content("demo-skill"), encoding="utf-8")
+    _write_owner_file(skills_root, "demo-skill")
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
         skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
@@ -367,6 +416,7 @@ def test_custom_skill_delete_preserves_history_and_allows_restore(monkeypatch, t
     custom_dir.mkdir(parents=True, exist_ok=True)
     original_content = _skill_content("demo-skill")
     (custom_dir / "SKILL.md").write_text(original_content, encoding="utf-8")
+    _write_owner_file(skills_root, "demo-skill")
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
         skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
@@ -707,6 +757,10 @@ def test_upload_custom_skill_files(monkeypatch, tmp_path):
 def test_create_custom_skill_creates_initial_version(monkeypatch, tmp_path):
     skills_root = tmp_path / "skills"
     (skills_root / "custom").mkdir(parents=True)
+    # Pre-declare ownership so the freshly created skill is visible to the
+    # authenticated caller (the create flow itself runs with a SimpleNamespace
+    # config whose storage never writes owner metadata).
+    _write_owner_file(skills_root, "versioned-skill")
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
         skill_evolution=SimpleNamespace(enabled=True, moderation_model_name=None),
@@ -741,6 +795,7 @@ def test_custom_skill_versions_api_lifecycle(monkeypatch, tmp_path):
     (skill_dir / "SKILL.md").write_text(_skill_content("demo-skill"), encoding="utf-8")
     (skill_dir / "references").mkdir()
     (skill_dir / "references" / "notes.md").write_text("notes", encoding="utf-8")
+    _write_owner_file(skills_root, "demo-skill")
 
     config = SimpleNamespace(
         skills=SimpleNamespace(get_skills_path=lambda: skills_root, container_path="/mnt/skills", use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage"),
@@ -841,17 +896,15 @@ def test_other_users_cannot_probe_custom_skill_history_or_versions(monkeypatch, 
     assert versions_response.status_code == 404
 
 
-def test_resolve_scan_model_name_normalises_and_accepts_visible_models():
+def test_upload_scan_uses_creator_model_resolution(monkeypatch):
+    """The upload route delegates model picking to the creator-model resolver."""
     config = SimpleNamespace(models=[SimpleNamespace(name="model-a")])
 
-    assert skills_router._resolve_scan_model_name(config, " model-a ") == "model-a"
-    assert skills_router._resolve_scan_model_name(config, "") is None
-    assert skills_router._resolve_scan_model_name(config, "   ") is None
-    assert skills_router._resolve_scan_model_name(config, None) is None
+    async def _creator_model(user_id: str, app_config: object):
+        return "my-own-model", "creator", True
 
+    monkeypatch.setattr(skills_router, "resolve_creator_scan_model", _creator_model)
 
-def test_resolve_scan_model_name_falls_back_for_unknown_model():
-    """The model is advisory: an unknown override must not fail the upload."""
-    config = SimpleNamespace(models=[SimpleNamespace(name="model-a")])
+    import asyncio
 
-    assert skills_router._resolve_scan_model_name(config, "someone-elses-model") is None
+    assert asyncio.run(skills_router._resolve_upload_scan_model(config)) == ("my-own-model", True)

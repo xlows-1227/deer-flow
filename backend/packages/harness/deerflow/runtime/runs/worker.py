@@ -3425,7 +3425,13 @@ def _cache_and_patch_values_messages(run_id: str, messages: list[Any]) -> None:
             msg_id = m.get("id") or f"__idx_{idx}"
             tcs = m.get("tool_calls")
             tccs = m.get("tool_call_chunks")
-            raw_content = m.get("content", "") if isinstance(m.get("content", ""), str) else ""
+            raw_field = m.get("content", "")
+            # Block-list content (Anthropic thinking/text blocks) carries its
+            # text inside the blocks; the marker/space patch below only
+            # understands plain strings and would overwrite the real answer
+            # with the generic omission marker.
+            is_plain_text = raw_field is None or isinstance(raw_field, str)
+            raw_content = raw_field if isinstance(raw_field, str) else ""
             # Only apply space restoration to the LAST (newest) AI message
             if idx == last_ai_idx:
                 content = _restore_english_spaces(raw_content) if raw_content else ""
@@ -3441,6 +3447,7 @@ def _cache_and_patch_values_messages(run_id: str, messages: list[Any]) -> None:
             tcs = getattr(m, "tool_calls", None)
             tccs = getattr(m, "tool_call_chunks", None)
             content_attr = getattr(m, "content", "")
+            is_plain_text = content_attr is None or isinstance(content_attr, str)
             raw_content = content_attr if isinstance(content_attr, str) else ""
             # Only apply space restoration to the LAST (newest) AI message
             if idx == last_ai_idx:
@@ -3460,6 +3467,10 @@ def _cache_and_patch_values_messages(run_id: str, messages: list[Any]) -> None:
                     names.append(n)
         if names:
             cache[str(msg_id)] = names
+        if not is_plain_text:
+            # Non-string content is left untouched (see comment above); the
+            # tool-name cache above is still refreshed for stream enrichment.
+            continue
         new_content = _patch_one_message_content(m, names, content)
         # Only mutate if actually changed to avoid spurious downstream updates.
         if new_content != content:
@@ -4566,61 +4577,44 @@ async def _apatch_last_ai_message_in_checkpoint(
                 continue
             low = content.lower()
             if any(sig in low for sig in error_signals):
+                patched = False
                 try:
                     if isinstance(m, dict):
                         m["content"] = friendly_text
                     else:
                         m.content = friendly_text  # type: ignore[union-attr]
+                    patched = True
                 except Exception:
                     pass
+                if patched:
+                    # aget_tuple 返回的是反序列化副本，仅改内存对象不会落库；
+                    # aput 的第 4 个参数是 new_versions（channel -> version），
+                    # 需要提升 messages 通道版本后写回，覆盖效果才会持久化。
+                    previous_versions = _checkpoint_channel_versions(ckpt_tuple)
+                    messages_version = _next_channel_version(
+                        checkpointer, previous_versions.get("messages")
+                    )
+                    checkpoint["channel_versions"] = {
+                        **previous_versions,
+                        "messages": messages_version,
+                    }
+                    try:
+                        await checkpointer.aput(
+                            cfg,
+                            checkpoint,
+                            getattr(ckpt_tuple, "metadata", None) or {},
+                            {"messages": messages_version},
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Failed to persist patched AI message in checkpoint for %s",
+                            thread_id,
+                            exc_info=True,
+                        )
                 break
     except Exception:
         # Checkpoint mutation is best-effort; never raise from here.
         logger.debug("Failed to patch last AI message in checkpoint for %s", thread_id, exc_info=True)
-
-
-async def _areplace_last_ai_message_content_in_checkpoint(
-    checkpointer: Any, thread_id: str, new_content: str
-) -> None:
-    """Replace the content of the last AI message in checkpoint with new_content.
-
-    Used for post-processing like English space restoration where we need to
-    update the persisted message content after streaming completes.
-    """
-    if checkpointer is None or not thread_id:
-        return
-    try:
-        cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-        ckpt_tuple = await checkpointer.aget_tuple(cfg)
-        if ckpt_tuple is None:
-            return
-        checkpoint = getattr(ckpt_tuple, "checkpoint", None)
-        if not isinstance(checkpoint, dict):
-            return
-        channel_values = checkpoint.get("channel_values")
-        if not isinstance(channel_values, dict):
-            return
-        messages = channel_values.get("messages")
-        if not isinstance(messages, list) or not messages:
-            return
-        # Walk backwards and replace the first AI message's content
-        for m in reversed(messages):
-            mtype = getattr(m, "type", "") or (m.get("type") if isinstance(m, dict) else "")
-            if mtype not in ("ai", "AIMessage", "AIMessageChunk"):
-                continue
-            try:
-                if isinstance(m, dict):
-                    m["content"] = new_content
-                else:
-                    m.content = new_content
-                logger.info("Replaced last AI message content in checkpoint for %s (len=%d)", thread_id, len(new_content))
-            except Exception:
-                pass
-            break
-        # Persist the updated checkpoint
-        await checkpointer.aput(cfg, checkpoint)
-    except Exception:
-        logger.debug("Failed to replace last AI message content in checkpoint for %s", thread_id, exc_info=True)
 
 
 async def run_agent(
@@ -4760,12 +4754,31 @@ async def run_agent(
                             checkpoint_data = getattr(ckpt_tuple, "checkpoint", {})
                             checkpoint_data["channel_values"] = channel_values
                             metadata = getattr(ckpt_tuple, "metadata", {})
+                            # 刻意复用当前 checkpoint id 原地刷新，不新生成 id：
+                            # pending_writes 在后端按 checkpoint_id 关联，换新 id 会让
+                            # 这条 head 的 pending_writes 丢失（除非再 aput_writes 重挂）。
+                            # 全仓没有任何逻辑依赖 parent 链——history 按 checkpoint_id
+                            # 排序/游标、前端时间线由 runs 构建、rollback 用
+                            # pre_run_checkpoint_id、resume 只读最新 checkpoint，
+                            # 因此代价仅是 parent_checkpoint_id 这个展示字段变成 None。
+                            # aput 的第 4 个参数是 new_versions（channel -> version），
+                            # 不是 pending_writes。这里只改写了 messages 通道，
+                            # 需要同步提升它的版本并写回 checkpoint，否则后端会按
+                            # channel_versions 里的旧版本读到未清洗的内容。
+                            previous_versions = _checkpoint_channel_versions(ckpt_tuple)
+                            messages_version = _next_channel_version(
+                                checkpointer, previous_versions.get("messages")
+                            )
+                            checkpoint_data["channel_versions"] = {
+                                **previous_versions,
+                                "messages": messages_version,
+                            }
                             try:
                                 await checkpointer.aput(
                                     config_for_check,
                                     checkpoint_data,
                                     metadata,
-                                    getattr(ckpt_tuple, "pending_writes", {}) or {},
+                                    {"messages": messages_version},
                                 )
                             except Exception:
                                 logger.warning("Failed to write cleaned checkpoint for run %s", run_id, exc_info=True)

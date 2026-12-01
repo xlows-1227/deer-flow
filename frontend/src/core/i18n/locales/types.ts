@@ -1073,10 +1073,12 @@ export interface Translations {
     };
     logViewer: {
       title: string;
-      description: string;
       backend: string;
       frontend: string;
       refresh: string;
+      clear: string;
+      clearConfirm: string;
+      clearError: string;
       loadError: string;
       empty: string;
       truncatedHint: string;

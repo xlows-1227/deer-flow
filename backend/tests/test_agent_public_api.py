@@ -20,7 +20,10 @@ from app.gateway.deps import (
     get_quota_ledger,
 )
 from app.gateway.external.agent_auth import AgentAPIAuthMiddleware
-from app.gateway.external.agent_serialization import assert_public_payload_safe
+from app.gateway.external.agent_serialization import (
+    assert_public_payload_safe,
+    sanitize_stream_payload,
+)
 from app.gateway.routers import agent_public_api
 from deerflow.publishing.context import PublishedAgentContext, PublishedSkillMetadata
 from deerflow.publishing.quota import (
@@ -798,3 +801,74 @@ def test_get_and_cancel_run_are_credential_scoped():
 
     hidden = client.get(path, headers={"X-Credential": "key_2"})
     assert hidden.status_code == 404
+
+
+def test_sanitize_stream_messages_flattens_anthropic_thinking_blocks():
+    payload = [
+        {
+            "id": "msg-1",
+            "type": "AIMessageChunk",
+            "content": [
+                {"type": "thinking", "thinking": "internal", "signature": "sig"},
+                {"type": "text", "text": "Hello"},
+            ],
+        },
+        {"run_id": "run-1"},
+    ]
+
+    cleaned = sanitize_stream_payload(payload, event="messages")
+
+    assert cleaned[0]["content"] == "Hello"
+    assert "sig" not in str(cleaned)
+    assert "internal" not in str(cleaned)
+
+
+def test_sanitize_stream_messages_flattens_gateway_thinking_text_blocks():
+    payload = [
+        {
+            "id": "msg-1",
+            "type": "AIMessageChunk",
+            "content": [
+                {"type": "thinking", "text": "Answer", "signature": "sig"},
+            ],
+        },
+        {"run_id": "run-1"},
+    ]
+
+    cleaned = sanitize_stream_payload(payload, event="messages")
+
+    assert cleaned[0]["content"] == "Answer"
+    assert "sig" not in str(cleaned)
+
+
+def test_sanitize_stream_messages_keeps_empty_content_event():
+    payload = [
+        {
+            "id": "msg-1",
+            "type": "AIMessageChunk",
+            "content": [
+                {"type": "thinking", "thinking": "internal", "signature": "sig"},
+            ],
+        },
+        {"run_id": "run-1"},
+    ]
+
+    cleaned = sanitize_stream_payload(payload, event="messages")
+
+    assert len(cleaned) == 2
+    assert cleaned[0]["content"] == ""
+
+
+def test_sanitize_stream_values_keep_block_structure():
+    payload = {"type": "ai", "content": [{"type": "text", "text": "Hello"}]}
+
+    cleaned = sanitize_stream_payload(payload, event="values")
+
+    assert isinstance(cleaned["content"], list)
+
+
+def test_sanitize_stream_string_content_is_unchanged():
+    assert sanitize_stream_payload("hello", event="messages") == "hello"
+    assert sanitize_stream_payload([{"content": "hello"}], event="messages") == [
+        {"content": "hello"}
+    ]

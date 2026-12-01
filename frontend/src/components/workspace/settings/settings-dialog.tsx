@@ -212,41 +212,46 @@ export function SettingsDialog(props: SettingsDialogProps) {
               })}
             </ul>
           </nav>
-          <ScrollArea className="h-full min-h-0 rounded-lg border">
-            <div className="space-y-8 p-6">
-              {activeSection === "account" && <AccountSettingsPage />}
-              {activeSection === "appearance" && <AppearanceSettingsPage />}
-              {activeSection === "memory" && <MemorySettingsPage />}
-              {activeSection === "connectors" && (
-                <ConnectorSettingsPage
-                  settingsOpen={settingsOpen}
-                  onFormOpenChange={setConnectorFormOpen}
-                />
-              )}
-              {activeSection === "models" && (
-                <ModelSettingsPage
-                  settingsOpen={settingsOpen}
-                  onFormOpenChange={setModelFormOpen}
-                />
-              )}
-              {activeSection === "tools" && <ToolSettingsPage />}
-              {activeSection === "skills" && (
-                <SkillSettingsPage
-                  onClose={() => props.onOpenChange?.(false)}
-                />
-              )}
-              {activeSection === "notification" && <NotificationSettingsPage />}
-              {activeSection === "userManagement" && isAdmin && (
-                <UserManagementSettingsPage />
-              )}
-              {activeSection === "inviteCodes" && isAdmin && (
-                <InviteCodeSettingsPage />
-              )}
-              {activeSection === "logViewer" && isAdmin && (
-                <LogViewerSettingsPage />
-              )}
+          {activeSection === "logViewer" && isAdmin ? (
+            <div className="flex h-full min-h-0 flex-col rounded-lg border p-6">
+              <LogViewerSettingsPage />
             </div>
-          </ScrollArea>
+          ) : (
+            <ScrollArea className="h-full min-h-0 rounded-lg border">
+              <div className="space-y-8 p-6">
+                {activeSection === "account" && <AccountSettingsPage />}
+                {activeSection === "appearance" && <AppearanceSettingsPage />}
+                {activeSection === "memory" && <MemorySettingsPage />}
+                {activeSection === "connectors" && (
+                  <ConnectorSettingsPage
+                    settingsOpen={settingsOpen}
+                    onFormOpenChange={setConnectorFormOpen}
+                  />
+                )}
+                {activeSection === "models" && (
+                  <ModelSettingsPage
+                    settingsOpen={settingsOpen}
+                    onFormOpenChange={setModelFormOpen}
+                  />
+                )}
+                {activeSection === "tools" && <ToolSettingsPage />}
+                {activeSection === "skills" && (
+                  <SkillSettingsPage
+                    onClose={() => props.onOpenChange?.(false)}
+                  />
+                )}
+                {activeSection === "notification" && (
+                  <NotificationSettingsPage />
+                )}
+                {activeSection === "userManagement" && isAdmin && (
+                  <UserManagementSettingsPage />
+                )}
+                {activeSection === "inviteCodes" && isAdmin && (
+                  <InviteCodeSettingsPage />
+                )}
+              </div>
+            </ScrollArea>
+          )}
         </div>
       </DialogContent>
     </Dialog>

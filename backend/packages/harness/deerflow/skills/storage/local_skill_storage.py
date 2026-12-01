@@ -25,6 +25,27 @@ logger = logging.getLogger(__name__)
 DEFAULT_SKILLS_CONTAINER_PATH = "/mnt/skills"
 MAX_SKILL_VERSION_SNAPSHOTS = 20
 CUSTOM_SKILL_OWNER_FILE = ".owner.json"
+CUSTOM_SKILL_OWNERS_DIR = ".owners"
+
+
+def read_custom_skill_owner(skill_dir: Path) -> str | None:
+    """Return the owner id recorded next to a custom skill directory.
+
+    ``None`` means "no ownership metadata" (legacy/CLI skills); an empty string
+    means the metadata exists but is unreadable/invalid.
+    """
+    owner_file = skill_dir.parent / CUSTOM_SKILL_OWNERS_DIR / f"{skill_dir.name}.json"
+    if not owner_file.exists():
+        owner_file = skill_dir / CUSTOM_SKILL_OWNER_FILE
+    if not owner_file.exists():
+        return None
+    try:
+        payload = json.loads(owner_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Invalid custom skill owner metadata: %s", owner_file, exc_info=True)
+        return ""
+    owner_id = payload.get("owner_id") if isinstance(payload, dict) else None
+    return str(owner_id).strip() if owner_id else ""
 
 
 class LocalSkillStorage(SkillStorage):
@@ -69,25 +90,15 @@ class LocalSkillStorage(SkillStorage):
         return get_effective_user_id()
 
     @staticmethod
-    def _legacy_owner_file(skill_dir: Path) -> Path:
-        return skill_dir / CUSTOM_SKILL_OWNER_FILE
-
-    def _owner_file(self, skill_dir: Path) -> Path:
-        return self._host_root / SkillCategory.CUSTOM.value / ".owners" / f"{skill_dir.name}.json"
+    def _owner_file(skill_dir: Path) -> Path:
+        return skill_dir.parent / CUSTOM_SKILL_OWNERS_DIR / f"{skill_dir.name}.json"
 
     def _read_custom_skill_owner(self, skill_dir: Path) -> str | None:
-        owner_file = self._owner_file(skill_dir)
-        if not owner_file.exists():
-            owner_file = self._legacy_owner_file(skill_dir)
-        if not owner_file.exists():
-            return None
-        try:
-            payload = json.loads(owner_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            logger.warning("Invalid custom skill owner metadata: %s", owner_file, exc_info=True)
-            return ""
-        owner_id = payload.get("owner_id") if isinstance(payload, dict) else None
-        return str(owner_id).strip() if owner_id else ""
+        return read_custom_skill_owner(skill_dir)
+
+    def get_custom_skill_owner(self, name: str) -> str | None:
+        """Public owner lookup used by the background security rescan."""
+        return read_custom_skill_owner(self.get_custom_skill_dir(self.validate_skill_name(name)))
 
     def _can_access_custom_skill_dir(self, skill_dir: Path) -> bool:
         if not self._enforce_owner_isolation:
@@ -245,6 +256,8 @@ class LocalSkillStorage(SkillStorage):
         archive_path: str | Path,
         *,
         model_name: str | None = None,
+        app_config: object | None = None,
+        allow_system_fallback: bool = False,
     ) -> dict:
         import zipfile
 
@@ -298,6 +311,8 @@ class LocalSkillStorage(SkillStorage):
                 skill_dir,
                 skill_name,
                 model_name=model_name,
+                app_config=app_config,
+                allow_system_fallback=allow_system_fallback,
             )
             warnings = outcome.warnings
 
@@ -333,17 +348,21 @@ class LocalSkillStorage(SkillStorage):
                 status=outcome.status,
                 reason=outcome.reason,
                 reason_code=outcome.reason_code,
+                scan_model=getattr(outcome, "scan_model", None),
+                scan_model_source=getattr(outcome, "scan_model_source", None),
             )
         except OSError:
             logger.warning("Could not write security report for skill %s", skill_name, exc_info=True)
             return
 
         logger.info(
-            "Skill security scan: skill=%s status=%s reason_code=%s warnings=%d reason=%s",
+            "Skill security scan: skill=%s status=%s reason_code=%s warnings=%d model=%s source=%s reason=%s",
             skill_name,
             outcome.status,
             outcome.reason_code,
             len(outcome.warnings),
+            getattr(outcome, "scan_model", None),
+            getattr(outcome, "scan_model_source", None),
             outcome.reason,
         )
 
