@@ -252,7 +252,13 @@ test("mergeMessages shows server human instead of optimistic duplicate after fir
   ]);
 });
 
-test("mergeMessages places optimistic user input before streaming assistant output", () => {
+test("mergeMessages appends optimistic user input after completed assistant output", () => {
+  // While the optimistic human is still visible, the server has not echoed
+  // the new input yet, so any AI already in the thread is a completed
+  // prior turn — never an in-flight reply to the pending input. Inserting
+  // the optimistic human before that AI (the pre-632b20b6 behavior)
+  // reclassified a prior turn's answer as in-flight and produced the
+  // "new question covers the previous Q" misordering.
   const previousHuman = {
     id: "human-1",
     type: "human",
@@ -280,7 +286,7 @@ test("mergeMessages places optimistic user input before streaming assistant outp
       [streamingAi],
       [optimisticHuman],
     ),
-  ).toEqual([previousHuman, previousAi, optimisticHuman, streamingAi]);
+  ).toEqual([previousHuman, previousAi, streamingAi, optimisticHuman]);
 });
 
 test("mergeMessages keeps checkpoint-only clarification card after its AI message", () => {
@@ -633,6 +639,9 @@ test("mergeMessages keeps clarification card before the answer even when the car
 });
 
 test("mergeMessages appends optimistic follow-up after prior turn when history is empty", () => {
+  // The AI in the thread is a completed prior turn, not a reply to the
+  // pending input (the server echoes the new human before any new AI can
+  // exist in thread state), so the optimistic follow-up goes after it.
   const previousHuman = {
     id: "human-1",
     type: "human",
@@ -660,7 +669,7 @@ test("mergeMessages appends optimistic follow-up after prior turn when history i
       [previousHuman, previousAi, streamingAi],
       [optimisticHuman],
     ),
-  ).toEqual([previousHuman, previousAi, optimisticHuman, streamingAi]);
+  ).toEqual([previousHuman, previousAi, streamingAi, optimisticHuman]);
 });
 
 test("mergeMessages appends optimistic follow-up before streaming when prior turn only exists in thread", () => {
@@ -746,6 +755,9 @@ test("mergeMessages does not reorder historical slices with multiple human messa
 });
 
 test("mergeMessages keeps replaced history before optimistic user input", () => {
+  // The streaming AI is the completed reply to the live human (a prior
+  // turn); the optimistic follow-up is the pending new input, so it lands
+  // after the whole completed turn.
   const historyHuman = {
     id: "human-1",
     type: "human",
@@ -769,7 +781,7 @@ test("mergeMessages keeps replaced history before optimistic user input", () => 
 
   expect(
     mergeMessages([historyHuman], [liveHuman, streamingAi], [optimisticHuman]),
-  ).toEqual([liveHuman, optimisticHuman, streamingAi]);
+  ).toEqual([liveHuman, streamingAi, optimisticHuman]);
 });
 
 test("getVisibleOptimisticMessages keeps optimistic user input until server human arrives", () => {
