@@ -44,6 +44,10 @@ from deerflow.skills.storage.local_skill_storage import read_custom_skill_owner
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_SCAN_ATTEMPTS = 6
+# Terminal reason written once a skill burns its background rescan budget.  The
+# status stays ``unscanned`` (visibility semantics unchanged) but the reason no
+# longer suggests that another attempt is queued.
+RESCAN_BUDGET_EXHAUSTED_REASON = "rescan budget exhausted; manual rescan required"
 
 
 class RescanResult(TypedDict):
@@ -107,8 +111,13 @@ async def rescan_skill_dir(
     app_config: AppConfig | None = None,
     model_name: str | None = None,
     allow_system_fallback: bool = False,
+    max_attempts: int = DEFAULT_MAX_SCAN_ATTEMPTS,
 ) -> RescanResult:
     """Rescan one skill if it is still ``unscanned``.
+
+    ``max_attempts`` is the per-skill background budget.  When this attempt
+    reaches it, the persisted reason becomes a terminal
+    :data:`RESCAN_BUDGET_EXHAUSTED_REASON` (the status stays ``unscanned``).
 
     Returns ``{"scanned", "status", "reason", "changed"}``; ``status`` is
     ``None`` when another scan for the same directory is already in flight.
@@ -156,6 +165,12 @@ async def rescan_skill_dir(
                 warnings = []
                 reason_code = None
                 attempts = 0
+
+            if status == STATUS_UNSCANNED and attempts >= max_attempts:
+                # This attempt consumed the last slot; the skill is no longer a
+                # queue candidate, so expose a terminal reason instead of the
+                # misleading "pending background rescan".
+                reason = RESCAN_BUDGET_EXHAUSTED_REASON
 
             record_scan_result(
                 skill_dir,
@@ -259,6 +274,7 @@ async def rescan_unscanned_skills(
                 app_config=scan_config,
                 model_name=model_name,
                 allow_system_fallback=allow_system_fallback,
+                max_attempts=max_attempts,
             )
 
     results = await asyncio.gather(*(_one(skill_dir) for skill_dir in batch), return_exceptions=True)

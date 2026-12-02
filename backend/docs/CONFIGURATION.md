@@ -30,6 +30,26 @@ models:
     api_key: $OPENAI_API_KEY       # API key (use env var)
 ```
 
+#### Output token defaults (per-user custom models)
+
+Custom models do not store `max_tokens`. The runtime applies one of these
+fallbacks when materialising the database row; a model with
+`supports_thinking: true` gets the larger budget because reasoning tokens and
+the answer share the same completion cap.
+
+```yaml
+model_defaults:
+  default_max_tokens: 8192    # non-thinking models
+  thinking_max_tokens: 16384  # thinking models (reasoning + answer)
+  max_output_tokens: 32768    # ceiling for the one-step truncation retry
+```
+
+All keys are optional and default to the values shown above. When a model
+returns an empty answer with `finish_reason=length`, DeerFlow retries once with
+a doubled cap (bounded by `max_output_tokens` and, for published runs, the
+remaining run budget) before failing with an actionable message. Models declared
+directly under `models:` keep their own `max_tokens` and are unaffected.
+
 #### Per-user custom models (Settings UI)
 
 Users can add private LLM configurations from **Settings → Models**. These are stored per account in the database (not in `config.yaml`) and merged into the runtime model list for chat and scheduled tasks.

@@ -20,6 +20,8 @@ from deerflow.skills.security_report import (
     write_security_report,
 )
 from deerflow.skills.security_rescan import (
+    DEFAULT_MAX_SCAN_ATTEMPTS,
+    RESCAN_BUDGET_EXHAUSTED_REASON,
     list_unscanned_skill_dirs,
     rescan_skill_dir,
     rescan_unscanned_skills,
@@ -298,6 +300,60 @@ def test_content_edit_resets_scan_attempts(tmp_path):
     mark_skill_unscanned(skill_dir, reason="edited")
 
     assert read_security_report(skill_dir)["scan_attempts"] == 0
+
+
+def test_rescan_writes_terminal_reason_on_the_last_budget_attempt(tmp_path, monkeypatch):
+    skills_root = tmp_path / "skills"
+    skill_dir = _make_skill_dir(tmp_path)
+    mark_skill_unscanned(skill_dir)
+
+    async def _screen(path: Path, name: str, **_: object) -> ScreeningOutcome:
+        return ScreeningOutcome(warnings=[], status=STATUS_UNSCANNED, reason="model unavailable")
+
+    monkeypatch.setattr("deerflow.skills.security_rescan._screen_skill_archive_contents", _screen)
+
+    # Attempt N-1: still queued, reason keeps the scanner's pending wording.
+    asyncio.run(rescan_skill_dir(skill_dir, max_attempts=2))
+    report = read_security_report(skill_dir)
+    assert report["scan_attempts"] == 1
+    assert report["reason"] == "model unavailable"
+    assert list_unscanned_skill_dirs(skills_root, max_attempts=2) == [skill_dir]
+
+    # Attempt N: budget exhausted -> terminal reason, status stays unscanned.
+    asyncio.run(rescan_skill_dir(skill_dir, max_attempts=2))
+    report = read_security_report(skill_dir)
+    assert report["scan_attempts"] == 2
+    assert report["reason"] == RESCAN_BUDGET_EXHAUSTED_REASON
+    assert read_security_status(skill_dir)["status"] == STATUS_UNSCANNED
+
+    # Attempt N+1: no longer a candidate.
+    assert list_unscanned_skill_dirs(skills_root, max_attempts=2) == []
+
+
+def test_rescan_batch_does_not_pick_up_exhausted_skills(tmp_path, monkeypatch):
+    skills_root = tmp_path / "skills"
+    skill_dir = _make_skill_dir(tmp_path)
+    mark_skill_unscanned(skill_dir)
+    record_scan_result(
+        skill_dir,
+        status=STATUS_UNSCANNED,
+        reason="model unavailable",
+        warnings=[],
+        scan_attempts=DEFAULT_MAX_SCAN_ATTEMPTS,
+    )
+
+    calls: list[Path] = []
+
+    async def _screen(path: Path, name: str, **_: object) -> ScreeningOutcome:
+        calls.append(path)
+        return ScreeningOutcome(warnings=[], status=STATUS_UNSCANNED, reason="model unavailable")
+
+    monkeypatch.setattr("deerflow.skills.security_rescan._screen_skill_archive_contents", _screen)
+
+    summary = asyncio.run(rescan_unscanned_skills(skills_root))
+
+    assert calls == []
+    assert summary["candidates"] == 0
 
 
 def _skill(name: str, skill_dir: Path) -> Skill:

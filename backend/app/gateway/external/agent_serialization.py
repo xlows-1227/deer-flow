@@ -7,6 +7,11 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
+from deerflow.agents.middlewares.empty_assistant_guard import (
+    EMPTY_ASSISTANT_MESSAGE_TEXT,
+    EMPTY_ASSISTANT_TRUNCATED_TEXT,
+    NO_SENDABLE_MESSAGES_TEXT,
+)
 from deerflow.agents.middlewares.llm_error_handling_middleware import (
     LLM_PUBLIC_ERROR_TEXTS,
 )
@@ -307,10 +312,15 @@ def _status(value: Any) -> str:
 
 
 # Safe, non-sensitive failure messages that may be returned on the public API.
+# Everything here is a fixed, user-facing string defined next to the code that
+# raises it; raw provider/runtime error text is never added to this set.
 _PUBLIC_RUN_ERROR_ALLOWLIST = frozenset(
     {
         "The run failed.",
         PUBLISHED_RUN_TOKEN_BUDGET_ERROR,
+        EMPTY_ASSISTANT_MESSAGE_TEXT,
+        EMPTY_ASSISTANT_TRUNCATED_TEXT,
+        NO_SENDABLE_MESSAGES_TEXT,
         *LLM_PUBLIC_ERROR_TEXTS,
     }
 )

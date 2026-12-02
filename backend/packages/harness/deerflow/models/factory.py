@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import re
+import threading
 import time
 from typing import Any
 
@@ -500,26 +502,500 @@ def _enable_stream_usage_by_default(model_use_path: str, model_settings_from_con
         model_settings_from_config["stream_usage"] = True
 
 
-def _normalize_provider_reasoning_effort(model_use_path: str, model_settings_from_config: dict, kwargs: dict) -> None:
-    """Normalize frontend reasoning effort labels for providers with narrower enums."""
-    if model_use_path not in {
-        "langchain_deepseek:ChatDeepSeek",
-        "deerflow.models.patched_deepseek:PatchedChatDeepSeek",
-    }:
+# ---------------------------------------------------------------------------
+# Reasoning-effort allow-list mapping
+#
+# DeerFlow's internal effort labels are minimal/low/medium/high, but provider
+# gateways may expose a narrower or differently named vocabulary (for example
+# ``low/medium/xhigh``).  Before an effort value reaches the final model kwargs
+# we map it onto the model's allowed set so an unsupported label can never be
+# sent (the provider would reject it with HTTP 400).
+# ---------------------------------------------------------------------------
+
+_EFFORT_STRENGTH_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_RANK: dict[str, int] = {value: index for index, value in enumerate(_EFFORT_STRENGTH_ORDER)}
+
+# Protocol defaults used when a model does not declare an explicit allow-list.
+# DeepSeek accepts low/medium/high plus the stronger max/xhigh labels and has no
+# ``minimal``.
+_PROTOCOL_DEFAULT_REASONING_EFFORTS: dict[str, frozenset[str]] = {
+    "langchain_deepseek:ChatDeepSeek": frozenset({"low", "medium", "high", "max", "xhigh"}),
+    "deerflow.models.patched_deepseek:PatchedChatDeepSeek": frozenset({"low", "medium", "high", "max", "xhigh"}),
+}
+
+# Mapping happens on every model creation; log each distinct mapping only once
+# so a scheduled task firing every minute does not flood the log.
+_logged_effort_mappings: set[tuple[str, str, str]] = set()
+
+
+def _resolve_reasoning_effort_allowlist(
+    model_config: Any,
+    model_use_path: str,
+    *,
+    model_name: str | None = None,
+) -> tuple[set[str] | None, str]:
+    """Return (allowed values, source) with explicit config beating protocol defaults."""
+    explicit = getattr(model_config, "supported_reasoning_efforts", None) or []
+    explicit_values = {str(value).strip().lower() for value in explicit if str(value).strip()}
+    if explicit_values:
+        return explicit_values, "model_config"
+
+    if model_name:
+        learned = _learned_effort_allowlists.get((_effective_user_id(), model_name))
+        if learned:
+            return set(learned), "learned_cache"
+
+    protocol_values = _PROTOCOL_DEFAULT_REASONING_EFFORTS.get(model_use_path)
+    if protocol_values:
+        return set(protocol_values), "protocol_default"
+
+    return None, "unrestricted"
+
+
+def _map_reasoning_effort(value: Any, allowed: set[str]) -> str:
+    """Map an effort value onto ``allowed``.
+
+    Exact matches win; otherwise the nearest stronger value is used, falling
+    back to the nearest weaker value when nothing stronger exists.
+    """
+    normalized = str(value).strip().lower()
+    if normalized in allowed:
+        return normalized
+
+    requested_rank = _EFFORT_RANK.get(normalized)
+    ranked_allowed = sorted(
+        (_EFFORT_RANK[item], item) for item in allowed if item in _EFFORT_RANK
+    )
+    if requested_rank is None or not ranked_allowed:
+        # Unknown vocabulary on one side: pick deterministically so a value
+        # outside the allow-list is never sent.
+        return sorted(allowed)[0]
+
+    stronger = [(rank, item) for rank, item in ranked_allowed if rank > requested_rank]
+    if stronger:
+        return min(stronger, key=lambda pair: (pair[0] - requested_rank, pair[0]))[1]
+
+    weaker = [(rank, item) for rank, item in ranked_allowed if rank < requested_rank]
+    if weaker:
+        return min(weaker, key=lambda pair: (requested_rank - pair[0], -pair[0]))[1]
+
+    return sorted(allowed)[0]
+
+
+def _apply_reasoning_effort_allowlist(
+    model_name: str,
+    model_config: Any,
+    model_use_path: str,
+    model_settings_from_config: dict,
+    kwargs: dict,
+) -> None:
+    """Rewrite any outgoing reasoning_effort to a value the model accepts."""
+    allowed, source = _resolve_reasoning_effort_allowlist(
+        model_config,
+        model_use_path,
+        model_name=model_name,
+    )
+    if allowed is None:
         return
 
-    deepseek_reasoning_effort = {
-        "minimal": "low",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "max": "max",
-        "xhigh": "xhigh",
-    }
     for settings in (model_settings_from_config, kwargs):
-        effort = settings.get("reasoning_effort")
-        if effort in deepseek_reasoning_effort:
-            settings["reasoning_effort"] = deepseek_reasoning_effort[effort]
+        if "reasoning_effort" not in settings:
+            continue
+        original = settings["reasoning_effort"]
+        if original is None:
+            continue
+        mapped = _map_reasoning_effort(original, allowed)
+        settings["reasoning_effort"] = mapped
+        if mapped == original:
+            continue
+
+        log_key = (str(model_name), str(original), mapped)
+        if log_key in _logged_effort_mappings:
+            continue
+        _logged_effort_mappings.add(log_key)
+        logger.info(
+            "Mapped reasoning_effort for model %r: %r -> %r (allowed=%s, source=%s)",
+            model_name,
+            original,
+            mapped,
+            sorted(allowed),
+            source,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-effort auto-learning
+#
+# Some gateways reject an effort label that is not in their vocabulary, e.g.
+# ``Unexpected reasoning effort high. Supported types are xhigh (default),
+# medium, and low.``  Instead of asking operators to hand-maintain the
+# allow-list, we learn it from the provider's 400 response, persist it on the
+# user model row, and retry the rejected call once with a mapped value.  The
+# retry is transparent to the caller and never repeats more than once.
+# ---------------------------------------------------------------------------
+
+_EFFORT_LEARN_KEYWORD_RE = re.compile(r"\b(?:supported|expected|valid|allowed)\b")
+_EFFORT_TOKEN_RE = re.compile(r"[a-z][a-z0-9_\-]{0,24}")
+_EFFORT_LEARN_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "be",
+        "default",
+        "following",
+        "for",
+        "is",
+        "must",
+        "of",
+        "one",
+        "only",
+        "option",
+        "options",
+        "or",
+        "please",
+        "should",
+        "the",
+        "these",
+        "those",
+        "to",
+        "type",
+        "types",
+        "use",
+        "value",
+        "values",
+        "with",
+    }
+)
+# Candidates must include a label we already understand; this keeps a 400 that
+# merely lists *models* (e.g. "Allowed models: gpt-4o, gpt-4o-mini") from being
+# mistaken for an effort vocabulary.
+_KNOWN_EFFORT_LABELS = frozenset(_EFFORT_RANK) | {"none", "auto"}
+
+# Per-(user, model) allow-lists learned at runtime, plus a lock per key so
+# concurrent requests racing on the same 400 persist the list only once.
+_learned_effort_allowlists: dict[tuple[str, str], frozenset[str]] = {}
+_effort_learn_locks: dict[tuple[str, str], asyncio.Lock] = {}
+_effort_learn_locks_guard = threading.Lock()
+
+
+def _effective_user_id() -> str:
+    try:
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        return get_effective_user_id()
+    except Exception:
+        return "default"
+
+
+def _reasoning_effort_autolearn_enabled() -> bool:
+    try:
+        return bool(getattr(get_app_config(), "reasoning_effort_autolearn", True))
+    except Exception:
+        return True
+
+
+def _extract_error_status(exc: BaseException) -> int | None:
+    """Best-effort HTTP status extraction from provider SDK exceptions."""
+    for candidate in (exc, getattr(exc, "response", None)):
+        if candidate is None:
+            continue
+        status = getattr(candidate, "status_code", None)
+        if isinstance(status, int):
+            return status
+        if isinstance(status, str) and status.isdigit():
+            return int(status)
+    match = re.search(r"(?:error code|status(?: code)?)[:\s]*(\d{3})", str(exc), re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _parse_supported_efforts_from_error(text: str) -> list[str] | None:
+    """Extract the accepted effort values from a provider error message."""
+    if not text:
+        return None
+    lowered = text.lower()
+    for keyword in _EFFORT_LEARN_KEYWORD_RE.finditer(lowered):
+        tail = lowered[keyword.start():]
+        segment_match = re.search(
+            r"[^.;\n]{0,80}?(?:are|is|one\s+of|[:=])\s*([^.;\n]+)",
+            tail,
+        )
+        if segment_match is None:
+            continue
+        candidates: list[str] = []
+        for token in _EFFORT_TOKEN_RE.findall(segment_match.group(1)):
+            if token in _EFFORT_LEARN_STOPWORDS or token in candidates:
+                continue
+            candidates.append(token)
+        if len(candidates) >= 2 and _KNOWN_EFFORT_LABELS.intersection(candidates):
+            return candidates
+    return None
+
+
+def _plan_effort_recovery(exc: BaseException) -> tuple[bool, list[str] | None] | None:
+    """Decide whether an exception is an effort-vocabulary rejection.
+
+    Returns ``(True, candidates)`` when a supported list was parsed,
+    ``(False, None)`` when the rejection is effort-related but unparseable, and
+    ``None`` when the exception is unrelated (auth, missing model, …).
+    """
+    if _extract_error_status(exc) != 400:
+        return None
+    text = str(exc)
+    lowered = text.lower()
+    if not _EFFORT_LEARN_KEYWORD_RE.search(lowered):
+        return None
+    candidates = _parse_supported_efforts_from_error(text)
+    if candidates:
+        return True, candidates
+    if "reasoning" in lowered or "effort" in lowered:
+        return False, None
+    return None
+
+
+def _get_instance_effort(instance: Any) -> str | None:
+    value = getattr(instance, "reasoning_effort", None)
+    if value is None:
+        model_kwargs = getattr(instance, "model_kwargs", None)
+        if isinstance(model_kwargs, dict):
+            value = model_kwargs.get("reasoning_effort")
+    return None if value is None else str(value)
+
+
+def _set_instance_effort(instance: Any, value: str | None) -> None:
+    try:
+        setattr(instance, "reasoning_effort", value)
+        return
+    except Exception:
+        pass
+    model_kwargs = getattr(instance, "model_kwargs", None)
+    if isinstance(model_kwargs, dict):
+        if value is None:
+            model_kwargs.pop("reasoning_effort", None)
+        else:
+            model_kwargs["reasoning_effort"] = value
+
+
+def _effort_learn_lock(key: tuple[str, str]) -> asyncio.Lock:
+    with _effort_learn_locks_guard:
+        lock = _effort_learn_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _effort_learn_locks[key] = lock
+        return lock
+
+
+async def _write_learned_allowlist(user_id: str, model_name: str, allowed: set[str]) -> None:
+    try:
+        from deerflow.user_models.service import make_user_model_service
+
+        service = make_user_model_service()
+        await service.learn_supported_reasoning_efforts(user_id, model_name, sorted(allowed))
+    except Exception as exc:  # persistence is best-effort; in-memory cache still applies
+        logger.warning(
+            "Could not persist learned reasoning_effort allow-list for model %r: %s",
+            model_name,
+            exc,
+        )
+
+
+async def _persist_learned_allowlist(
+    user_id: str,
+    model_name: str,
+    allowed: set[str],
+) -> tuple[set[str], bool]:
+    """Cache + persist the learned allow-list once per (user, model)."""
+    key = (user_id, model_name)
+    async with _effort_learn_lock(key):
+        existing = _learned_effort_allowlists.get(key)
+        if existing is not None:
+            return set(existing), False
+        _learned_effort_allowlists[key] = frozenset(allowed)
+        await _write_learned_allowlist(user_id, model_name, allowed)
+        return set(allowed), True
+
+
+def _persist_learned_allowlist_sync(
+    user_id: str,
+    model_name: str,
+    allowed: set[str],
+) -> tuple[set[str], bool]:
+    """Synchronous wrapper used by blocking model entrypoints."""
+    key = (user_id, model_name)
+    existing = _learned_effort_allowlists.get(key)
+    if existing is not None:
+        return set(existing), False
+    _learned_effort_allowlists[key] = frozenset(allowed)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None:
+        loop.create_task(_write_learned_allowlist(user_id, model_name, allowed))
+    else:
+        asyncio.run(_write_learned_allowlist(user_id, model_name, allowed))
+    return set(allowed), True
+
+
+def _prepare_effort_recovery(
+    exc: BaseException,
+    instance: Any,
+) -> tuple[str, bool, list[str] | None] | None:
+    """Return ``(current_effort, learned, candidates)`` when recovery applies."""
+    plan = _plan_effort_recovery(exc)
+    if plan is None:
+        return None
+    current = _get_instance_effort(instance)
+    if current is None:
+        return None
+    learned, candidates = plan
+    return current, learned, candidates
+
+
+async def _recover_from_effort_rejection(exc: BaseException, instance: Any, model_name: str) -> bool:
+    prepared = _prepare_effort_recovery(exc, instance)
+    if prepared is None:
+        return False
+    current, learned, candidates = prepared
+    if learned and candidates:
+        allowed, newly_learned = await _persist_learned_allowlist(
+            _effective_user_id(), model_name, set(candidates)
+        )
+        target = _map_reasoning_effort(current, allowed)
+        _set_instance_effort(instance, target)
+        if newly_learned:
+            logger.info(
+                "Learned reasoning_effort values from provider error for model %r: "
+                "%r -> %r (allowed=%s, source=provider_error)",
+                model_name,
+                current,
+                target,
+                sorted(allowed),
+            )
+        return True
+
+    _set_instance_effort(instance, None)
+    logger.info(
+        "Provider rejected reasoning_effort for model %r but no supported values were "
+        "parseable; retrying once without reasoning_effort (original=%r, source=provider_error)",
+        model_name,
+        current,
+    )
+    return True
+
+
+def _recover_from_effort_rejection_sync(exc: BaseException, instance: Any, model_name: str) -> bool:
+    prepared = _prepare_effort_recovery(exc, instance)
+    if prepared is None:
+        return False
+    current, learned, candidates = prepared
+    if learned and candidates:
+        allowed, newly_learned = _persist_learned_allowlist_sync(
+            _effective_user_id(), model_name, set(candidates)
+        )
+        target = _map_reasoning_effort(current, allowed)
+        _set_instance_effort(instance, target)
+        if newly_learned:
+            logger.info(
+                "Learned reasoning_effort values from provider error for model %r: "
+                "%r -> %r (allowed=%s, source=provider_error)",
+                model_name,
+                current,
+                target,
+                sorted(allowed),
+            )
+        return True
+
+    _set_instance_effort(instance, None)
+    logger.info(
+        "Provider rejected reasoning_effort for model %r but no supported values were "
+        "parseable; retrying once without reasoning_effort (original=%r, source=provider_error)",
+        model_name,
+        current,
+    )
+    return True
+
+
+def _apply_reasoning_effort_autolearn(instance: BaseChatModel, model_name: str) -> None:
+    """Retry a rejected call once after learning the provider's effort vocabulary."""
+    if getattr(instance, "_deerflow_effort_autolearn", False):
+        return
+    object.__setattr__(instance, "_deerflow_effort_autolearn", True)
+
+    orig_agenerate = getattr(instance, "_agenerate", None)
+    orig_generate = getattr(instance, "_generate", None)
+    orig_astream = getattr(instance, "_astream", None)
+    orig_stream = getattr(instance, "_stream", None)
+
+    if callable(orig_agenerate):
+
+        async def wrapped_agenerate(messages, *args, **kwargs):
+            try:
+                return await orig_agenerate(messages, *args, **kwargs)
+            except Exception as exc:
+                if not _reasoning_effort_autolearn_enabled() or not await _recover_from_effort_rejection(
+                    exc, instance, model_name
+                ):
+                    raise
+            return await orig_agenerate(messages, *args, **kwargs)
+
+        object.__setattr__(instance, "_agenerate", wrapped_agenerate)
+
+    if callable(orig_generate):
+
+        def wrapped_generate(messages, *args, **kwargs):
+            try:
+                return orig_generate(messages, *args, **kwargs)
+            except Exception as exc:
+                if not _reasoning_effort_autolearn_enabled() or not _recover_from_effort_rejection_sync(
+                    exc, instance, model_name
+                ):
+                    raise
+            return orig_generate(messages, *args, **kwargs)
+
+        object.__setattr__(instance, "_generate", wrapped_generate)
+
+    if callable(orig_astream):
+
+        async def wrapped_astream(messages, *args, **kwargs):
+            yielded = False
+            try:
+                async for chunk in orig_astream(messages, *args, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded or not _reasoning_effort_autolearn_enabled() or not await _recover_from_effort_rejection(
+                    exc, instance, model_name
+                ):
+                    raise
+            async for chunk in orig_astream(messages, *args, **kwargs):
+                yield chunk
+
+        object.__setattr__(instance, "_astream", wrapped_astream)
+
+    if callable(orig_stream):
+
+        def wrapped_stream(messages, *args, **kwargs):
+            yielded = False
+            try:
+                for chunk in orig_stream(messages, *args, **kwargs):
+                    yielded = True
+                    yield chunk
+                return
+            except Exception as exc:
+                if yielded or not _reasoning_effort_autolearn_enabled() or not _recover_from_effort_rejection_sync(
+                    exc, instance, model_name
+                ):
+                    raise
+            yield from orig_stream(messages, *args, **kwargs)
+
+        object.__setattr__(instance, "_stream", wrapped_stream)
 
 
 _ANTHROPIC_MODEL_USE_PREFIXES = (
@@ -604,6 +1080,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
             "description",
             "supports_thinking",
             "supports_reasoning_effort",
+            "supported_reasoning_efforts",
             "when_thinking_enabled",
             "when_thinking_disabled",
             "thinking",
@@ -652,6 +1129,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
         elif has_thinking_settings and effective_wte.get("thinking", {}).get("type"):
             # Native langchain_anthropic: thinking is a direct constructor parameter
             model_settings_from_config["thinking"] = {"type": "disabled"}
+    apply_effort_autolearn = False
     if not model_config.supports_reasoning_effort:
         kwargs.pop("reasoning_effort", None)
         model_settings_from_config.pop("reasoning_effort", None)
@@ -674,7 +1152,14 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
                 dropped_effort,
             )
     else:
-        _normalize_provider_reasoning_effort(model_config.use, model_settings_from_config, kwargs)
+        _apply_reasoning_effort_allowlist(
+            name,
+            model_config,
+            model_config.use,
+            model_settings_from_config,
+            kwargs,
+        )
+        apply_effort_autolearn = True
 
     _enable_stream_usage_by_default(model_config.use, model_settings_from_config)
 
@@ -714,6 +1199,9 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     # TypeError when both dicts contain the same key.
     final_kwargs = {**model_settings_from_config, **kwargs}
     model_instance = model_class(**final_kwargs)
+
+    if apply_effort_autolearn:
+        _apply_reasoning_effort_autolearn(model_instance, name)
 
     if attach_tracing:
         callbacks = build_tracing_callbacks()

@@ -55,6 +55,7 @@ import { cn } from "@/lib/utils";
 
 import { useOnboardingGuide } from "../onboarding/onboarding-guide-provider";
 
+import { SettingsDialogSlot } from "./settings-dialog-slots";
 import { SettingsSection } from "./settings-section";
 
 type ModelForm = {
@@ -447,7 +448,8 @@ export function ModelSettingsPage({
         </div>
       )}
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <SettingsDialogSlot slot="model">
+        <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
         {/* During onboarding, the guide UI (spotlight card, image lightbox)
             renders in a body-level portal outside this dialog's DOM. Clicks
             on it would be treated as "outside" by Radix DismissableLayer and
@@ -699,7 +701,8 @@ export function ModelSettingsPage({
             </DialogFooter>
           </div>
         </DialogContent>
-      </Dialog>
+        </Dialog>
+      </SettingsDialogSlot>
     </SettingsSection>
   );
 }

@@ -54,6 +54,17 @@ publishing:
   #     output_usd_per_million_tokens: 0
 
 # ============================================================================
+# Model Defaults (per-user custom models)
+# ============================================================================
+# Per-user custom models do not store max_tokens; these fallbacks are applied
+# when a user model row is materialised at runtime. Thinking models get the
+# larger budget because reasoning and answer share the same completion cap.
+model_defaults:
+  default_max_tokens: 8192
+  thinking_max_tokens: 16384
+  max_output_tokens: 32768
+
+# ============================================================================
 # Models Configuration
 # ============================================================================
 # Configure available LLM models for the agent to use

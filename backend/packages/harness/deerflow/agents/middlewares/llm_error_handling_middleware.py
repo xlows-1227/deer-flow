@@ -23,6 +23,7 @@ from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.empty_assistant_guard import (
     EmptyAssistantMessageError,
+    EmptyAssistantOutputTruncatedError,
     NoSendableMessagesError,
     ai_message_has_payload,
     drop_unactionable_assistant_messages,
@@ -40,6 +41,9 @@ logger = logging.getLogger(__name__)
 # limit").  Concurrency-related 403s are retried via _BUSY_PATTERNS below;
 # auth-related 403s fall through to _AUTH_PATTERNS and are not retried.
 _RETRIABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+# Providers report an exhausted output budget as "length" (OpenAI-compatible)
+# or "max_tokens" (Anthropic). Retrying such a response cannot help.
+_TRUNCATION_FINISH_REASONS = frozenset({"length", "max_tokens"})
 _BUSY_PATTERNS = (
     "server busy",
     "temporarily unavailable",
@@ -117,12 +121,14 @@ LLM_QUOTA_ERROR_TEXT = "当前模型账户额度不足，请联系管理员充�
 LLM_AUTH_ERROR_TEXT = "当前模型账户认证失败，请检查 API Key 是否正确。"
 LLM_BUSY_ERROR_TEXT = "服务暂时繁忙，请稍后重试。"
 LLM_GENERIC_ERROR_TEXT = "抱歉，服务暂时不可用，请稍后重试。"
+LLM_CIRCUIT_BREAKER_TEXT = "服务连续失败过多，熔断器已触发，请稍后再试。"
 LLM_PUBLIC_ERROR_TEXTS = frozenset(
     {
         LLM_QUOTA_ERROR_TEXT,
         LLM_AUTH_ERROR_TEXT,
         LLM_BUSY_ERROR_TEXT,
         LLM_GENERIC_ERROR_TEXT,
+        LLM_CIRCUIT_BREAKER_TEXT,
     }
 )
 
@@ -152,6 +158,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         self.circuit_failure_threshold = app_config.circuit_breaker.failure_threshold
         self.circuit_recovery_timeout_sec = app_config.circuit_breaker.recovery_timeout_sec
+        self._max_output_tokens = int(
+            getattr(getattr(app_config, "model_defaults", None), "max_output_tokens", 32768)
+        )
 
         # Circuit Breaker state
         self._circuit_lock = threading.Lock()
@@ -271,7 +280,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return f"LLM 请求第 {attempt}/{self.retry_max_attempts} 次重试：{reason_text}。{seconds} 秒后重试。"
 
     def _build_circuit_breaker_message(self) -> str:
-        return "服务连续失败过多，熔断器已触发，请稍后再试。"
+        return LLM_CIRCUIT_BREAKER_TEXT
 
     def _build_user_message(self, exc: BaseException, reason: str) -> str:
         if reason == "quota":
@@ -460,6 +469,25 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 )
 
     @staticmethod
+    def _response_finish_reason(response: ModelCallResult) -> str | None:
+        """Return the provider finish reason for the response, if reported."""
+        if isinstance(response, AIMessage):
+            messages: list[Any] = [response]
+        else:
+            result = getattr(response, "result", None)
+            messages = result if isinstance(result, list) else []
+        for message in messages:
+            if not isinstance(message, AIMessage):
+                continue
+            metadata = getattr(message, "response_metadata", None) or {}
+            if not isinstance(metadata, dict):
+                continue
+            reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+            if reason:
+                return str(reason).lower()
+        return None
+
+    @staticmethod
     def _log_empty_response_diagnostics(
         response: ModelCallResult,
         empty_attempt: int,
@@ -527,12 +555,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
         if self._check_circuit():
-            return AIMessage(content=self._build_circuit_breaker_message())
+            raise LLMCallFailedError(
+                self._build_circuit_breaker_message(), reason="circuit_open"
+            )
 
         request = self._filter_request_messages(request)
 
         retry_count = 0
         empty_retry_count = 0
+        escalated_cap: int | None = None
         while True:
             try:
                 response = handler(request)
@@ -545,6 +576,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         self._circuit_probe_in_flight = False
                 raise
             except Exception as exc:
+                if escalated_cap is not None and _extract_status_code(exc) == 400:
+                    logger.warning(
+                        "Escalated max_tokens=%d was rejected by the provider: %s",
+                        escalated_cap,
+                        _extract_error_detail(exc),
+                    )
+                    raise EmptyAssistantOutputTruncatedError(
+                        "escalated max_tokens rejected by provider"
+                    ) from exc
                 retriable, reason = self._classify_error(exc)
                 if retriable and retry_count < self.retry_max_attempts:
                     retry_count += 1
@@ -577,6 +617,25 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             except EmptyAssistantMessageError:
                 empty_retry_count += 1
                 self._log_empty_response_diagnostics(response, empty_retry_count)
+                if self._response_finish_reason(response) in _TRUNCATION_FINISH_REASONS:
+                    if escalated_cap is not None:
+                        raise EmptyAssistantOutputTruncatedError(
+                            "output still truncated after escalating max_tokens"
+                        )
+                    current_cap = _current_output_cap(request)
+                    new_cap = min(current_cap * 2, self._max_output_tokens) if current_cap > 0 else 0
+                    if new_cap <= current_cap:
+                        raise EmptyAssistantOutputTruncatedError(
+                            "no headroom to escalate the output token limit"
+                        )
+                    logger.info(
+                        "Output truncated, retrying with higher cap: %d -> %d",
+                        current_cap,
+                        new_cap,
+                    )
+                    escalated_cap = new_cap
+                    request = _with_max_tokens(request, new_cap)
+                    continue
                 if empty_retry_count > 1:
                     raise
                 # One in-place retry: a provider can end a stream without
@@ -593,12 +652,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
         if self._check_circuit():
-            return AIMessage(content=self._build_circuit_breaker_message())
+            raise LLMCallFailedError(
+                self._build_circuit_breaker_message(), reason="circuit_open"
+            )
 
         request = self._filter_request_messages(request)
 
         retry_count = 0
         empty_retry_count = 0
+        escalated_cap: int | None = None
         while True:
             try:
                 response = await handler(request)
@@ -611,6 +673,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         self._circuit_probe_in_flight = False
                 raise
             except Exception as exc:
+                if escalated_cap is not None and _extract_status_code(exc) == 400:
+                    logger.warning(
+                        "Escalated max_tokens=%d was rejected by the provider: %s",
+                        escalated_cap,
+                        _extract_error_detail(exc),
+                    )
+                    raise EmptyAssistantOutputTruncatedError(
+                        "escalated max_tokens rejected by provider"
+                    ) from exc
                 retriable, reason = self._classify_error(exc)
                 if retriable and retry_count < self.retry_max_attempts:
                     retry_count += 1
@@ -643,6 +714,25 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             except EmptyAssistantMessageError:
                 empty_retry_count += 1
                 self._log_empty_response_diagnostics(response, empty_retry_count)
+                if self._response_finish_reason(response) in _TRUNCATION_FINISH_REASONS:
+                    if escalated_cap is not None:
+                        raise EmptyAssistantOutputTruncatedError(
+                            "output still truncated after escalating max_tokens"
+                        )
+                    current_cap = _current_output_cap(request)
+                    new_cap = min(current_cap * 2, self._max_output_tokens) if current_cap > 0 else 0
+                    if new_cap <= current_cap:
+                        raise EmptyAssistantOutputTruncatedError(
+                            "no headroom to escalate the output token limit"
+                        )
+                    logger.info(
+                        "Output truncated, retrying with higher cap: %d -> %d",
+                        current_cap,
+                        new_cap,
+                    )
+                    escalated_cap = new_cap
+                    request = _with_max_tokens(request, new_cap)
+                    continue
                 if empty_retry_count > 1:
                     raise
                 # Single in-place retry, same empty check on the next pass.
@@ -759,6 +849,31 @@ def _extract_status_code(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     return status if isinstance(status, int) else None
+
+
+def _current_output_cap(request: Any) -> int:
+    """Return the max_tokens currently in effect for this request."""
+    settings = getattr(request, "model_settings", None)
+    value = settings.get("max_tokens") if isinstance(settings, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        value = getattr(getattr(request, "model", None), "max_tokens", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return 0
+
+
+def _with_max_tokens(request: Any, value: int) -> Any:
+    """Return a request whose next model call uses the given output cap."""
+    settings = dict(getattr(request, "model_settings", None) or {})
+    settings["max_tokens"] = value
+    override = getattr(request, "override", None)
+    if callable(override):
+        return override(model_settings=settings)
+    try:
+        request.model_settings = settings
+    except Exception:
+        pass
+    return request
 
 
 def _extract_retry_after_ms(exc: BaseException) -> int | None:

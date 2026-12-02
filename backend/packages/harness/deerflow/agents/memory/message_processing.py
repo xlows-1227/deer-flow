@@ -55,10 +55,17 @@ def extract_message_text(message: Any) -> str:
 
 def filter_messages_for_memory(messages: list[Any]) -> list[Any]:
     """Keep only user inputs and final assistant responses for memory updates."""
+    from deerflow.agents.middlewares.empty_assistant_guard import is_error_marked_message
+
     filtered = []
     skip_next_ai = False
     for msg in messages:
         msg_type = getattr(msg, "type", None)
+
+        # Synthetic error turns are UI-only: never memorize them as something
+        # the assistant actually said.
+        if is_error_marked_message(msg):
+            continue
 
         if msg_type == "human":
             content_str = extract_message_text(msg)

@@ -136,6 +136,38 @@ def test_list_sandbox_files_rejects_invalid_thread_id(tmp_path):
     assert "Invalid thread_id" in exc_info.value.detail
 
 
+def test_list_sandbox_files_serves_cache_hit(tmp_path):
+    paths = Paths(tmp_path)
+    paths.ensure_thread_dirs("thread-cache")
+    (paths.sandbox_work_dir("thread-cache") / "one.txt").write_text("1", encoding="utf-8")
+
+    first = threads._list_sandbox_files("thread-cache", paths=paths)
+    assert first.count == 1
+
+    # A new file appears, but the short TTL cache still serves the previous
+    # listing without walking the tree again.
+    (paths.sandbox_work_dir("thread-cache") / "two.txt").write_text("2", encoding="utf-8")
+    second = threads._list_sandbox_files("thread-cache", paths=paths)
+
+    assert second is first
+    assert second.count == 1
+
+
+def test_list_sandbox_files_cache_expires_after_ttl(tmp_path, monkeypatch):
+    paths = Paths(tmp_path)
+    paths.ensure_thread_dirs("thread-cache-expire")
+    (paths.sandbox_work_dir("thread-cache-expire") / "one.txt").write_text("1", encoding="utf-8")
+
+    assert threads._list_sandbox_files("thread-cache-expire", paths=paths).count == 1
+    (paths.sandbox_work_dir("thread-cache-expire") / "two.txt").write_text("2", encoding="utf-8")
+
+    # Force the cached entry to be treated as stale.
+    monkeypatch.setattr(threads, "_SANDBOX_FILES_CACHE_TTL_SEC", 0.0)
+
+    refreshed = threads._list_sandbox_files("thread-cache-expire", paths=paths)
+    assert refreshed.count == 2
+
+
 def test_delete_thread_route_cleans_thread_directory(tmp_path):
     import asyncio
 

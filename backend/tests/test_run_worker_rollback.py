@@ -141,6 +141,44 @@ async def test_run_agent_threads_explicit_app_config_into_config_only_factory():
 
 
 @pytest.mark.anyio
+async def test_run_agent_publishes_warning_for_unsupported_events_mode():
+    """Requesting the unsupported 'events' mode must surface a warning event."""
+    run_manager = RunManager()
+    record = await run_manager.create("thread-1")
+    bridge = SimpleNamespace(
+        publish=AsyncMock(),
+        publish_end=AsyncMock(),
+        cleanup=AsyncMock(),
+    )
+
+    class DummyAgent:
+        async def astream(self, graph_input, config=None, stream_mode=None, subgraphs=False):
+            yield {"messages": []}
+
+    def factory(*, config):
+        return DummyAgent()
+
+    await run_agent(
+        bridge,
+        run_manager,
+        record,
+        ctx=RunContext(checkpointer=None),
+        agent_factory=factory,
+        graph_input={},
+        config={},
+        stream_modes=["values", "events"],
+    )
+
+    warnings = [
+        call.args for call in bridge.publish.await_args_list if call.args[1] == "warning"
+    ]
+    assert len(warnings) == 1
+    payload = warnings[0][2]
+    assert payload["code"] == "unsupported_stream_mode"
+    assert payload["unsupported"] == ["events"]
+
+
+@pytest.mark.anyio
 async def test_run_agent_defaults_root_run_name_from_assistant_id():
     run_manager = RunManager()
     record = await run_manager.create("thread-1", assistant_id="lead_agent")

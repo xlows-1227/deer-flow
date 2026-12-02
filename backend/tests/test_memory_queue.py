@@ -237,3 +237,59 @@ def test_flush_user_processes_only_target_users_pending_contexts() -> None:
     captured.assert_called_once_with(user_id="user-a", thread_id="thread-a", messages=["a"])
     assert queue.pending_count == 1
     assert queue._queue[0].user_id == "user-b"
+
+
+def test_memory_middleware_skips_queue_for_llm_failure_fallbacks() -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLM_CIRCUIT_BREAKER_TEXT,
+        LLM_GENERIC_ERROR_TEXT,
+    )
+    from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
+
+    middleware = MemoryMiddleware(memory_config=MemoryConfig(enabled=True))
+    runtime = MagicMock(context={"thread_id": "thread-1"})
+
+    for fallback in (LLM_GENERIC_ERROR_TEXT, LLM_CIRCUIT_BREAKER_TEXT):
+        fake_queue = MagicMock()
+        with (
+            patch(
+                "deerflow.agents.middlewares.memory_middleware.get_memory_queue",
+                return_value=fake_queue,
+            ),
+            patch(
+                "deerflow.agents.middlewares.memory_middleware.get_effective_user_id",
+                return_value="user-1",
+            ),
+        ):
+            state = {"messages": [HumanMessage(content="hi"), AIMessage(content=fallback)]}
+            assert middleware.after_agent(state, runtime) is None
+
+        fake_queue.add.assert_not_called()
+
+
+def test_memory_middleware_queues_successful_turns() -> None:
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
+
+    middleware = MemoryMiddleware(memory_config=MemoryConfig(enabled=True))
+    runtime = MagicMock(context={"thread_id": "thread-1"})
+    fake_queue = MagicMock()
+
+    with (
+        patch(
+            "deerflow.agents.middlewares.memory_middleware.get_memory_queue",
+            return_value=fake_queue,
+        ),
+        patch(
+            "deerflow.agents.middlewares.memory_middleware.get_effective_user_id",
+            return_value="user-1",
+        ),
+    ):
+        state = {"messages": [HumanMessage(content="hi"), AIMessage(content="real answer")]}
+        assert middleware.after_agent(state, runtime) is None
+
+    fake_queue.add.assert_called_once()
+    assert fake_queue.add.call_args.kwargs["thread_id"] == "thread-1"

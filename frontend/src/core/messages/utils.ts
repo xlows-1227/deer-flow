@@ -14,6 +14,20 @@ export function isAiMessage(message: Message | { type?: string } | null | undefi
 }
 
 /**
+ * Synthetic error turn emitted by the backend when a run failed before it
+ * produced any AI output.  It must render as an error bubble, never as an
+ * assistant reply.
+ */
+export function isErrorMessage(
+  message: Message | { additional_kwargs?: Record<string, unknown> } | null | undefined,
+): boolean {
+  if (!message) return false;
+  const additionalKwargs = (message as { additional_kwargs?: Record<string, unknown> })
+    .additional_kwargs;
+  return additionalKwargs?.is_error === true;
+}
+
+/**
  * Safely get tool_calls from a message that has been confirmed as an AI message.
  */
 export function getToolCalls(message: Message): Array<{ name: string; args: Record<string, unknown>; id?: string }> {
@@ -38,13 +52,16 @@ interface AssistantClarificationGroup extends GenericMessageGroup<"assistant:cla
 
 interface AssistantSubagentGroup extends GenericMessageGroup<"assistant:subagent"> {}
 
+interface ErrorMessageGroup extends GenericMessageGroup<"error"> {}
+
 export type MessageGroup =
   | HumanMessageGroup
   | AssistantProcessingGroup
   | AssistantMessageGroup
   | AssistantPresentFilesGroup
   | AssistantClarificationGroup
-  | AssistantSubagentGroup;
+  | AssistantSubagentGroup
+  | ErrorMessageGroup;
 
 const HIDDEN_CONTROL_MESSAGE_NAMES = new Set([
   "summary",
@@ -64,7 +81,8 @@ export function getMessageGroups(messages: Message[]): MessageGroup[] {
     return (
       group.type !== "human" &&
       group.type !== "assistant" &&
-      group.type !== "assistant:clarification"
+      group.type !== "assistant:clarification" &&
+      group.type !== "error"
     );
   }
 
@@ -158,6 +176,12 @@ export function getMessageGroups(messages: Message[]): MessageGroup[] {
     }
 
     if (isAiMessage(message)) {
+      // Synthetic error turn for a failed run: its own bubble, never merged
+      // into assistant output.
+      if (isErrorMessage(message)) {
+        groups.push({ id: message.id, type: "error", messages: [message] });
+        continue;
+      }
       if (hasPresentFiles(message)) {
         groups.push({
           id: message.id,

@@ -12,8 +12,11 @@ matching the LangGraph Platform wire format expected by the
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import mimetypes
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +221,40 @@ def _sandbox_file_source(relative_path: Path) -> str:
     return "user-data"
 
 
+# The sandbox files endpoint is polled frequently by the workspace UI.  A very
+# short TTL cache keeps repeated polls from re-walking the whole directory tree
+# while still surfacing newly written files almost immediately.
+_SANDBOX_FILES_CACHE_TTL_SEC = 2.0
+_sandbox_files_cache: dict[tuple[str, int], tuple[float, SandboxFilesResponse]] = {}
+_sandbox_files_cache_lock = threading.Lock()
+
+
+def _read_sandbox_files_cache(key: tuple[str, int]) -> SandboxFilesResponse | None:
+    with _sandbox_files_cache_lock:
+        cached = _sandbox_files_cache.get(key)
+        if cached is None:
+            return None
+        cached_at, response = cached
+        if time.monotonic() - cached_at < _SANDBOX_FILES_CACHE_TTL_SEC:
+            return response
+        _sandbox_files_cache.pop(key, None)
+        return None
+
+
+def _write_sandbox_files_cache(key: tuple[str, int], response: SandboxFilesResponse) -> None:
+    now = time.monotonic()
+    with _sandbox_files_cache_lock:
+        # Drop stale entries so per-thread keys cannot accumulate forever.
+        expired = [
+            cached_key
+            for cached_key, (cached_at, _) in _sandbox_files_cache.items()
+            if now - cached_at >= _SANDBOX_FILES_CACHE_TTL_SEC
+        ]
+        for cached_key in expired:
+            _sandbox_files_cache.pop(cached_key, None)
+        _sandbox_files_cache[key] = (now, response)
+
+
 def _list_sandbox_files(
     thread_id: str,
     paths: Paths | None = None,
@@ -232,8 +269,15 @@ def _list_sandbox_files(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    cache_key = (str(root), max_files)
+    cached = _read_sandbox_files_cache(cache_key)
+    if cached is not None:
+        return cached
+
     if not root.exists():
-        return SandboxFilesResponse(files=[], count=0)
+        response = SandboxFilesResponse(files=[], count=0)
+        _write_sandbox_files_cache(cache_key, response)
+        return response
 
     files: list[SandboxFileInfo] = []
     truncated = False
@@ -265,7 +309,9 @@ def _list_sandbox_files(
             )
         )
 
-    return SandboxFilesResponse(files=files, count=len(files), truncated=truncated)
+    response = SandboxFilesResponse(files=files, count=len(files), truncated=truncated)
+    _write_sandbox_files_cache(cache_key, response)
+    return response
 
 
 def _derive_thread_status(checkpoint_tuple) -> str:
@@ -349,7 +395,12 @@ async def list_thread_sandbox_files(thread_id: str, request: Request) -> Sandbox
     from app.gateway.deps import get_thread_store
 
     await _require_thread_meta(thread_id, get_thread_store(request))
-    return _list_sandbox_files(thread_id, user_id=get_effective_user_id())
+    # Directory walking is blocking; keep it off the event loop.
+    return await asyncio.to_thread(
+        _list_sandbox_files,
+        thread_id,
+        user_id=get_effective_user_id(),
+    )
 
 
 @router.post("", response_model=ThreadResponse)

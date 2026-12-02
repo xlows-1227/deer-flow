@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useI18n } from "@/core/i18n/hooks";
 import { useModels } from "@/core/models/hooks";
 import type {
   ScheduledTask,
@@ -38,6 +39,24 @@ import type {
 import { cn } from "@/lib/utils";
 
 const weekdays = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+type ModeLabelKey =
+  | "flashMode"
+  | "reasoningMode"
+  | "proMode"
+  | "ultraMode";
+
+type ModeDescriptionKey =
+  | "flashModeDescription"
+  | "reasoningModeDescription"
+  | "proModeDescription"
+  | "ultraModeDescription";
+
+type EffortLabelKey =
+  | "reasoningEffortMinimal"
+  | "reasoningEffortLow"
+  | "reasoningEffortMedium"
+  | "reasoningEffortHigh";
 
 const repeatOptions: Array<{
   value: ScheduledTaskRepeatType;
@@ -51,23 +70,35 @@ const repeatOptions: Array<{
 
 const modes: Array<{
   value: ScheduledTaskMode;
-  label: string;
-  description: string;
+  labelKey: ModeLabelKey;
+  descriptionKey: ModeDescriptionKey;
 }> = [
-  { value: "flash", label: "Flash", description: "轻量快速" },
-  { value: "thinking", label: "Thinking", description: "推理增强" },
-  { value: "pro", label: "Pro", description: "计划模式" },
-  { value: "ultra", label: "Ultra", description: "可用子任务" },
+  {
+    value: "flash",
+    labelKey: "flashMode",
+    descriptionKey: "flashModeDescription",
+  },
+  {
+    value: "thinking",
+    labelKey: "reasoningMode",
+    descriptionKey: "reasoningModeDescription",
+  },
+  { value: "pro", labelKey: "proMode", descriptionKey: "proModeDescription" },
+  {
+    value: "ultra",
+    labelKey: "ultraMode",
+    descriptionKey: "ultraModeDescription",
+  },
 ];
 
 const effortOptions: Array<{
   value: ScheduledTaskReasoningEffort;
-  label: string;
+  labelKey: EffortLabelKey;
 }> = [
-  { value: "minimal", label: "Minimal" },
-  { value: "low", label: "Low" },
-  { value: "medium", label: "Medium" },
-  { value: "high", label: "High" },
+  { value: "minimal", labelKey: "reasoningEffortMinimal" },
+  { value: "low", labelKey: "reasoningEffortLow" },
+  { value: "medium", labelKey: "reasoningEffortMedium" },
+  { value: "high", labelKey: "reasoningEffortHigh" },
 ];
 
 function defaultEffort(
@@ -117,6 +148,7 @@ export function ScheduledTaskDialog({
     taskToInitial(task),
   );
   const [submitAttempted, setSubmitAttempted] = useState(false);
+  const { t } = useI18n();
   const { models } = useModels({ enabled: open });
 
   useEffect(() => {
@@ -356,7 +388,7 @@ export function ScheduledTaskDialog({
 
                 <div className="grid gap-1.5">
                   <span className="text-sm font-medium text-slate-800">
-                    推理强度
+                    {t.inputBox.reasoningEffort}
                   </span>
                   <Select
                     value={form.reasoning_effort ?? "low"}
@@ -374,7 +406,7 @@ export function ScheduledTaskDialog({
                     <SelectContent>
                       {effortOptions.map((option) => (
                         <SelectItem key={option.value} value={option.value}>
-                          {option.label}
+                          {t.inputBox[option.labelKey]}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -399,10 +431,10 @@ export function ScheduledTaskDialog({
                       {form.mode === mode.value && (
                         <CheckIcon className="size-3.5" />
                       )}
-                      {mode.label}
+                      {t.inputBox[mode.labelKey]}
                     </span>
                     <span className="mt-1 block text-xs text-slate-500">
-                      {mode.description}
+                      {t.inputBox[mode.descriptionKey]}
                     </span>
                   </button>
                 ))}

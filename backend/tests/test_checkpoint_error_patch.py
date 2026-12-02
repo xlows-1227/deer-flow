@@ -15,7 +15,10 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import MemorySaver
 
-from deerflow.runtime.runs.worker import _apatch_last_ai_message_in_checkpoint
+from deerflow.runtime.runs.worker import (
+    _aappend_error_message_if_no_ai_output,
+    _apatch_last_ai_message_in_checkpoint,
+)
 
 
 def _thread_id() -> str:
@@ -107,3 +110,115 @@ async def test_apatch_is_safe_without_checkpointer_or_thread():
     await _apatch_last_ai_message_in_checkpoint(MemorySaver(), "", "x")
     # Unknown thread: aget_tuple returns None and the helper returns quietly.
     await _apatch_last_ai_message_in_checkpoint(MemorySaver(), _thread_id(), "x")
+
+
+# ---------------------------------------------------------------------------
+# Synthetic error turn for failed runs with no assistant output
+# ---------------------------------------------------------------------------
+
+from deerflow.agents.middlewares.empty_assistant_guard import is_error_marked_message
+
+
+@pytest.mark.anyio
+async def test_append_error_message_when_run_has_no_ai_output():
+    saver = MemorySaver()
+    thread_id = _thread_id()
+    _seed_thread(saver, thread_id, [HumanMessage(content="帮我查一下数据", id="h-1")])
+
+    message = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-1",
+        friendly_text="模型认证失败，请联系管理员检查模型配置。",
+        pre_run_messages=[],  # pre-run checkpoint had no AI output
+    )
+
+    assert message is not None
+    messages, _ = _latest_messages(saver, thread_id)
+    assert len(messages) == 2
+    assert is_error_marked_message(messages[-1])
+    assert messages[-1].content == "模型认证失败，请联系管理员检查模型配置。"
+    assert messages[-1].additional_kwargs["error_run_id"] == "run-1"
+
+
+@pytest.mark.anyio
+async def test_append_error_message_skipped_when_run_produced_output():
+    saver = MemorySaver()
+    thread_id = _thread_id()
+    _seed_thread(
+        saver,
+        thread_id,
+        [
+            HumanMessage(content="你好", id="h-1"),
+            AIMessage(content="这是正常的回答", id="ai-ok"),
+        ],
+    )
+
+    message = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-1",
+        friendly_text="服务暂时繁忙，请稍后重试。",
+        pre_run_messages=[HumanMessage(content="你好", id="h-1")],
+    )
+
+    assert message is None
+    messages, _ = _latest_messages(saver, thread_id)
+    assert len(messages) == 2
+    assert messages[-1].content == "这是正常的回答"
+
+
+@pytest.mark.anyio
+async def test_append_error_message_is_idempotent_for_same_run():
+    saver = MemorySaver()
+    thread_id = _thread_id()
+    _seed_thread(saver, thread_id, [HumanMessage(content="你好", id="h-1")])
+
+    first = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-1",
+        friendly_text="服务暂时繁忙，请稍后重试。",
+        pre_run_messages=[],
+    )
+    second = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-1",
+        friendly_text="服务暂时繁忙，请稍后重试。",
+        pre_run_messages=[],
+    )
+
+    assert first is not None
+    assert second is None
+    messages, _ = _latest_messages(saver, thread_id)
+    assert len(messages) == 2
+
+
+@pytest.mark.anyio
+async def test_append_error_message_not_stacked_on_retry_without_new_content():
+    saver = MemorySaver()
+    thread_id = _thread_id()
+    _seed_thread(saver, thread_id, [HumanMessage(content="你好", id="h-1")])
+
+    first = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-1",
+        friendly_text="服务暂时繁忙，请稍后重试。",
+        pre_run_messages=[],
+    )
+    assert first is not None
+    # A retry/replay with a different run id but no new conversation content
+    # must not stack a second error bubble.
+    message = await _aappend_error_message_if_no_ai_output(
+        saver,
+        thread_id,
+        run_id="run-2",
+        friendly_text="服务暂时繁忙，请稍后重试。",
+        pre_run_messages=[HumanMessage(content="你好", id="h-1"), first],
+    )
+
+    assert message is None
+    messages, _ = _latest_messages(saver, thread_id)
+    assert len(messages) == 2

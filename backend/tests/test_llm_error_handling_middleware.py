@@ -9,7 +9,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.empty_assistant_guard import (
+    EMPTY_ASSISTANT_TRUNCATED_TEXT,
     EmptyAssistantMessageError,
+    EmptyAssistantOutputTruncatedError,
     NoSendableMessagesError,
     ai_message_has_payload,
 )
@@ -282,9 +284,12 @@ def test_circuit_breaker_trips_and_recovers(monkeypatch: pytest.MonkeyPatch) -> 
 
     # --- 2. Fast Fail ---
     # 2nd call: fast fail immediately without calling handler.
-    # Count should not increase during OPEN state.
-    result = middleware.wrap_model_call(request, success_handler)
-    assert result.content == middleware._build_circuit_breaker_message()
+    # Count should not increase during OPEN state. The fast-fail must surface as
+    # a typed failure so the worker records "failed", not "success".
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        middleware.wrap_model_call(request, success_handler)
+    assert exc_info.value.public_message == middleware._build_circuit_breaker_message()
+    assert exc_info.value.reason == "circuit_open"
     assert middleware._circuit_failure_count == 3
 
     # --- 3. Half-Open -> Fail -> Re-Open ---
@@ -446,8 +451,10 @@ async def test_circuit_breaker_trips_after_threshold_failures_async(
     async def async_success_handler(request: Any) -> Any:
         return AIMessage(content="Success")
 
-    result = await middleware.awrap_model_call(request, async_success_handler)
-    assert result.content == middleware._build_circuit_breaker_message()
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        await middleware.awrap_model_call(request, async_success_handler)
+    assert exc_info.value.public_message == middleware._build_circuit_breaker_message()
+    assert exc_info.value.reason == "circuit_open"
     assert middleware._circuit_failure_count == 3  # Unchanged
 
     # --- 3. Half-Open -> Fail -> Re-Open ---
@@ -707,6 +714,179 @@ def test_async_empty_response_after_retry_raises() -> None:
     assert calls == 2
 
 
+def _request_with_cap(value: int = 8192):
+    return SimpleNamespace(
+        model_settings={"max_tokens": value},
+        model=SimpleNamespace(max_tokens=value),
+    )
+
+
+def test_truncated_response_escalates_and_succeeds() -> None:
+    middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    def handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        if len(caps) == 1:
+            return truncated
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(_request_with_cap(), handler)
+
+    assert result.content == "ok"
+    assert caps == [8192, 16384]
+
+
+def test_async_truncated_response_escalates_and_succeeds() -> None:
+    middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    async def handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        if len(caps) == 1:
+            return truncated
+        return AIMessage(content="ok")
+
+    result = asyncio.run(middleware.awrap_model_call(_request_with_cap(), handler))
+
+    assert result.content == "ok"
+    assert caps == [8192, 16384]
+
+
+def test_truncated_after_escalation_fails() -> None:
+    middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    def handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        return truncated
+
+    with pytest.raises(EmptyAssistantOutputTruncatedError):
+        middleware.wrap_model_call(_request_with_cap(), handler)
+
+    assert caps == [8192, 16384]
+
+
+def test_anthropic_max_tokens_stop_reason_is_treated_as_truncation() -> None:
+    middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"stop_reason": "max_tokens"})
+
+    def handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        return truncated
+
+    with pytest.raises(EmptyAssistantOutputTruncatedError):
+        middleware.wrap_model_call(_request_with_cap(), handler)
+
+    assert caps == [8192, 16384]
+
+
+def test_escalated_cap_rejected_400_fails_without_retry(caplog) -> None:
+    middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    class _Rejected(Exception):
+        status_code = 400
+
+        def __str__(self) -> str:
+            return "max_tokens 16384 exceeds the model limit"
+
+    def handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        if len(caps) == 1:
+            return truncated
+        raise _Rejected()
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(EmptyAssistantOutputTruncatedError):
+            middleware.wrap_model_call(_request_with_cap(), handler)
+
+    assert caps == [8192, 16384]
+    assert "Escalated max_tokens=16384" in caplog.text
+    assert "exceeds the model limit" in caplog.text
+
+
+def test_escalation_respects_published_remaining_budget() -> None:
+    from langchain.agents.middleware.types import ModelRequest
+    from langchain.chat_models import BaseChatModel
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.agents.middlewares.token_usage_middleware import TokenUsageMiddleware
+
+    class _BudgetModel(BaseChatModel):
+        max_tokens: int = 8192
+
+        @property
+        def _llm_type(self) -> str:
+            return "budget"
+
+        def _generate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, *args, **kwargs):
+            raise NotImplementedError
+
+        def get_num_tokens_from_messages(self, messages) -> int:
+            return 0
+
+    token_middleware = TokenUsageMiddleware(max_tokens_per_run=12000)
+    error_middleware = _build_middleware()
+    caps: list[int] = []
+    truncated = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    def final_handler(request) -> AIMessage:
+        caps.append(request.model_settings["max_tokens"])
+        if len(caps) == 1:
+            return truncated
+        return AIMessage(content="ok")
+
+    request = ModelRequest(
+        model=_BudgetModel(),
+        messages=[HumanMessage(content="hi")],
+        model_settings={},
+    )
+
+    error_middleware.wrap_model_call(
+        request,
+        lambda req: token_middleware.wrap_model_call(req, final_handler),
+    )
+
+    # 12000 remaining budget is smaller than the doubled 16384, so the retry
+    # must be sent with the remaining budget rather than the raw doubled value.
+    assert caps == [8192, 12000]
+
+
+def test_truncated_message_is_publicly_whitelisted() -> None:
+    from app.gateway.external.agent_serialization import _PUBLIC_RUN_ERROR_ALLOWLIST
+
+    assert EMPTY_ASSISTANT_TRUNCATED_TEXT in _PUBLIC_RUN_ERROR_ALLOWLIST
+
+
+def test_failed_run_public_payload_keeps_answer_null() -> None:
+    """The synthetic error turn must never be exposed as the public answer."""
+    from app.gateway.external.agent_serialization import serialize_agent_run
+
+    row = SimpleNamespace(
+        status="error",
+        error=EMPTY_ASSISTANT_TRUNCATED_TEXT,
+        last_ai_message=EMPTY_ASSISTANT_TRUNCATED_TEXT,
+        run_id="run-1",
+        created_at=None,
+        updated_at=None,
+    )
+
+    payload = serialize_agent_run(row, conversation_id="conv-1")
+
+    assert payload["status"] == "failed"
+    assert payload["answer"] is None
+    assert payload["error"] == EMPTY_ASSISTANT_TRUNCATED_TEXT
+
+
 def test_reasoning_only_response_is_not_a_payload() -> None:
     """Reasoning-only output must not be persisted as an assistant turn."""
     middleware = _build_middleware()
@@ -714,7 +894,7 @@ def test_reasoning_only_response_is_not_a_payload() -> None:
     reasoning_only = AIMessage(
         content="",
         additional_kwargs={"reasoning_content": "internal chain of thought"},
-        response_metadata={"finish_reason": "length"},
+        response_metadata={"finish_reason": "stop"},
     )
 
     def handler(_request) -> AIMessage:
@@ -752,13 +932,12 @@ def test_empty_response_diagnostics_log_shape_only(
         return empty
 
     with caplog.at_level("WARNING"):
-        with pytest.raises(EmptyAssistantMessageError):
+        with pytest.raises(EmptyAssistantOutputTruncatedError):
             middleware.wrap_model_call(SimpleNamespace(), handler)
 
     lines = [r.getMessage() for r in caplog.records if "Empty assistant response" in r.getMessage()]
-    assert len(lines) == 2
+    assert len(lines) == 1
     assert "empty_attempt=1" in lines[0]
-    assert "empty_attempt=2" in lines[1]
     assert "finish_reason=length" in lines[0]
     assert "input_tokens=11" in lines[0]
     assert "output_tokens=0" in lines[0]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -13,6 +14,44 @@ from deerflow.persistence.user_model.model import UserModelRow
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _normalize_efforts(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed: Any = json.loads(text)
+        except (TypeError, ValueError):
+            parsed = text.split(",")
+    else:
+        parsed = value
+    if isinstance(parsed, str):
+        parsed = [parsed]
+    if not isinstance(parsed, (list, tuple)):
+        return None
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in parsed:
+        label = str(item).strip().lower()
+        if label and label not in seen:
+            seen.add(label)
+            normalized.append(label)
+    return normalized or None
+
+
+def _encode_supported_efforts(value: Any) -> str | None:
+    normalized = _normalize_efforts(value)
+    if normalized is None:
+        return None
+    return json.dumps(normalized)
+
+
+def _decode_supported_efforts(value: Any) -> list[str] | None:
+    return _normalize_efforts(value)
 
 
 def _row_to_dict(row: UserModelRow) -> dict[str, Any]:
@@ -29,6 +68,7 @@ def _row_to_dict(row: UserModelRow) -> dict[str, Any]:
         "enabled": row.enabled,
         "supports_thinking": row.supports_thinking,
         "supports_reasoning_effort": row.supports_reasoning_effort,
+        "supported_reasoning_efforts": _decode_supported_efforts(row.supported_reasoning_efforts),
         "thinking_protocol": row.thinking_protocol,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
@@ -65,8 +105,9 @@ class UserModelRepository:
             api_key_ref=values.get("api_key_ref"),
             api_key_last_four=values.get("api_key_last_four"),
             enabled=bool(values.get("enabled", True)),
-            supports_thinking=bool(values.get("supports_thinking", True)),
-            supports_reasoning_effort=bool(values.get("supports_reasoning_effort", True)),
+            supports_thinking=bool(values.get("supports_thinking", False)),
+            supports_reasoning_effort=bool(values.get("supports_reasoning_effort", False)),
+            supported_reasoning_efforts=_encode_supported_efforts(values.get("supported_reasoning_efforts")),
             thinking_protocol=str(values.get("thinking_protocol") or "none"),
         )
         async with self._sf() as session:
@@ -99,6 +140,8 @@ class UserModelRepository:
             if "name" in values and values["name"] != row.name:
                 await self._ensure_name_available(user_id, str(values["name"]), exclude_id=model_id)
                 row.name = str(values["name"])
+            if "supported_reasoning_efforts" in values:
+                row.supported_reasoning_efforts = _encode_supported_efforts(values["supported_reasoning_efforts"])
             for field in (
                 "display_name",
                 "provider",

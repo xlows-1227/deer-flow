@@ -51,6 +51,12 @@ def _history_record(*, action: str, file_path: str, prev_content: str | None, ne
     }
 
 
+def _is_skill_md_path(path: str, name: str) -> bool:
+    """Return True when *path* points at the skill body (``SKILL.md``)."""
+    normalized = path.replace("\\", "/").strip("/").casefold()
+    return normalized in {SKILL_MD_FILE.casefold(), f"{name}/{SKILL_MD_FILE}".casefold()}
+
+
 def _rules_or_raise(content: str, *, executable: bool, location: str) -> dict[str, Any]:
     """Deterministic structural rules only; the model reviews later in the background."""
     findings = scan_content_rules(content, location=location, executable=executable)
@@ -80,11 +86,18 @@ async def _skill_manage_impl(
 ) -> str:
     """Manage custom skills under skills/custom/.
 
+    ``write_file`` / ``remove_file`` paths must stay under one of the skill's
+    support directories: ``skills/``, ``references/``, ``templates/``,
+    ``scripts/``, or ``assets/``.  ``SKILL.md`` is the skill body rather than a
+    support file; writing ``path='SKILL.md'`` (or ``'<name>/SKILL.md'``) is
+    routed to edit semantics, while other ``SKILL.md`` usage should use
+    ``action='edit'`` or ``action='patch'``.
+
     Args:
         action: One of create, patch, edit, delete, write_file, remove_file.
         name: Skill name in hyphen-case.
         content: New file content for create, edit, or write_file.
-        path: Supporting file path for write_file or remove_file.
+        path: Supporting file path for write_file or remove_file; must live under skills/, references/, templates/, scripts/, or assets/.
         find: Existing text to replace for patch.
         replace: Replacement text for patch.
         expected_count: Optional expected number of replacements for patch.
@@ -175,6 +188,27 @@ async def _skill_manage_impl(
             await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
             if path is None or content is None:
                 raise ValueError("path and content are required for write_file.")
+            if _is_skill_md_path(path, name):
+                # SKILL.md is the skill body, not a support file: apply the same
+                # validation/scan flow as ``edit`` instead of the support-path
+                # allow-list (which only accepts skills/references/...).
+                await _to_thread(skill_storage.validate_skill_markdown_content, name, content)
+                scan = _rules_or_raise(content, executable=False, location=f"{name}/{SKILL_MD_FILE}")
+                skill_file = skill_storage.get_custom_skill_file(name)
+                exists = await _to_thread(skill_file.exists)
+                prev_content = await _to_thread(skill_file.read_text, encoding="utf-8") if exists else None
+                await _to_thread(skill_storage.write_custom_skill, name, SKILL_MD_FILE, content)
+                await _to_thread(
+                    skill_storage.append_history,
+                    name,
+                    _history_record(action="write_file", file_path=SKILL_MD_FILE, prev_content=prev_content, new_content=content, thread_id=thread_id, scanner=scan),
+                )
+                await _to_thread(mark_skill_unscanned, skill_storage.get_custom_skill_dir(name))
+                await refresh_skills_system_prompt_cache_async()
+                return f"Wrote '{SKILL_MD_FILE}' for custom skill '{name}'."
+            path_parts = [part for part in path.replace("\\", "/").strip("/").split("/") if part]
+            if ".." not in path_parts and path_parts and path_parts[-1].casefold() == SKILL_MD_FILE.casefold():
+                raise ValueError("SKILL.md is the skill body; use action='edit' or action='patch' (or path='SKILL.md').")
             target = await _to_thread(skill_storage.ensure_safe_support_path, name, path)
             exists = await _to_thread(target.exists)
             prev_content = await _to_thread(target.read_text, encoding="utf-8") if exists else None
@@ -236,11 +270,18 @@ async def skill_manage_tool(
 ) -> str:
     """Manage custom skills under skills/custom/.
 
+    ``write_file`` / ``remove_file`` paths must stay under one of the skill's
+    support directories: ``skills/``, ``references/``, ``templates/``,
+    ``scripts/``, or ``assets/``.  ``SKILL.md`` is the skill body rather than a
+    support file; writing ``path='SKILL.md'`` (or ``'<name>/SKILL.md'``) is
+    routed to edit semantics, while other ``SKILL.md`` usage should use
+    ``action='edit'`` or ``action='patch'``.
+
     Args:
         action: One of create, patch, edit, delete, write_file, remove_file.
         name: Skill name in hyphen-case.
         content: New file content for create, edit, or write_file.
-        path: Supporting file path for write_file or remove_file.
+        path: Supporting file path for write_file or remove_file; must live under skills/, references/, templates/, scripts/, or assets/.
         find: Existing text to replace for patch.
         replace: Replacement text for patch.
         expected_count: Optional expected number of replacements for patch.

@@ -23,6 +23,14 @@ class ModelConfig(BaseModel):
     )
     supports_thinking: bool = Field(default_factory=lambda: False, description="Whether the model supports thinking")
     supports_reasoning_effort: bool = Field(default_factory=lambda: False, description="Whether the model supports reasoning effort")
+    supported_reasoning_efforts: list[str] | None = Field(
+        default_factory=lambda: None,
+        description=(
+            "Reasoning effort values the target model accepts, e.g. ['low', 'medium', 'xhigh']. "
+            "When set, DeerFlow maps the requested effort onto this set before sending it. "
+            "Empty or omitted falls back to the provider protocol default."
+        ),
+    )
     when_thinking_enabled: dict | None = Field(
         default_factory=lambda: None,
         description="Extra settings to be passed to the model when thinking is enabled",

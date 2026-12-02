@@ -98,8 +98,9 @@ Content-Type: application/json
 ```
 
 **Stream Mode Compatibility:**
-- Use: `values`, `messages-tuple`, `custom`, `updates`, `events`, `debug`, `tasks`, `checkpoints`
+- Use: `values`, `messages-tuple`, `custom`, `updates`, `debug`, `tasks`, `checkpoints`
 - Do not use: `tools` (deprecated/invalid in current `langgraph-api` and will trigger schema validation errors)
+- Not supported: `events` (the gateway does not implement `astream_events`). The mode is ignored and the response stream carries a `warning` event with `code: "unsupported_stream_mode"` so it is not dropped silently. Use `custom` for progress events.
 
 **Recursion Limit:**
 
