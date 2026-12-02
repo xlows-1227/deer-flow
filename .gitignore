@@ -75,3 +75,7 @@ docs/reports/
 .playwright-cli/
 output/
 
+# Trae local artifacts (documents/skills/logs and html share packages)
+.trae/
+.trae-html-share-packages/
+

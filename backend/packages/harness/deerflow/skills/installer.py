@@ -32,6 +32,7 @@ from deerflow.skills.security_scanner import (
     SCAN_MODEL_SOURCE_SYSTEM_FALLBACK,
     SCAN_MODEL_SOURCE_UNAVAILABLE,
     SkillScanModelError,
+    classify_scan_model_error,
     create_scan_model,
     get_effective_scan_model_name,
     get_scan_concurrency,
@@ -265,6 +266,7 @@ async def _screen_skill_file(
     executable: bool,
     model: "BaseChatModel | None" = None,
     raise_on_model_error: bool = False,
+    raise_on_fatal_error: bool = False,
 ) -> list[dict]:
     """Screen one file and return advisory warnings.
 
@@ -325,11 +327,13 @@ async def _screen_skill_file(
             location=location,
             model=model,
             raise_on_model_error=raise_on_model_error,
+            raise_on_fatal_error=raise_on_fatal_error,
         )
     except SkillScanModelError:
-        # Only the primary (creator) attempt asks for this; it aborts the batch
-        # so the caller can retry once with the system model.
-        if raise_on_model_error:
+        # The creator attempt aborts the batch so the caller can retry once with
+        # the system model; a system attempt only re-raises a quota/timeout
+        # failure so the batch circuit breaker can stop the remaining files.
+        if raise_on_model_error or raise_on_fatal_error:
             raise
         # Advisory only: a failed review must not fail the upload.
         logger.warning("LLM skill review failed for %s; continuing with warnings only", location, exc_info=True)
@@ -393,6 +397,22 @@ async def _screen_skill_file(
     return warnings
 
 
+def _skipped_scan_warning(location: str) -> dict:
+    """Advisory warning for a file the circuit breaker did not send to the model."""
+    return {
+        "code": "llm_scan_skipped",
+        "severity": "warn",
+        "file": location,
+        "line": None,
+        "message": (
+            "LLM advisory review was skipped because the scan model became unavailable; "
+            "the file is unscanned and will be retried in the background."
+        ),
+        "excerpt_hash": None,
+        "source": "llm",
+    }
+
+
 async def _screen_paths(
     skill_dir: Path,
     targets: list[tuple[Path, bool]],
@@ -401,43 +421,85 @@ async def _screen_paths(
     model: "BaseChatModel | None",
     max_concurrency: int,
     raise_on_model_error: bool = False,
+    model_name: str | None = None,
 ) -> list[dict]:
-    """Screen support files concurrently; every verdict is returned as a warning."""
+    """Screen support files concurrently; every verdict is returned as a warning.
+
+    The creator attempt (``raise_on_model_error=True``) keeps the original
+    fail-fast behaviour so the caller can retry once with the system model.
+
+    Every other attempt runs with a batch circuit breaker: the first
+    quota-exhausted 429 or timeout trips it, files that have not started are
+    never sent to the model (they become ``unscanned`` warnings), verdicts from
+    files that already finished are preserved, and exactly one batch summary is
+    logged instead of a traceback per file.
+    """
     semaphore = asyncio.Semaphore(max_concurrency)
+    breaker: list[SkillScanModelError] = []
+    scanned_count = 0
+    skipped_count = 0
 
     async def _screen_one(path: Path, executable: bool) -> list[dict]:
+        nonlocal scanned_count, skipped_count
         async with semaphore:
-            return await _screen_skill_file(
-                skill_dir,
-                path,
-                skill_name,
-                executable=executable,
-                model=model,
-                raise_on_model_error=raise_on_model_error,
-            )
+            location = f"{skill_name}/{path.relative_to(skill_dir).as_posix()}"
+            if not raise_on_model_error and breaker:
+                skipped_count += 1
+                return [_skipped_scan_warning(location)]
+            try:
+                warnings = await _screen_skill_file(
+                    skill_dir,
+                    path,
+                    skill_name,
+                    executable=executable,
+                    model=model,
+                    raise_on_model_error=raise_on_model_error,
+                    raise_on_fatal_error=not raise_on_model_error,
+                )
+            except SkillScanModelError as exc:
+                if raise_on_model_error:
+                    raise
+                breaker.append(exc)
+                skipped_count += 1
+                return [_skipped_scan_warning(location)]
+            scanned_count += 1
+            return warnings
 
     tasks = [asyncio.create_task(_screen_one(path, executable)) for path, executable in targets]
     try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        for task in done:
-            exception = task.exception()
-            if exception is not None:
-                raise exception
+        if raise_on_model_error:
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exception = task.exception()
+                if exception is not None:
+                    raise exception
+        else:
+            await asyncio.gather(*tasks)
         warnings: list[dict] = []
         for task in tasks:
             if task.done() and not task.cancelled() and task.exception() is None:
                 warnings.extend(task.result())
-        return warnings
     finally:
         leftover = [task for task in tasks if not task.done()]
         for task in leftover:
             task.cancel()
         if leftover:
             await asyncio.gather(*leftover, return_exceptions=True)
+
+    if breaker:
+        logger.warning(
+            "Skill security scan batch aborted: skill=%s model=%s reason=%s scanned=%d skipped=%d",
+            skill_name,
+            model_name or "<unknown>",
+            classify_scan_model_error(breaker[0]) or "unknown",
+            scanned_count,
+            skipped_count,
+        )
+    return warnings
 
 
 @dataclass(slots=True)
@@ -545,6 +607,7 @@ async def _screen_skill_archive_contents(
             model=scan_model,
             max_concurrency=get_scan_concurrency(),
             raise_on_model_error=raise_on_model_error,
+            model_name=used_model_name,
         )
     except SkillScanModelError as exc:
         logger.warning(
@@ -568,6 +631,7 @@ async def _screen_skill_archive_contents(
             skill_name,
             model=scan_model,
             max_concurrency=get_scan_concurrency(),
+            model_name=used_model_name,
         )
 
     blocking_flags = [warning for warning in warnings if warning.get("decision") == "block"]
@@ -586,7 +650,7 @@ async def _screen_skill_archive_contents(
         return ScreeningOutcome(
             warnings=warnings,
             status=STATUS_UNSCANNED,
-            reason="LLM advisory review was unavailable; pending background rescan",
+            reason="Security scan model unavailable; unscanned files are deferred for background rescan",
             scan_model=used_model_name,
             scan_model_source=model_source,
         )

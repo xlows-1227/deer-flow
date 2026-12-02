@@ -2,13 +2,16 @@
 
 import asyncio
 import hashlib
+import logging
 import shutil
 import stat
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from deerflow.skills import installer
 from deerflow.skills.installer import (
     SkillSecurityScanError,
     is_symlink_member,
@@ -17,7 +20,7 @@ from deerflow.skills.installer import (
     safe_extract_skill_archive,
     should_ignore_archive_entry,
 )
-from deerflow.skills.security_scanner import ScanResult
+from deerflow.skills.security_scanner import ScanResult, SkillScanModelError
 from deerflow.skills.storage import get_or_new_skill_storage
 
 # ---------------------------------------------------------------------------
@@ -536,8 +539,6 @@ class TestScanModelSelection:
         assert (skills_root / "custom" / "test-skill" / "SKILL.md").exists()
 
     def test_model_call_failure_is_advisory(self, tmp_path, monkeypatch):
-        from deerflow.skills.security_scanner import SkillScanModelError
-
         zip_path = tmp_path / "test-skill.skill"
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.writestr("test-skill/SKILL.md", "---\nname: test-skill\ndescription: x\n---\n# t\n")
@@ -549,7 +550,8 @@ class TestScanModelSelection:
 
         async def _scan(*args, **kwargs):
             calls.append(kwargs.get("location"))
-            raise SkillScanModelError("429 quota exceeded", model_name="kimi")
+            # A non-quota failure must stay advisory per file (no circuit breaker).
+            raise RuntimeError("model call exploded")
 
         monkeypatch.setattr("deerflow.skills.installer.create_scan_model", lambda **_: object())
         monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _scan)
@@ -564,3 +566,135 @@ class TestScanModelSelection:
         assert result["success"] is True
         assert sum(1 for warning in result["warnings"] if warning["code"] == "llm_scan_skipped") == 3
         assert (skills_root / "custom" / "test-skill").exists()
+
+
+class TestScanBatchCircuitBreaker:
+    """A quota-429 or timeout stops the remaining files in the same batch."""
+
+    def _skill_dir(self, tmp_path: Path, support_files: int = 4) -> Path:
+        skill_dir = tmp_path / "demo-skill"
+        (skill_dir / "references").mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\ndescription: demo\n---\n", encoding="utf-8")
+        for index in range(support_files):
+            (skill_dir / "references" / f"file-{index}.md").write_text(f"# file {index}\n", encoding="utf-8")
+        return skill_dir
+
+    def _targets(self, skill_dir: Path) -> list[tuple[Path, bool]]:
+        return [(skill_dir / "SKILL.md", False)] + [
+            (path, False) for path in sorted((skill_dir / "references").glob("*.md"))
+        ]
+
+    def _run(self, skill_dir: Path, targets: list[tuple[Path, bool]], model_name: str = "kimi") -> list[dict]:
+        return asyncio.run(
+            installer._screen_paths(
+                skill_dir,
+                targets,
+                "demo-skill",
+                model=object(),
+                max_concurrency=1,
+                model_name=model_name,
+            )
+        )
+
+    def _abort_logs(self, caplog) -> list[str]:
+        return [record.getMessage() for record in caplog.records if "batch aborted" in record.getMessage()]
+
+    def test_first_quota_429_stops_remaining_files_and_keeps_scanned_result(self, tmp_path, monkeypatch, caplog):
+        skill_dir = self._skill_dir(tmp_path)
+        targets = self._targets(skill_dir)
+        calls: list[str] = []
+
+        async def _scan(content, *, executable, location, **kwargs):
+            calls.append(location)
+            if len(calls) >= 2:
+                raise SkillScanModelError(
+                    "Error code: 429 - exceeded_current_quota_error",
+                    model_name="kimi",
+                )
+            return ScanResult(decision="block", reason="first file flagged", category="unsafe_code")
+
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+
+        with caplog.at_level(logging.WARNING, logger="deerflow.skills.installer"):
+            warnings = self._run(skill_dir, targets)
+
+        # The first file was scanned, the second tripped the breaker, the rest
+        # were never sent to the model.
+        assert calls == ["demo-skill/SKILL.md", "demo-skill/references/file-0.md"]
+        assert len(targets) == 5
+        # The completed verdict survives the abort.
+        assert any(warning.get("code") == "llm_security_flag" for warning in warnings)
+        skipped = {warning["file"] for warning in warnings if warning["code"] == "llm_scan_skipped"}
+        assert skipped == {
+            "demo-skill/references/file-0.md",
+            "demo-skill/references/file-1.md",
+            "demo-skill/references/file-2.md",
+            "demo-skill/references/file-3.md",
+        }
+        logs = self._abort_logs(caplog)
+        assert len(logs) == 1
+        assert "model=kimi" in logs[0]
+        assert "reason=quota" in logs[0]
+        assert "scanned=1 skipped=4" in logs[0]
+
+    def test_scan_model_timeout_trips_breaker(self, tmp_path, monkeypatch, caplog):
+        skill_dir = self._skill_dir(tmp_path, support_files=2)
+        targets = self._targets(skill_dir)
+        calls: list[str] = []
+
+        async def _scan(content, *, executable, location, **kwargs):
+            calls.append(location)
+            raise SkillScanModelError("Request timed out after 10s", model_name="kimi")
+
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+
+        with caplog.at_level(logging.WARNING, logger="deerflow.skills.installer"):
+            self._run(skill_dir, targets)
+
+        assert calls == ["demo-skill/SKILL.md"]
+        logs = self._abort_logs(caplog)
+        assert len(logs) == 1
+        assert "reason=timeout" in logs[0]
+        assert "scanned=0 skipped=3" in logs[0]
+
+    def test_non_quota_parse_failure_does_not_trip_breaker(self, tmp_path, monkeypatch, caplog):
+        skill_dir = self._skill_dir(tmp_path, support_files=2)
+        targets = self._targets(skill_dir)
+        calls: list[str] = []
+
+        async def _scan(content, *, executable, location, **kwargs):
+            calls.append(location)
+            raise RuntimeError("could not parse model output")
+
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+
+        with caplog.at_level(logging.WARNING, logger="deerflow.skills.installer"):
+            warnings = self._run(skill_dir, targets)
+
+        assert len(calls) == len(targets)
+        assert sum(1 for warning in warnings if warning["code"] == "llm_scan_skipped") == len(targets)
+        assert self._abort_logs(caplog) == []
+
+    def test_batch_abort_marks_skill_unscanned_with_deferred_reason(self, tmp_path, monkeypatch):
+        skill_dir = self._skill_dir(tmp_path, support_files=2)
+        config = SimpleNamespace(
+            models=[SimpleNamespace(name="system-model")],
+            skill_evolution=SimpleNamespace(moderation_model_name=None, security_scan_concurrency=1),
+        )
+        calls: list[str] = []
+
+        async def _scan(content, *, executable, location, **kwargs):
+            calls.append(location)
+            raise SkillScanModelError("429 exceeded_current_quota_error", model_name="kimi")
+
+        monkeypatch.setattr(installer, "create_scan_model", lambda **_: object())
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+
+        outcome = asyncio.run(
+            installer._screen_skill_archive_contents(skill_dir, "demo-skill", app_config=config)
+        )
+
+        assert outcome.status == "unscanned"
+        assert "unavailable" in outcome.reason
+        assert "background rescan" in outcome.reason
+        assert calls == ["demo-skill/SKILL.md"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -100,6 +101,78 @@ class SkillScanModelError(RuntimeError):
     def __init__(self, message: str, *, model_name: str | None = None) -> None:
         super().__init__(message)
         self.model_name = model_name
+
+
+# Only two failure classes are worth stopping a whole scan batch for: an
+# exhausted quota (429) and a timeout.  A per-file parse error or a transient
+# 5xx keeps the existing advisory behaviour.
+_QUOTA_MESSAGE_MARKERS = (
+    "exceeded_current_quota",
+    "insufficient_quota",
+    "insufficient balance",
+    "quota",
+    "billing",
+    "额度",
+    "余额",
+)
+_TIMEOUT_MESSAGE_MARKERS = ("timed out", "timeout", "deadline exceeded")
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return *exc* plus its ``__cause__``/``__context__`` chain, cycle-safe."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _status_code_of(exc: BaseException) -> int | None:
+    for attr in ("status_code", "status", "http_status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.isdigit():
+            return int(value)
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def classify_scan_model_error(exc: BaseException | str | None) -> str | None:
+    """Classify a scan-model failure as ``"quota"`` / ``"timeout"`` / ``None``.
+
+    Attribute/string based on purpose: it must work with any provider SDK
+    without importing it, and with the wrapped :class:`SkillScanModelError`.
+    """
+    if exc is None:
+        return None
+
+    if isinstance(exc, BaseException):
+        chain = _exception_chain(exc)
+        texts = [str(item).lower() for item in chain]
+        class_names = " ".join(type(item).__name__.lower() for item in chain)
+        if any(isinstance(item, (TimeoutError, asyncio.TimeoutError)) for item in chain):
+            return "timeout"
+        if "timeout" in class_names:
+            return "timeout"
+        joined = " ".join(texts)
+        if any(marker in joined for marker in _TIMEOUT_MESSAGE_MARKERS):
+            return "timeout"
+        is_429 = any(_status_code_of(item) == 429 for item in chain) or "429" in joined
+        if is_429 and any(marker in joined for marker in _QUOTA_MESSAGE_MARKERS):
+            return "quota"
+        return None
+
+    text = str(exc).lower()
+    if any(marker in text for marker in _TIMEOUT_MESSAGE_MARKERS):
+        return "timeout"
+    if "429" in text and any(marker in text for marker in _QUOTA_MESSAGE_MARKERS):
+        return "quota"
+    return None
 
 
 def _extract_json_object(raw: str) -> dict | None:
@@ -284,8 +357,16 @@ async def scan_skill_content(
     app_config: AppConfig | None = None,
     model: BaseChatModel | None = None,
     raise_on_model_error: bool = False,
+    raise_on_fatal_error: bool = False,
 ) -> ScanResult:
-    """Screen skill content before it is written to disk."""
+    """Screen skill content before it is written to disk.
+
+    ``raise_on_model_error`` raises on any model failure (the creator attempt
+    uses it so the caller can retry once with the system model).
+    ``raise_on_fatal_error`` raises only for a quota-exhausted 429 or a timeout,
+    which lets a batch caller stop sending the remaining files to a model that
+    is known to be unavailable while still degrading per-file on other errors.
+    """
     rubric = (
         "You are a security reviewer for AI agent skills. "
         "Classify the content as allow, warn, or block. "
@@ -334,6 +415,12 @@ async def scan_skill_content(
         logger.warning("Skill security scan model unavailable for %s; using conservative fallback", location, exc_info=True)
     except Exception as exc:
         if raise_on_model_error:
+            raise SkillScanModelError(
+                f"Security scan model call failed: {exc}",
+                model_name=getattr(scan_model, "model_name", None),
+            ) from exc
+        if raise_on_fatal_error and classify_scan_model_error(exc) is not None:
+            # The batch caller logs one summary instead of a traceback per file.
             raise SkillScanModelError(
                 f"Security scan model call failed: {exc}",
                 model_name=getattr(scan_model, "model_name", None),

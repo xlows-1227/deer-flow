@@ -262,6 +262,35 @@ def test_skill_manage_write_file_unroutable_skill_md_path_gives_guidance(monkeyp
         )
 
 
+def test_skill_manage_unsupported_action_returns_action_list(monkeypatch, tmp_path):
+    _, runtime, _ = _setup_write_env(monkeypatch, tmp_path)
+
+    result = anyio.run(
+        skill_manage_module.skill_manage_tool.coroutine,
+        runtime,
+        "read_file",
+        "demo-skill",
+        None,
+        "SKILL.md",
+    )
+
+    assert "Unsupported action 'read_file'" in result
+    for action in ("create", "patch", "edit", "delete", "write_file", "remove_file"):
+        assert action in result
+    assert "sandbox 'read_file' tool" in result
+
+
+def test_skill_manage_description_lists_actions_and_read_file_alternative():
+    description = skill_manage_module.skill_manage_tool.description or ""
+    action_arg = (skill_manage_module.skill_manage_tool.args or {}).get("action") or {}
+    action_description = action_arg.get("description") or ""
+
+    for text in (description, action_description):
+        for action in ("create", "patch", "edit", "delete", "write_file", "remove_file"):
+            assert action in text
+        assert "read_file" in text
+
+
 def test_skill_manage_write_file_support_file_behaviour_unchanged(monkeypatch, tmp_path):
     skills_root, runtime, _ = _setup_write_env(monkeypatch, tmp_path)
     anyio.run(

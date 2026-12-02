@@ -22,6 +22,21 @@ logger = logging.getLogger(__name__)
 
 _skill_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
+# Kept in one place so the tool description and the unsupported-action message
+# can never drift apart.
+SKILL_MANAGE_ACTIONS = ("create", "patch", "edit", "delete", "write_file", "remove_file")
+_READ_FILE_ALTERNATIVE = "the sandbox 'read_file' tool"
+
+
+def _unsupported_action_message(action: str) -> str:
+    """Actionable reply for a caller that passed an action this tool lacks."""
+    supported = ", ".join(SKILL_MANAGE_ACTIONS)
+    return (
+        f"Unsupported action '{action}'. Supported actions: {supported}. "
+        f"This tool manages skill files and cannot read them; use {_READ_FILE_ALTERNATIVE} "
+        "to read a skill or support file."
+    )
+
 
 def _get_lock(name: str) -> asyncio.Lock:
     lock = _skill_locks.get(name)
@@ -86,6 +101,11 @@ async def _skill_manage_impl(
 ) -> str:
     """Manage custom skills under skills/custom/.
 
+    Supported actions: ``create``, ``patch``, ``edit``, ``delete``,
+    ``write_file``, ``remove_file``.  This tool writes skill files only; it
+    cannot read files.  To read a skill or support file, use the sandbox
+    ``read_file`` tool instead.
+
     ``write_file`` / ``remove_file`` paths must stay under one of the skill's
     support directories: ``skills/``, ``references/``, ``templates/``,
     ``scripts/``, or ``assets/``.  ``SKILL.md`` is the skill body rather than a
@@ -94,7 +114,7 @@ async def _skill_manage_impl(
     ``action='edit'`` or ``action='patch'``.
 
     Args:
-        action: One of create, patch, edit, delete, write_file, remove_file.
+        action: One of create, patch, edit, delete, write_file, remove_file. Reading files is not supported; use the sandbox 'read_file' tool instead.
         name: Skill name in hyphen-case.
         content: New file content for create, edit, or write_file.
         path: Supporting file path for write_file or remove_file; must live under skills/, references/, templates/, scripts/, or assets/.
@@ -103,6 +123,8 @@ async def _skill_manage_impl(
         expected_count: Optional expected number of replacements for patch.
     """
     name = SkillStorage.validate_skill_name(name)
+    if action not in SKILL_MANAGE_ACTIONS:
+        return _unsupported_action_message(action)
     lock = _get_lock(name)
     thread_id = _get_thread_id(runtime)
     skill_storage = get_or_new_skill_storage()
@@ -254,7 +276,7 @@ async def _skill_manage_impl(
 
         if await _to_thread(skill_storage.public_skill_exists, name):
             raise ValueError(f"'{name}' is a built-in skill. To customise it, create a new skill with the same name under skills/custom/.")
-        raise ValueError(f"Unsupported action '{action}'.")
+        return _unsupported_action_message(action)
 
 
 @tool("skill_manage", parse_docstring=True)
@@ -270,6 +292,11 @@ async def skill_manage_tool(
 ) -> str:
     """Manage custom skills under skills/custom/.
 
+    Supported actions: ``create``, ``patch``, ``edit``, ``delete``,
+    ``write_file``, ``remove_file``.  This tool writes skill files only; it
+    cannot read files.  To read a skill or support file, use the sandbox
+    ``read_file`` tool instead.
+
     ``write_file`` / ``remove_file`` paths must stay under one of the skill's
     support directories: ``skills/``, ``references/``, ``templates/``,
     ``scripts/``, or ``assets/``.  ``SKILL.md`` is the skill body rather than a
@@ -278,7 +305,7 @@ async def skill_manage_tool(
     ``action='edit'`` or ``action='patch'``.
 
     Args:
-        action: One of create, patch, edit, delete, write_file, remove_file.
+        action: One of create, patch, edit, delete, write_file, remove_file. Reading files is not supported; use the sandbox 'read_file' tool instead.
         name: Skill name in hyphen-case.
         content: New file content for create, edit, or write_file.
         path: Supporting file path for write_file or remove_file; must live under skills/, references/, templates/, scripts/, or assets/.
