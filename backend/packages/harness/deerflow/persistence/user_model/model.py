@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Index, String
+from sqlalchemy import Boolean, DateTime, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -25,8 +25,11 @@ class UserModelRow(Base):
     api_key_ref: Mapped[str | None] = mapped_column(String(512))
     api_key_last_four: Mapped[str | None] = mapped_column(String(4))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    supports_thinking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    supports_reasoning_effort: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    supports_thinking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    supports_reasoning_effort: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # JSON array of effort labels the target model accepts (e.g. ["low","medium","xhigh"]).
+    # NULL means "not declared" and lets the factory fall back to protocol defaults.
+    supported_reasoning_efforts: Mapped[str | None] = mapped_column(Text)
     # How DeerFlow should tell the provider to switch thinking on/off.
     # "none" keeps the provider defaults; "qwen" sends
     # extra_body.chat_template_kwargs.enable_thinking (vLLM / Qwen template).

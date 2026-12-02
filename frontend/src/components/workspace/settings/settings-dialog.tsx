@@ -13,7 +13,8 @@ import {
   UserIcon,
   UsersIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { usePathname } from "next/navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   Dialog,
@@ -26,12 +27,17 @@ import { AccountSettingsPage } from "@/components/workspace/settings/account-set
 import { AppearanceSettingsPage } from "@/components/workspace/settings/appearance-settings-page";
 import { ConnectorSettingsPage } from "@/components/workspace/settings/connector-settings-page";
 import { InviteCodeSettingsPage } from "@/components/workspace/settings/invite-code-settings-page";
+import { LogViewerSettingsPage } from "@/components/workspace/settings/log-viewer-settings-page";
 import { MemorySettingsPage } from "@/components/workspace/settings/memory-settings-page";
 import { ModelSettingsPage } from "@/components/workspace/settings/model-settings-page";
 import { NotificationSettingsPage } from "@/components/workspace/settings/notification-settings-page";
+import {
+  createSettingsDialogSlotStore,
+  SettingsDialogSlotHost,
+  SettingsDialogSlotProvider,
+} from "@/components/workspace/settings/settings-dialog-slots";
 import { SkillSettingsPage } from "@/components/workspace/settings/skill-settings-page";
 import { ToolSettingsPage } from "@/components/workspace/settings/tool-settings-page";
-import { LogViewerSettingsPage } from "@/components/workspace/settings/log-viewer-settings-page";
 import { UserManagementSettingsPage } from "@/components/workspace/settings/user-management-settings-page";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { isAdminUser } from "@/core/auth/types";
@@ -57,6 +63,61 @@ type SettingsDialogProps = React.ComponentProps<typeof Dialog> & {
   defaultSection?: SettingsSection;
 };
 
+// Radix renders open dialogs with role="dialog"/"alertdialog" and
+// data-state="open". If nothing matches, no dialog still needs the body lock.
+const OPEN_DIALOG_SELECTOR =
+  '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]';
+
+/**
+ * Safety net for the global body lock Radix modal dialogs install
+ * (`pointer-events: none`, `overflow: hidden`, `data-scroll-locked`).
+ * Nested/overlapping dialogs can leave those behind on `document.body`,
+ * which makes the whole page (including the sidebar) unclickable until a
+ * refresh. Only resets when no dialog is genuinely open.
+ */
+function releaseStaleBodyScrollLock() {
+  if (typeof document === "undefined") return;
+  if (document.querySelector(OPEN_DIALOG_SELECTOR)) return;
+  const { body } = document;
+  if (body.style.pointerEvents === "none") {
+    body.style.pointerEvents = "";
+  }
+  if (body.style.overflow === "hidden") {
+    body.style.overflow = "";
+  }
+  if (body.hasAttribute("data-scroll-locked")) {
+    body.removeAttribute("data-scroll-locked");
+  }
+}
+
+/**
+ * Re-checks the body lock after the settings dialog closes or the route
+ * changes. The delay lets Radix finish its own layer cleanup first (it runs
+ * on unmount, after the exit animation), then a second pass covers dialogs
+ * that are still animating out on the first pass.
+ */
+function useReleaseStaleBodyScrollLock(open: boolean | undefined) {
+  const pathname = usePathname();
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open === true;
+    if (!wasOpen || open) return;
+    const timers = [250, 700].map((delay) =>
+      window.setTimeout(releaseStaleBodyScrollLock, delay),
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [open]);
+
+  useEffect(() => {
+    const timers = [250, 700].map((delay) =>
+      window.setTimeout(releaseStaleBodyScrollLock, delay),
+    );
+    return () => timers.forEach((timer) => window.clearTimeout(timer));
+  }, [pathname]);
+}
+
 export function SettingsDialog(props: SettingsDialogProps) {
   const { defaultSection = "appearance", ...dialogProps } = props;
   const { t } = useI18n();
@@ -68,6 +129,14 @@ export function SettingsDialog(props: SettingsDialogProps) {
   const [connectorFormOpen, setConnectorFormOpen] = useState(false);
   const [modelFormOpen, setModelFormOpen] = useState(false);
   const settingsOpen = dialogProps.open;
+
+  const slotStoreRef = useRef<ReturnType<
+    typeof createSettingsDialogSlotStore
+  > | null>(null);
+  slotStoreRef.current ??= createSettingsDialogSlotStore();
+  const slotStore = slotStoreRef.current;
+
+  useReleaseStaleBodyScrollLock(dialogProps.open);
 
   const preventNestedDialogDismiss =
     connectorFormOpen || modelFormOpen
@@ -164,10 +233,11 @@ export function SettingsDialog(props: SettingsDialogProps) {
     ],
   );
   return (
-    <Dialog
-      {...dialogProps}
-      onOpenChange={(open) => props.onOpenChange?.(open)}
-    >
+    <SettingsDialogSlotProvider store={slotStore}>
+      <Dialog
+        {...dialogProps}
+        onOpenChange={(open) => props.onOpenChange?.(open)}
+      >
       <DialogContent
         className="flex h-[75vh] max-h-[calc(100vh-2rem)] flex-col sm:max-w-5xl md:max-w-6xl"
         aria-describedby={undefined}
@@ -192,7 +262,7 @@ export function SettingsDialog(props: SettingsDialogProps) {
                       type="button"
                       id={id === "models" ? "onboarding-models-tab" : undefined}
                       onClick={() => {
-                        setActiveSection(id as SettingsSection);
+                        setActiveSection(id);
                         if (id === "models" && step === 2) {
                           window.dispatchEvent(new Event("onboarding:advance"));
                         }
@@ -254,6 +324,8 @@ export function SettingsDialog(props: SettingsDialogProps) {
           )}
         </div>
       </DialogContent>
-    </Dialog>
+      </Dialog>
+      <SettingsDialogSlotHost slot="model" />
+    </SettingsDialogSlotProvider>
   );
 }

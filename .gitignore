@@ -74,4 +74,10 @@ docker/sandbox/tools/google-chrome-stable_current_x86_64.rpm
 docs/reports/
 .playwright-cli/
 output/
+
+# Trae local artifacts (documents/skills/logs and html share packages)
+.trae/
+.trae-html-share-packages/
+
 .build
+

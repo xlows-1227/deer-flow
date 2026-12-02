@@ -54,6 +54,7 @@ import {
   getMessageTimestamp,
   getToolCalls,
   isAiMessage,
+  isErrorMessage,
   parseUploadedFiles,
   stripUploadedFilesTag,
   type FileInMessage,
@@ -365,6 +366,13 @@ function MessageContent_({
    */
   const showErrorBanner = friendlyErrorResult && !hasSubstantiveContent;
 
+  /**
+   * Backend-marked error turn for a run that failed before producing output.
+   * It carries a friendly sentence only; render it as an alert bubble instead
+   * of a model reply.
+   */
+  const isMarkedError = !isHuman && isErrorMessage(message);
+
   const toolOmissionResult = useMemo(() => {
     if (isHuman || (!contentToDisplay && !(isAiMessage(message) && getToolCalls(message).length > 0))) {
       return { count: 0, toolNames: [] as string[][], content: contentToDisplay };
@@ -465,8 +473,10 @@ function MessageContent_({
           message={friendlyErrorResult!.message}
           original={friendlyErrorResult!.original}
         />
+      ) : isMarkedError ? (
+        <FriendlyAiErrorBanner tier="fallback" message={contentToDisplay} />
       ) : null}
-      {hasSubstantiveContent ? (
+      {hasSubstantiveContent && !isMarkedError ? (
         <MarkdownContent
           content={toolOmissionResult.content}
           isLoading={isStreaming}

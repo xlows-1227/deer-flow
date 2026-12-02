@@ -3,7 +3,6 @@ const SUPPORTED_RUN_STREAM_MODES = new Set([
   "messages",
   "messages-tuple",
   "updates",
-  "events",
   "debug",
   "tasks",
   "checkpoints",

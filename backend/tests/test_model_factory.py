@@ -29,6 +29,7 @@ def _make_model(
     use: str = "langchain_openai:ChatOpenAI",
     supports_thinking: bool = False,
     supports_reasoning_effort: bool = False,
+    supported_reasoning_efforts: list[str] | None = None,
     when_thinking_enabled: dict | None = None,
     when_thinking_disabled: dict | None = None,
     thinking: dict | None = None,
@@ -43,6 +44,7 @@ def _make_model(
         max_tokens=max_tokens,
         supports_thinking=supports_thinking,
         supports_reasoning_effort=supports_reasoning_effort,
+        supported_reasoning_efforts=supported_reasoning_efforts,
         when_thinking_enabled=when_thinking_enabled,
         when_thinking_disabled=when_thinking_disabled,
         thinking=thinking,
@@ -520,6 +522,132 @@ def test_deepseek_reasoning_effort_supported_values_are_preserved(monkeypatch, p
     factory_module.create_chat_model(name="deepseek", reasoning_effort=effort)
 
     assert captured.get("reasoning_effort") == effort
+
+
+# ---------------------------------------------------------------------------
+# explicit reasoning-effort allow-list mapping
+# ---------------------------------------------------------------------------
+
+
+def _capture_kwargs(monkeypatch) -> dict:
+    captured: dict = {}
+
+    class CapturingModel(FakeChatModel):
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            BaseChatModel.__init__(self, **kwargs)
+
+    monkeypatch.setattr(factory_module, "resolve_class", lambda path, base: CapturingModel)
+    return captured
+
+
+def test_explicit_allowlist_maps_high_to_xhigh(monkeypatch):
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "strict",
+                supports_reasoning_effort=True,
+                supported_reasoning_efforts=["low", "medium", "xhigh"],
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="strict", reasoning_effort="high")
+
+    assert captured.get("reasoning_effort") == "xhigh"
+
+
+def test_explicit_allowlist_maps_minimal_to_low(monkeypatch):
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "strict",
+                supports_reasoning_effort=True,
+                supported_reasoning_efforts=["low", "medium", "xhigh"],
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="strict", reasoning_effort="minimal")
+
+    assert captured.get("reasoning_effort") == "low"
+
+
+def test_allowlist_without_overlap_degrades_to_nearest_stronger(monkeypatch):
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "only-xhigh",
+                supports_reasoning_effort=True,
+                supported_reasoning_efforts=["xhigh"],
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="only-xhigh", reasoning_effort="low")
+
+    assert captured.get("reasoning_effort") == "xhigh"
+
+
+def test_allowlist_without_stronger_degrades_to_nearest_weaker(monkeypatch):
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "only-low",
+                supports_reasoning_effort=True,
+                supported_reasoning_efforts=["low"],
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="only-low", reasoning_effort="high")
+
+    assert captured.get("reasoning_effort") == "low"
+
+
+def test_empty_allowlist_keeps_requested_effort(monkeypatch):
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "open-ended",
+                supports_reasoning_effort=True,
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="open-ended", reasoning_effort="high")
+
+    assert captured.get("reasoning_effort") == "high"
+
+
+def test_explicit_allowlist_beats_protocol_default(monkeypatch):
+    """DeepSeek protocol default would map minimal->low; explicit config wins."""
+    cfg = _make_app_config(
+        [
+            _make_model(
+                "deepseek",
+                use="langchain_deepseek:ChatDeepSeek",
+                supports_reasoning_effort=True,
+                supported_reasoning_efforts=["xhigh"],
+            )
+        ]
+    )
+    _patch_factory(monkeypatch, cfg)
+    captured = _capture_kwargs(monkeypatch)
+
+    factory_module.create_chat_model(name="deepseek", reasoning_effort="minimal")
+
+    assert captured.get("reasoning_effort") == "xhigh"
 
 
 # ---------------------------------------------------------------------------

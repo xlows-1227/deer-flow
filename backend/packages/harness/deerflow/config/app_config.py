@@ -85,11 +85,47 @@ def apply_logging_level(name: str | None) -> None:
             handler.setLevel(level)
 
 
+class ModelDefaultsConfig(BaseModel):
+    """Fallback output budget applied to per-user custom models.
+
+    Custom models do not store ``max_tokens``; the value is resolved when the
+    database row is materialised into a ``ModelConfig``.  Thinking models get a
+    larger budget because reasoning and answer share the same completion cap.
+    """
+
+    default_max_tokens: int = Field(
+        default=8192,
+        ge=1,
+        description="Output token budget for models without thinking enabled.",
+    )
+    thinking_max_tokens: int = Field(
+        default=16384,
+        ge=1,
+        description="Output token budget for thinking models (reasoning + answer share it).",
+    )
+    max_output_tokens: int = Field(
+        default=32768,
+        ge=1,
+        description="Upper bound used when a truncated output response triggers a one-step retry.",
+    )
+
+
 class AppConfig(BaseModel):
     """Config for the DeerFlow application"""
 
     log_level: str = Field(default="info", description="Logging level for deerflow and app modules (debug/info/warning/error); third-party libraries are not affected")
+    reasoning_effort_autolearn: bool = Field(
+        default=True,
+        description=(
+            "Learn a model's accepted reasoning_effort values from provider 400 errors "
+            "and retry the rejected call transparently. Set to false to disable."
+        ),
+    )
     token_usage: TokenUsageConfig = Field(default_factory=TokenUsageConfig, description="Token usage tracking configuration")
+    model_defaults: ModelDefaultsConfig = Field(
+        default_factory=ModelDefaultsConfig,
+        description="Fallback output token budgets for per-user custom models",
+    )
     models: list[ModelConfig] = Field(default_factory=list, description="Available models")
     sandbox: SandboxConfig = Field(description="Sandbox configuration")
     tools: list[ToolConfig] = Field(default_factory=list, description="Available tools")

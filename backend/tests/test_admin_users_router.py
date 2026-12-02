@@ -9,6 +9,7 @@ deleted users.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -256,6 +257,38 @@ async def test_skill_share_hydration_hides_deleted_users(user_env) -> None:
     # Deleted owner (alice) no longer resolves to an email.
     assert str(user_env.bob.id).lower() in owner_email_by_owner_id
     assert str(user_env.alice.id).lower() not in owner_email_by_owner_id
+
+
+@pytest.mark.asyncio
+async def test_build_user_email_index_uses_precise_lookups(monkeypatch) -> None:
+    """Only the requested ids are fetched; deleted users stay unresolved."""
+    users = {
+        "aaa": SimpleNamespace(id="aaa", email="a@example.com", system_role="admin", deleted=False),
+        "bbb": SimpleNamespace(id="bbb", email="b@example.com", system_role="user", deleted=True),
+    }
+
+    class _Repo:
+        def __init__(self) -> None:
+            self.requested: list[str] = []
+
+        async def get_user_by_id(self, user_id: str):
+            self.requested.append(user_id)
+            return users.get(user_id)
+
+        async def list_users(self):
+            raise AssertionError("full user scan must not run")
+
+    repo = _Repo()
+
+    async def _provider():
+        return SimpleNamespace(repository=repo)
+
+    monkeypatch.setattr("app.gateway.routers.skills._user_provider", _provider)
+
+    index = await _build_user_email_index({"AAA", "bbb", "missing"})
+
+    assert index == {"aaa": ("a@example.com", "admin")}
+    assert set(repo.requested) == {"aaa", "bbb", "missing"}
 
 
 # ── Skill ownership transfer on delete ────────────────────────────────────

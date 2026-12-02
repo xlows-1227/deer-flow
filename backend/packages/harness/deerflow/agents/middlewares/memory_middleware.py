@@ -8,8 +8,18 @@ from langchain.agents.middleware import AgentMiddleware
 from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
-from deerflow.agents.memory.message_processing import detect_correction, detect_reinforcement, filter_messages_for_memory
+from deerflow.agents.memory.message_processing import (
+    detect_correction,
+    detect_reinforcement,
+    extract_message_text,
+    filter_messages_for_memory,
+)
 from deerflow.agents.memory.queue import get_memory_queue
+from deerflow.agents.middlewares.empty_assistant_guard import is_error_marked_message
+from deerflow.agents.middlewares.llm_error_handling_middleware import (
+    LLM_CIRCUIT_BREAKER_TEXT,
+    LLM_PUBLIC_ERROR_TEXTS,
+)
 from deerflow.config.memory_config import get_memory_config
 from deerflow.runtime.user_context import get_effective_user_id
 
@@ -17,6 +27,20 @@ if TYPE_CHECKING:
     from deerflow.config.memory_config import MemoryConfig
 
 logger = logging.getLogger(__name__)
+
+# User-facing fallbacks emitted when an LLM call ultimately failed.  The circuit
+# breaker returns these as normal AIMessages, so without this filter a failed
+# turn ("服务暂时不可用…") would be summarized into long-term memory.
+_FALLBACK_ERROR_TEXTS = frozenset(set(LLM_PUBLIC_ERROR_TEXTS) | {LLM_CIRCUIT_BREAKER_TEXT})
+
+
+def _is_error_fallback_message(message: object) -> bool:
+    """Return True when *message* is an LLM failure fallback instead of real output."""
+    if getattr(message, "type", None) != "ai":
+        return False
+    if is_error_marked_message(message):
+        return True
+    return extract_message_text(message).strip() in _FALLBACK_ERROR_TEXTS
 
 
 class MemoryMiddlewareState(AgentState):
@@ -79,8 +103,19 @@ class MemoryMiddleware(AgentMiddleware[MemoryMiddlewareState]):
             logger.debug("No messages in state, skipping memory update")
             return None
 
-        # Filter to only keep user inputs and final assistant responses
-        filtered_messages = filter_messages_for_memory(messages)
+        # Filter to only keep user inputs and final assistant responses.
+        raw_filtered_messages = filter_messages_for_memory(messages)
+
+        # The circuit breaker returns user-facing failure text as a normal AI
+        # message, so a run can "complete" with a fallback instead of real
+        # output.  Skip this turn and never write the fallback into memory.
+        raw_assistant_messages = [m for m in raw_filtered_messages if getattr(m, "type", None) == "ai"]
+        if raw_assistant_messages and _is_error_fallback_message(raw_assistant_messages[-1]):
+            logger.debug("Last assistant message is an LLM failure fallback, skipping memory update")
+            return None
+
+        # Also drop older fallback messages from the payload.
+        filtered_messages = [m for m in raw_filtered_messages if not _is_error_fallback_message(m)]
 
         # Only queue if there's meaningful conversation
         # At minimum need one user message and one assistant response

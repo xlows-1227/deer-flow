@@ -590,6 +590,22 @@ class RunJournal(BaseCallbackHandler):
             content={"name": name, "hook": hook, "action": action, "changes": changes},
         )
 
+    def record_error_assistant_message(self, message: BaseMessage) -> None:
+        """Journal the synthetic error turn of a failed run.
+
+        This keeps the conversation page's run-event history aligned with the
+        checkpoint: the error bubble stays visible after a refresh.  The
+        message is deliberately *not* passed through ``_record_message_summary``
+        — it is not model output and must never become ``last_ai_message``
+        (outbound channels and the public API treat that as the final answer).
+        """
+        self._put(
+            event_type="llm.ai.response",
+            category="message",
+            content=message.model_dump(),
+            metadata={"caller": "lead_agent", "synthetic": "error"},
+        )
+
     async def flush(self) -> None:
         """Force flush remaining buffer. Called in worker's finally block."""
         if self._pending_flush_tasks:

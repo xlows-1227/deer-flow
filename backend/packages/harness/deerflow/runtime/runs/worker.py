@@ -4368,15 +4368,28 @@ def _friendly_error_message(exc: BaseException) -> str:
     #    assistant message was persisted, so ask the user to retry.
     from deerflow.agents.middlewares.empty_assistant_guard import (
         EMPTY_ASSISTANT_MESSAGE_TEXT,
+        EMPTY_ASSISTANT_TRUNCATED_TEXT,
         NO_SENDABLE_MESSAGES_TEXT,
         EmptyAssistantMessageError,
+        EmptyAssistantOutputTruncatedError,
         NoSendableMessagesError,
     )
 
+    if isinstance(exc, EmptyAssistantOutputTruncatedError):
+        return EMPTY_ASSISTANT_TRUNCATED_TEXT
     if isinstance(exc, EmptyAssistantMessageError):
         return EMPTY_ASSISTANT_MESSAGE_TEXT
     if isinstance(exc, NoSendableMessagesError):
         return NO_SENDABLE_MESSAGES_TEXT
+
+    # 0.5) LLM retries exhausted: the middleware already computed the
+    #      user-facing text, so surface it verbatim.
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLMCallFailedError,
+    )
+
+    if isinstance(exc, LLMCallFailedError):
+        return exc.public_message
 
     # 1) Concurrent / rate limits (Kimi: "concurrent request limit", generic: "too many requests")
     if "concurrent request limit" in raw_text or "access_terminated_error" in raw_text:
@@ -4617,6 +4630,159 @@ async def _apatch_last_ai_message_in_checkpoint(
         logger.debug("Failed to patch last AI message in checkpoint for %s", thread_id, exc_info=True)
 
 
+_AI_MESSAGE_TYPES = frozenset({"ai", "assistant", "AIMessage", "AIMessageChunk"})
+_HUMAN_MESSAGE_TYPES = frozenset({"human", "user", "HumanMessage"})
+
+
+def _message_type(message: Any) -> str | None:
+    value = getattr(message, "type", None)
+    if value is None and isinstance(message, dict):
+        value = message.get("type")
+    return value if isinstance(value, str) else None
+
+
+def _message_has_visible_payload(message: Any) -> bool:
+    """Return whether a message carries output a user can actually see."""
+    from deerflow.agents.middlewares.empty_assistant_guard import ai_message_has_payload
+
+    if isinstance(message, dict):
+        if message.get("tool_calls") or message.get("tool_call_chunks"):
+            return True
+        content = message.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, str) and part.strip():
+                    return True
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
+                    return True
+        return False
+    return ai_message_has_payload(message)
+
+
+def _count_visible_ai_messages(messages: Any) -> int:
+    if not isinstance(messages, list):
+        return 0
+    return sum(
+        1
+        for message in messages
+        if _message_type(message) in _AI_MESSAGE_TYPES and _message_has_visible_payload(message)
+    )
+
+
+def _count_visible_ai_messages_since_last_human(messages: Any) -> int:
+    """Fallback when the pre-run checkpoint snapshot is unavailable."""
+    if not isinstance(messages, list):
+        return 0
+    last_human = -1
+    for index, message in enumerate(messages):
+        if _message_type(message) in _HUMAN_MESSAGE_TYPES:
+            last_human = index
+    return _count_visible_ai_messages(messages[last_human + 1 :])
+
+
+async def _aappend_error_message_if_no_ai_output(
+    checkpointer: Any,
+    thread_id: str,
+    *,
+    run_id: str,
+    friendly_text: str,
+    pre_run_messages: Any,
+) -> Any | None:
+    """Persist a visible error turn when a run failed before any AI output.
+
+    Returning the created message lets the caller mirror it into the run-event
+    history, so the conversation page still shows it after a refresh.
+
+    Idempotent: a run that already has a synthetic error turn is never given a
+    second one, and two consecutive failures with no new conversation content
+    (replay / retry) do not stack error bubbles.
+    """
+    if checkpointer is None or not thread_id or not friendly_text:
+        return None
+    try:
+        from langchain_core.messages import AIMessage
+
+        from deerflow.agents.middlewares.empty_assistant_guard import (
+            ERROR_MESSAGE_FLAG,
+            ERROR_MESSAGE_RUN_ID_KEY,
+            is_error_marked_message,
+        )
+
+        cfg = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        ckpt_tuple = await checkpointer.aget_tuple(cfg)
+        if ckpt_tuple is None:
+            return None
+        checkpoint = getattr(ckpt_tuple, "checkpoint", None)
+        if not isinstance(checkpoint, dict):
+            return None
+        channel_values = checkpoint.get("channel_values")
+        if not isinstance(channel_values, dict):
+            return None
+        messages = channel_values.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+
+        # Same run already surfaced an error turn.
+        for message in messages:
+            if not is_error_marked_message(message):
+                continue
+            additional_kwargs = getattr(message, "additional_kwargs", None)
+            if additional_kwargs is None and isinstance(message, dict):
+                additional_kwargs = message.get("additional_kwargs")
+            if isinstance(additional_kwargs, dict) and additional_kwargs.get(ERROR_MESSAGE_RUN_ID_KEY) == run_id:
+                return None
+
+        # Replay / retry with no new conversation content: keep a single bubble.
+        if messages and is_error_marked_message(messages[-1]):
+            return None
+
+        if isinstance(pre_run_messages, list):
+            produced_output = _count_visible_ai_messages(messages) > _count_visible_ai_messages(pre_run_messages)
+        else:
+            # Without the pre-run snapshot, only count messages after the most
+            # recent human turn so older answers are not mistaken for this run.
+            produced_output = _count_visible_ai_messages_since_last_human(messages) > 0
+        if produced_output:
+            return None
+
+        error_message = AIMessage(
+            content=friendly_text,
+            id=f"error-message-{run_id}",
+            additional_kwargs={
+                ERROR_MESSAGE_FLAG: True,
+                ERROR_MESSAGE_RUN_ID_KEY: run_id,
+            },
+        )
+        channel_values["messages"] = [*messages, error_message]
+        checkpoint["channel_values"] = channel_values
+        previous_versions = _checkpoint_channel_versions(ckpt_tuple)
+        messages_version = _next_channel_version(checkpointer, previous_versions.get("messages"))
+        checkpoint["channel_versions"] = {
+            **previous_versions,
+            "messages": messages_version,
+        }
+        try:
+            await checkpointer.aput(
+                cfg,
+                checkpoint,
+                getattr(ckpt_tuple, "metadata", None) or {},
+                {"messages": messages_version},
+            )
+        except Exception:
+            logger.warning(
+                "Failed to persist error message in checkpoint for %s",
+                thread_id,
+                exc_info=True,
+            )
+            return None
+        return error_message
+    except Exception:
+        logger.debug("Failed to append error message to checkpoint for %s", thread_id, exc_info=True)
+        return None
+
+
 async def run_agent(
     bridge: StreamBridge,
     run_manager: RunManager,
@@ -4651,12 +4817,39 @@ async def run_agent(
 
     journal = None
 
-    # Track whether "events" was requested but skipped
+    # "events" requires astream_events + checkpoint callbacks, which the
+    # gateway does not implement.  Do not drop it silently: log a warning and
+    # publish an explicit SSE warning so clients can tell the mode was ignored.
     if "events" in requested_modes:
-        logger.info(
-            "Run %s: 'events' stream_mode not supported in gateway (requires astream_events + checkpoint callbacks). Skipping.",
-            run_id,
+        supported_modes = sorted(_VALID_LG_MODES | {"messages-tuple"})
+        warning_message = (
+            "'events' stream_mode is not supported by the gateway and was ignored. "
+            "Use 'custom' to stream progress events."
         )
+        logger.warning(
+            "Run %s: %s (requested=%s, supported=%s)",
+            run_id,
+            warning_message,
+            sorted(requested_modes),
+            supported_modes,
+        )
+        try:
+            await bridge.publish(
+                run_id,
+                "warning",
+                {
+                    "code": "unsupported_stream_mode",
+                    "message": warning_message,
+                    "unsupported": ["events"],
+                    "supported": supported_modes,
+                },
+            )
+        except Exception:
+            logger.debug(
+                "Failed to publish unsupported stream_mode warning for run %s",
+                run_id,
+                exc_info=True,
+            )
 
     try:
         # Initialize RunJournal + write human_message event.
@@ -5254,6 +5447,25 @@ async def run_agent(
         await _apatch_last_ai_message_in_checkpoint(
             checkpointer, thread_id, patched_checkpoint_text
         )
+        # A run that failed before producing any AI message would otherwise
+        # leave the conversation page completely blank.  Persist one synthetic
+        # error turn (marked in additional_kwargs) so the failure stays visible
+        # after a refresh.
+        pre_run_messages = None
+        if pre_run_checkpoint_tuple is not None:
+            pre_run_messages = _checkpoint_channel_values(pre_run_checkpoint_tuple).get("messages")
+        error_turn = await _aappend_error_message_if_no_ai_output(
+            checkpointer,
+            thread_id,
+            run_id=run_id,
+            friendly_text=error_msg,
+            pre_run_messages=pre_run_messages,
+        )
+        if error_turn is not None and journal is not None:
+            try:
+                journal.record_error_assistant_message(error_turn)
+            except Exception:
+                logger.debug("Failed to journal error message for run %s", run_id, exc_info=True)
         await run_manager.set_status(run_id, RunStatus.error, error=error_msg)
         await bridge.publish(
             run_id,

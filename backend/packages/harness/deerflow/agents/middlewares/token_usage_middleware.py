@@ -399,8 +399,18 @@ class TokenUsageMiddleware(AgentMiddleware):
 
         setting = self._output_token_setting(request.model)
         model_settings = dict(request.model_settings or {})
-        configured_values = (model_settings.get(setting), getattr(request.model, setting, None))
-        configured_caps = [value for value in configured_values if isinstance(value, int) and not isinstance(value, bool) and value > 0]
+        # An explicit per-call setting (e.g. an escalated max_tokens) is an
+        # override, not another cap: only clamp it with the remaining budget.
+        explicit = model_settings.get(setting)
+        if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
+            configured_caps = [explicit]
+        else:
+            fallback = getattr(request.model, setting, None)
+            configured_caps = (
+                [fallback]
+                if isinstance(fallback, int) and not isinstance(fallback, bool) and fallback > 0
+                else []
+            )
         model_settings[setting] = min([remaining, *configured_caps])
         return request.override(model_settings=model_settings)
 

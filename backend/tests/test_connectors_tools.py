@@ -1,4 +1,5 @@
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -50,6 +51,17 @@ def test_connector_tools_loaded_when_enabled(_mock_bash):
         "get_onedata_api_params",
         "call_onedata_api",
     } <= names
+
+
+@patch("deerflow.tools.tools.is_host_bash_allowed", return_value=True)
+def test_tools_loaded_log_uses_accurate_wording(_mock_bash, caplog):
+    """The summary line must not imply a total across all tool sources."""
+    with caplog.at_level(logging.INFO, logger="deerflow.tools.tools"):
+        get_available_tools(include_mcp=False, app_config=_config(False))
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(message.startswith("Config-loaded tools:") for message in messages)
+    assert not any(message.startswith("Total tools loaded:") for message in messages)
 
 
 def test_call_connector_action_schema_avoids_reserved_args_name():

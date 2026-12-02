@@ -505,6 +505,28 @@ export function MessageList({
                 )}
               </div>
             );
+          } else if (group.type === "error") {
+            // A failed run that produced no assistant output gets one
+            // synthetic error turn.  Render it as a standalone alert bubble,
+            // not as an assistant reply.
+            return (
+              <div key={groupKey} className="w-full max-w-[52rem]">
+                {group.messages.map((msg, messageIndex) => (
+                  <MessageListItem
+                    key={getMessageRenderKey(
+                      group,
+                      groupIndex,
+                      msg,
+                      messageIndex,
+                    )}
+                    message={msg}
+                    threadId={threadId}
+                    showCopyButton={false}
+                    showTimestamp={false}
+                  />
+                ))}
+              </div>
+            );
           } else if (group.type === "assistant:clarification") {
             const message = group.messages[0];
             if (message && hasContent(message)) {

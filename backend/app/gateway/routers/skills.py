@@ -489,18 +489,21 @@ async def _build_user_email_index(user_ids: set[str]) -> dict[str, tuple[str, st
     if not user_ids:
         return {}
     provider = await _user_provider()
-    users = await provider.repository.list_users()
+    repository = provider.repository
     result: dict[str, tuple[str, str]] = {}
     # Normalise incoming ids to strings in case callers pass UUID objects,
-    # then lower-case both sides so that "ABC..." matches "abc...".
+    # then lower-case them so that "ABC..." matches "abc...".
     normalised_ids = {str(uid).lower() for uid in user_ids}
-    logger.info("_build_user_email_index: looking up %d ids, %d users available", len(normalised_ids), len(users))
-    for u in users:
-        uid_str = str(u.id).lower()
-        if uid_str in normalised_ids:
-            result[uid_str] = (str(u.email), str(getattr(u, "system_role", "user")))
+    logger.debug("_build_user_email_index: looking up %d ids", len(normalised_ids))
+    for uid_str in normalised_ids:
+        user = await repository.get_user_by_id(uid_str)
+        # Soft-deleted accounts must not resolve to an email, matching the
+        # active-user filter previously provided by list_users().
+        if user is None or getattr(user, "deleted", False):
+            continue
+        result[uid_str] = (str(user.email), str(getattr(user, "system_role", "user")))
     matched = len(result)
-    logger.info("_build_user_email_index: matched %d/%d ids", matched, len(normalised_ids))
+    logger.debug("_build_user_email_index: matched %d/%d ids", matched, len(normalised_ids))
     if matched < len(normalised_ids):
         missing = normalised_ids - set(result.keys())
         logger.warning("_build_user_email_index: unresolved ids: %s", missing)

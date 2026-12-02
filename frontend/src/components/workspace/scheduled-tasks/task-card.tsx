@@ -23,12 +23,23 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/core/i18n/hooks";
 import { getTaskHistory } from "@/core/scheduled-tasks/api";
 import type {
   ScheduledTask,
   ScheduledTaskRunHistory,
 } from "@/core/scheduled-tasks/types";
 import { cn } from "@/lib/utils";
+
+const modeLabelKeys: Record<
+  ScheduledTask["mode"],
+  "flashMode" | "reasoningMode" | "proMode" | "ultraMode"
+> = {
+  flash: "flashMode",
+  thinking: "reasoningMode",
+  pro: "proMode",
+  ultra: "ultraMode",
+};
 
 const repeatLabels: Record<string, string> = {
   once: "一次",
@@ -143,6 +154,7 @@ export function ScheduledTaskCard({
   onOpen: (task: ScheduledTask) => void;
 }) {
   const status = statusBadge(task);
+  const { t } = useI18n();
   const running = task.last_run_status === "running" || busy;
   const canOpen = Boolean(task.last_run_thread_id);
 
@@ -201,7 +213,7 @@ export function ScheduledTaskCard({
               {repeatLabels[task.repeat_type]}
             </Badge>
             <Badge variant="outline" className="border-slate-200 bg-slate-50">
-              {task.mode}
+              {t.inputBox[modeLabelKeys[task.mode]]}
             </Badge>
           </div>
         </div>

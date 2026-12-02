@@ -31,9 +31,10 @@ class UserModelRecord(BaseModel):
     model: str
     base_url: str | None = None
     enabled: bool = True
-    supports_thinking: bool = True
-    supports_reasoning_effort: bool = True
+    supports_thinking: bool = False
+    supports_reasoning_effort: bool = False
     thinking_protocol: ThinkingProtocol = "none"
+    capability_warnings: list[str] = Field(default_factory=list)
     has_api_key: bool = False
     api_key_last_four: str | None = None
     created_at: str | None = None
@@ -48,8 +49,14 @@ class UserModelCreateRequest(BaseModel):
     base_url: str | None = Field(default=None, max_length=512)
     api_key: str | None = Field(default=None, max_length=512)
     enabled: bool = True
-    supports_thinking: bool = True
-    supports_reasoning_effort: bool = True
+    supports_thinking: bool | None = Field(
+        default=None,
+        description="Whether the model supports thinking. Defaults to the provider capability when omitted.",
+    )
+    supports_reasoning_effort: bool | None = Field(
+        default=None,
+        description="Whether the model supports reasoning effort. Defaults to the provider capability when omitted.",
+    )
     thinking_protocol: ThinkingProtocol = "none"
 
 

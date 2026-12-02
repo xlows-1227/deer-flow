@@ -483,3 +483,56 @@ def test_serialize_agent_run_allows_token_budget_error():
         error = "traceback with /secret/path"
 
     assert serialize_agent_run(_UnsafeRow(), conversation_id="conv_1")["error"] == "The run failed."
+
+
+def test_serialize_agent_run_exposes_empty_assistant_guard_texts() -> None:
+    from app.gateway.external.agent_serialization import serialize_agent_run
+    from deerflow.agents.middlewares.empty_assistant_guard import (
+        EMPTY_ASSISTANT_MESSAGE_TEXT,
+        NO_SENDABLE_MESSAGES_TEXT,
+    )
+    from deerflow.runtime import RunStatus
+
+    def _row(error: str):
+        return type(
+            "_Row",
+            (),
+            {
+                "run_id": "run_1",
+                "status": RunStatus.error,
+                "error": error,
+                "last_ai_message": None,
+                "created_at": None,
+                "updated_at": None,
+            },
+        )()
+
+    for text in (EMPTY_ASSISTANT_MESSAGE_TEXT, NO_SENDABLE_MESSAGES_TEXT):
+        payload = serialize_agent_run(_row(text), conversation_id="conv_1")
+        assert payload["status"] == "failed"
+        assert payload["error"] == text
+
+
+def test_serialize_agent_run_exposes_llm_failure_text() -> None:
+    from app.gateway.external.agent_serialization import serialize_agent_run
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLM_BUSY_ERROR_TEXT,
+        LLM_CIRCUIT_BREAKER_TEXT,
+    )
+    from deerflow.runtime import RunStatus
+
+    for text in (LLM_BUSY_ERROR_TEXT, LLM_CIRCUIT_BREAKER_TEXT):
+        class _Row:
+            run_id = "run_1"
+            status = RunStatus.error
+            error = text
+            last_ai_message = None
+            created_at = None
+            updated_at = None
+
+        payload = serialize_agent_run(_Row(), conversation_id="conv_1")
+
+        assert payload["status"] == "failed"
+        assert payload["error"] == text
+        assert payload["answer"] is None
+

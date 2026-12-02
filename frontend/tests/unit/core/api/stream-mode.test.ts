@@ -19,7 +19,6 @@ test("drops unsupported stream modes from array payloads", () => {
     "messages-tuple",
     "custom",
     "updates",
-    "events",
   ]);
 });
 

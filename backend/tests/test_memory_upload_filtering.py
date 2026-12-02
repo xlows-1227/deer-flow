@@ -133,6 +133,17 @@ class TestFilterMessagesForMemory:
         assert "/mnt/user-data/uploads/" not in all_content
         assert "<uploaded_files>" not in all_content
 
+    def test_synthetic_error_turn_is_excluded(self):
+        """The backend error bubble for a failed run must never enter memory."""
+        error_msg = AIMessage(
+            content="模型认证失败，请联系管理员检查模型配置。",
+            additional_kwargs={"is_error": True, "error_run_id": "run-1"},
+        )
+        msgs = [_human("帮我查一下数据"), error_msg]
+        result = filter_messages_for_memory(msgs)
+        assert len(result) == 1
+        assert result[0].content == "帮我查一下数据"
+
 
 # ===========================================================================
 # detect_correction
