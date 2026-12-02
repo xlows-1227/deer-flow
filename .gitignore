@@ -79,3 +79,5 @@ output/
 .trae/
 .trae-html-share-packages/
 
+.build
+
