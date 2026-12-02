@@ -7,6 +7,9 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Any
 
+from deerflow.agents.middlewares.llm_error_handling_middleware import (
+    LLM_PUBLIC_ERROR_TEXTS,
+)
 from deerflow.agents.middlewares.token_usage_middleware import PUBLISHED_RUN_TOKEN_BUDGET_ERROR
 
 _FORBIDDEN_KEY_PARTS = (
@@ -308,6 +311,7 @@ _PUBLIC_RUN_ERROR_ALLOWLIST = frozenset(
     {
         "The run failed.",
         PUBLISHED_RUN_TOKEN_BUDGET_ERROR,
+        *LLM_PUBLIC_ERROR_TEXTS,
     }
 )
 

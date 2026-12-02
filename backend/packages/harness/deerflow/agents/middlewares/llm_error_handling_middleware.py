@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from email.utils import parsedate_to_datetime
 from typing import Any, override
@@ -77,6 +78,66 @@ _AUTH_PATTERNS = (
     "无权",
     "未授权",
 )
+
+# Anthropic Messages API 请求侧允许的 content block 类型。白名单之外的类型
+# （典型是 input_json_delta / text_delta 这类流式事件）不允许回传到 provider。
+_ALLOWED_ANTHROPIC_CONTENT_BLOCK_TYPES = frozenset(
+    {
+        "text",
+        "image",
+        "document",
+        "tool_use",
+        "tool_result",
+        "thinking",
+        "redacted_thinking",
+    }
+)
+# 流式响应事件块在任何 provider 的请求体里都非法，无条件丢弃。
+_STREAM_EVENT_CONTENT_BLOCK_TYPES = frozenset(
+    {
+        "input_json_delta",
+        "text_delta",
+        "thinking_delta",
+        "signature_delta",
+        "citations_delta",
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_start",
+        "message_delta",
+        "message_stop",
+        "ping",
+    }
+)
+
+
+# 面向用户的失败文案。抛出 LLMCallFailedError 时，worker 会把 run 置为
+# failed 并展示这里的文案；外部 API 白名单也依赖这些常量放行。
+LLM_QUOTA_ERROR_TEXT = "当前模型账户额度不足，请联系管理员充值后重试。"
+LLM_AUTH_ERROR_TEXT = "当前模型账户认证失败，请检查 API Key 是否正确。"
+LLM_BUSY_ERROR_TEXT = "服务暂时繁忙，请稍后重试。"
+LLM_GENERIC_ERROR_TEXT = "抱歉，服务暂时不可用，请稍后重试。"
+LLM_PUBLIC_ERROR_TEXTS = frozenset(
+    {
+        LLM_QUOTA_ERROR_TEXT,
+        LLM_AUTH_ERROR_TEXT,
+        LLM_BUSY_ERROR_TEXT,
+        LLM_GENERIC_ERROR_TEXT,
+    }
+)
+
+
+class LLMCallFailedError(RuntimeError):
+    """LLM 调用在重试耗尽后仍然失败。
+
+    抛出而不是返回 AIMessage，让 worker 的异常分支把 run 置为 failed，
+    避免把失败伪装成一次“成功完成”的回复。
+    """
+
+    def __init__(self, public_message: str, *, reason: str | None = None) -> None:
+        super().__init__(public_message)
+        self.public_message = public_message
+        self.reason = reason
 
 
 class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
@@ -214,12 +275,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
     def _build_user_message(self, exc: BaseException, reason: str) -> str:
         if reason == "quota":
-            return "当前模型账户额度不足，请联系管理员充值后重试。"
+            return LLM_QUOTA_ERROR_TEXT
         if reason == "auth":
-            return "当前模型账户认证失败，请检查 API Key 是否正确。"
+            return LLM_AUTH_ERROR_TEXT
         if reason in {"busy", "transient"}:
-            return "服务暂时繁忙，请稍后重试。"
-        return "抱歉，服务暂时不可用，请稍后重试。"
+            return LLM_BUSY_ERROR_TEXT
+        return LLM_GENERIC_ERROR_TEXT
 
     def _log_failure_diagnostics(self, request: ModelRequest, exc: BaseException) -> None:
         """Log the *shape* of the failing request (never its content).
@@ -265,13 +326,75 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             logger.debug("Failed to emit llm_retry event", exc_info=True)
 
     @staticmethod
-    def _filter_request_messages(request: ModelRequest) -> ModelRequest:
-        """Drop empty assistant turns from the *outgoing request only*.
+    def _request_targets_anthropic(request: ModelRequest) -> bool:
+        """Best-effort detection of an Anthropic-backed chat model."""
+        model = getattr(request, "model", None)
+        for candidate in (model, getattr(model, "bound", None), getattr(model, "first", None)):
+            if candidate is None:
+                continue
+            llm_type = str(getattr(candidate, "_llm_type", "") or "")
+            module = type(candidate).__module__ or ""
+            if "anthropic" in llm_type or "langchain_anthropic" in module:
+                return True
+        return False
 
-        The graph state (and therefore the checkpoint) is never rewritten here:
-        the stored history keeps the message and the WARNING log line is the
-        only trace of the skip.  This is what lets an already-poisoned thread
-        send again without deleting anything.
+    @staticmethod
+    def _drop_unrequestable_content_blocks(
+        messages: Any,
+        *,
+        anthropic: bool,
+    ) -> tuple[list[Any], Counter[str], list[int]]:
+        """Drop content blocks that must never be replayed in a request.
+
+        Streaming events (``input_json_delta`` and friends) are always invalid.
+        For Anthropic models every block outside the request-side whitelist is
+        dropped as well.  Messages are copied, so the caller's list — and the
+        checkpoint it came from — is never mutated.
+        """
+        dropped: Counter[str] = Counter()
+        dropped_indices: list[int] = []
+        cleaned: list[Any] = []
+        for index, message in enumerate(messages):
+            content = getattr(message, "content", None)
+            if not isinstance(content, list):
+                cleaned.append(message)
+                continue
+            kept: list[Any] = []
+            for block in content:
+                block_type = block.get("type") if isinstance(block, dict) else None
+                unrequestable = isinstance(block_type, str) and (
+                    block_type in _STREAM_EVENT_CONTENT_BLOCK_TYPES
+                    or (
+                        anthropic
+                        and block_type not in _ALLOWED_ANTHROPIC_CONTENT_BLOCK_TYPES
+                    )
+                )
+                if unrequestable:
+                    dropped[block_type] += 1
+                    if not dropped_indices or dropped_indices[-1] != index:
+                        dropped_indices.append(index)
+                    continue
+                kept.append(block)
+            if len(kept) == len(content):
+                cleaned.append(message)
+                continue
+            copy = getattr(message, "model_copy", None)
+            cleaned.append(copy(update={"content": kept}) if callable(copy) else message)
+        return cleaned, dropped, dropped_indices
+
+    @staticmethod
+    def _filter_request_messages(request: ModelRequest) -> ModelRequest:
+        """Sanitize the *outgoing request only*, never the checkpoint.
+
+        Two request-side repairs happen here:
+
+        1. content blocks that cannot appear in a request body are removed
+           (streaming events such as ``input_json_delta``; for Anthropic, any
+           type outside its request whitelist);
+        2. empty assistant turns are skipped.
+
+        The stored history keeps everything, which is what lets an already
+        poisoned thread send again without deleting any message.
         """
         messages = getattr(request, "messages", None)
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -281,8 +404,27 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         thread_id = None
         if hasattr(context, "get"):
             thread_id = context.get("thread_id")
+        anthropic = LLMErrorHandlingMiddleware._request_targets_anthropic(request)
+        cleaned, dropped, dropped_indices = (
+            LLMErrorHandlingMiddleware._drop_unrequestable_content_blocks(
+                messages,
+                anthropic=anthropic,
+            )
+        )
+        if dropped:
+            # Never log block bodies: they may contain user data.
+            logger.warning(
+                "Dropped %d non-request content block(s) from outgoing LLM request "
+                "(request-only, checkpoint unchanged): types=%s message_indices=%s "
+                "total_messages=%d anthropic=%s",
+                sum(dropped.values()),
+                dict(sorted(dropped.items())),
+                dropped_indices,
+                len(messages),
+                anthropic,
+            )
         filtered = drop_unactionable_assistant_messages(
-            messages,
+            cleaned,
             thread_id=str(thread_id) if thread_id else None,
             origin="agent_graph",
         )
@@ -290,7 +432,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             raise NoSendableMessagesError(
                 "no sendable messages after dropping empty assistant turns"
             )
-        if len(filtered) == len(messages):
+        if len(filtered) == len(messages) and all(
+            kept is original for kept, original in zip(filtered, messages)
+        ):
             return request
         return request.override(messages=filtered)
 
@@ -424,7 +568,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._log_failure_diagnostics(request, exc)
                 if retriable:
                     self._record_failure()
-                return AIMessage(content=self._build_user_message(exc, reason))
+                raise LLMCallFailedError(
+                    self._build_user_message(exc, reason), reason=reason
+                ) from exc
             self._record_success()
             try:
                 self._ensure_response_has_payload(response)
@@ -488,7 +634,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 self._log_failure_diagnostics(request, exc)
                 if retriable:
                     self._record_failure()
-                return AIMessage(content=self._build_user_message(exc, reason))
+                raise LLMCallFailedError(
+                    self._build_user_message(exc, reason), reason=reason
+                ) from exc
             self._record_success()
             try:
                 self._ensure_response_has_payload(response)

@@ -483,3 +483,26 @@ def test_serialize_agent_run_allows_token_budget_error():
         error = "traceback with /secret/path"
 
     assert serialize_agent_run(_UnsafeRow(), conversation_id="conv_1")["error"] == "The run failed."
+
+
+def test_serialize_agent_run_exposes_llm_failure_text() -> None:
+    from app.gateway.external.agent_serialization import serialize_agent_run
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLM_BUSY_ERROR_TEXT,
+    )
+    from deerflow.runtime import RunStatus
+
+    class _Row:
+        run_id = "run_1"
+        status = RunStatus.error
+        error = LLM_BUSY_ERROR_TEXT
+        last_ai_message = None
+        created_at = None
+        updated_at = None
+
+    payload = serialize_agent_run(_Row(), conversation_id="conv_1")
+
+    assert payload["status"] == "failed"
+    assert payload["error"] == LLM_BUSY_ERROR_TEXT
+    assert payload["answer"] is None
+

@@ -4378,6 +4378,15 @@ def _friendly_error_message(exc: BaseException) -> str:
     if isinstance(exc, NoSendableMessagesError):
         return NO_SENDABLE_MESSAGES_TEXT
 
+    # 0.5) LLM retries exhausted: the middleware already computed the
+    #      user-facing text, so surface it verbatim.
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLMCallFailedError,
+    )
+
+    if isinstance(exc, LLMCallFailedError):
+        return exc.public_message
+
     # 1) Concurrent / rate limits (Kimi: "concurrent request limit", generic: "too many requests")
     if "concurrent request limit" in raw_text or "access_terminated_error" in raw_text:
         return "当前同时运行的请求太多了，请稍等几秒，等之前的请求处理完后再试试。"

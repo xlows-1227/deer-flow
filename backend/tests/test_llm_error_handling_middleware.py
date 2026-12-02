@@ -14,6 +14,9 @@ from deerflow.agents.middlewares.empty_assistant_guard import (
     ai_message_has_payload,
 )
 from deerflow.agents.middlewares.llm_error_handling_middleware import (
+    LLM_BUSY_ERROR_TEXT,
+    LLM_QUOTA_ERROR_TEXT,
+    LLMCallFailedError,
     LLMErrorHandlingMiddleware,
 )
 from deerflow.agents.middlewares.token_usage_middleware import (
@@ -88,7 +91,7 @@ def test_async_model_call_retries_busy_provider_then_succeeds(
     assert [event["type"] for event in events] == ["llm_retry", "llm_retry"]
 
 
-def test_async_model_call_returns_user_message_for_quota_errors() -> None:
+def test_async_model_call_raises_typed_error_for_quota_errors() -> None:
     middleware = _build_middleware(retry_max_attempts=3)
 
     async def handler(_request) -> AIMessage:
@@ -98,10 +101,11 @@ def test_async_model_call_returns_user_message_for_quota_errors() -> None:
             code="insufficient_quota",
         )
 
-    result = asyncio.run(middleware.awrap_model_call(SimpleNamespace(), handler))
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(), handler))
 
-    assert isinstance(result, AIMessage)
-    assert "额度不足" in str(result.content)
+    assert exc_info.value.public_message == LLM_QUOTA_ERROR_TEXT
+    assert exc_info.value.reason == "quota"
 
 
 def test_sync_model_call_uses_retry_after_header(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -265,11 +269,14 @@ def test_circuit_breaker_trips_and_recovers(monkeypatch: pytest.MonkeyPatch) -> 
 
     # --- 1. Trip the circuit ---
     # Fails 3 overall calls. Threshold (3) is reached.
-    middleware.wrap_model_call(request, transient_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        middleware.wrap_model_call(request, transient_failing_handler)
     assert middleware._circuit_failure_count == 1
-    middleware.wrap_model_call(request, transient_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        middleware.wrap_model_call(request, transient_failing_handler)
     assert middleware._circuit_failure_count == 2
-    middleware.wrap_model_call(request, transient_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        middleware.wrap_model_call(request, transient_failing_handler)
     assert middleware._circuit_failure_count == 3
     assert middleware._check_circuit() is True  # Circuit is OPEN
 
@@ -288,7 +295,8 @@ def test_circuit_breaker_trips_and_recovers(monkeypatch: pytest.MonkeyPatch) -> 
     assert middleware._circuit_open_until == current_time - 11.0 + middleware.circuit_recovery_timeout_sec
 
     # Fails again! The request will go through the 3-attempt retry loop again.
-    middleware.wrap_model_call(request, transient_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        middleware.wrap_model_call(request, transient_failing_handler)
     assert middleware._circuit_failure_count == middleware.circuit_failure_threshold
     assert middleware._circuit_state == "open"  # Re-OPENed
 
@@ -314,7 +322,8 @@ def test_circuit_breaker_does_not_trip_on_non_retriable_errors(monkeypatch: pyte
     request: Any = {"messages": []}
 
     for _ in range(3):
-        middleware.wrap_model_call(request, quota_failing_handler)
+        with pytest.raises(LLMCallFailedError):
+            middleware.wrap_model_call(request, quota_failing_handler)
 
     assert middleware._circuit_failure_count == 0
     assert middleware._check_circuit() is False
@@ -364,12 +373,12 @@ def test_sync_read_error_triggers_retry_loop(monkeypatch: pytest.MonkeyPatch) ->
         attempts += 1
         raise _ReadError("Connection dropped mid-stream")
 
-    result = middleware.wrap_model_call(SimpleNamespace(), handler)
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        middleware.wrap_model_call(SimpleNamespace(), handler)
 
-    assert isinstance(result, AIMessage)
-    assert "服务暂时繁忙" in result.content
-    assert attempts == 3  # exhausted all retries
-    assert len(waits) == 2  # slept between attempts 1→2 and 2→3
+    assert exc_info.value.public_message == LLM_BUSY_ERROR_TEXT
+    assert attempts == 4  # initial attempt + 3 retries
+    assert len(waits) == 3  # slept between each attempt
 
 
 @pytest.mark.anyio
@@ -388,12 +397,12 @@ async def test_async_read_error_triggers_retry_loop(monkeypatch: pytest.MonkeyPa
         attempts += 1
         raise _ReadError("Connection dropped mid-stream")
 
-    result = await middleware.awrap_model_call(SimpleNamespace(), handler)
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        await middleware.awrap_model_call(SimpleNamespace(), handler)
 
-    assert isinstance(result, AIMessage)
-    assert "服务暂时繁忙" in result.content
-    assert attempts == 3  # exhausted all retries
-    assert len(waits) == 2  # slept between attempts 1→2 and 2→3
+    assert exc_info.value.public_message == LLM_BUSY_ERROR_TEXT
+    assert attempts == 4  # initial attempt + 3 retries
+    assert len(waits) == 3  # slept between each attempt
 
 
 @pytest.mark.anyio
@@ -421,11 +430,14 @@ async def test_circuit_breaker_trips_after_threshold_failures_async(
 
     # --- 1. Trip the circuit ---
     # Fails 3 overall calls. Threshold (3) is reached.
-    await middleware.awrap_model_call(request, async_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        await middleware.awrap_model_call(request, async_failing_handler)
     assert middleware._circuit_failure_count == 1
-    await middleware.awrap_model_call(request, async_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        await middleware.awrap_model_call(request, async_failing_handler)
     assert middleware._circuit_failure_count == 2
-    await middleware.awrap_model_call(request, async_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        await middleware.awrap_model_call(request, async_failing_handler)
     assert middleware._circuit_failure_count == 3
     assert middleware._check_circuit() is True
 
@@ -446,7 +458,8 @@ async def test_circuit_breaker_trips_after_threshold_failures_async(
     assert middleware._circuit_open_until == current_time - 11.0 + middleware.circuit_recovery_timeout_sec
 
     # Fails again! The request goes through the 3-attempt retry loop.
-    await middleware.awrap_model_call(request, async_failing_handler)
+    with pytest.raises(LLMCallFailedError):
+        await middleware.awrap_model_call(request, async_failing_handler)
     assert middleware._circuit_failure_count == middleware.circuit_failure_threshold
     assert middleware._circuit_state == "open"  # Re-OPENed
 
@@ -506,9 +519,9 @@ def test_failure_diagnostics_logged_without_content(caplog: pytest.LogCaptureFix
         )
 
     with caplog.at_level("WARNING", logger="deerflow.agents.middlewares.llm_error_handling_middleware"):
-        result = middleware.wrap_model_call(request, handler)
+        with pytest.raises(LLMCallFailedError):
+            middleware.wrap_model_call(request, handler)
 
-    assert isinstance(result, AIMessage)
     diagnostics = [r.getMessage() for r in caplog.records if "LLM request diagnostics" in r.getMessage()]
     assert diagnostics, "diagnostics line must be emitted at WARNING level"
     line = diagnostics[0]
@@ -577,12 +590,13 @@ def test_sync_model_call_rejects_empty_message_inside_model_response() -> None:
 class _RequestStub:
     """Minimal ModelRequest stand-in: state is never touched, only the request."""
 
-    def __init__(self, messages: list[Any]) -> None:
+    def __init__(self, messages: list[Any], model: Any = None) -> None:
         self.messages = messages
+        self.model = model
         self.runtime = SimpleNamespace(context={"thread_id": "thread-1"})
 
     def override(self, **kwargs: Any) -> _RequestStub:
-        return _RequestStub(kwargs["messages"])
+        return _RequestStub(kwargs["messages"], self.model)
 
 
 def test_model_call_drops_empty_assistant_message_from_request() -> None:
@@ -751,4 +765,90 @@ def test_empty_response_diagnostics_log_shape_only(
     assert "content_len=0" in lines[0]
     assert f"reasoning_len={len(secret)}" in lines[0]
     assert secret not in caplog.text
+
+
+def _model_stub(llm_type: str) -> SimpleNamespace:
+    return SimpleNamespace(_llm_type=llm_type)
+
+
+def test_filter_request_messages_drops_stream_event_blocks_for_anthropic(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The leaked streaming delta is removed from the request, not the checkpoint."""
+    thinking = {"type": "thinking", "thinking": "reason", "signature": "sig"}
+    text = {"type": "text", "text": "hello"}
+    delta = {"type": "input_json_delta", "index": 1, "partial_json": '{"cmd":"ls"}'}
+    tool_use = {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "ls"}}
+    ai = AIMessage(content=[thinking, text, delta, tool_use])
+    original_content = list(ai.content)
+    request = _RequestStub(
+        [HumanMessage(content="go"), ai],
+        model=_model_stub("anthropic-chat"),
+    )
+
+    with caplog.at_level("WARNING"):
+        filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered is not request
+    assert filtered.messages[1].content == [thinking, text, tool_use]
+    # checkpoint (the original message) is untouched
+    assert ai.content == original_content
+    assert len(ai.content) == 4
+    # log carries counts/types/index but never block bodies
+    assert "types={'input_json_delta': 1}" in caplog.text
+    assert "message_indices=[1]" in caplog.text
+    assert "total_messages=2" in caplog.text
+    assert "partial_json" not in caplog.text
+
+
+def test_filter_request_messages_keeps_all_allowed_blocks() -> None:
+    blocks = [
+        {"type": "text", "text": "t"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "x"}},
+        {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "d"}},
+        {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"cmd": "ls"}},
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "ok",
+            "is_error": False,
+        },
+        {"type": "thinking", "thinking": "t", "signature": "s"},
+        {"type": "redacted_thinking", "data": "opaque"},
+    ]
+    ai = AIMessage(content=blocks)
+    human = HumanMessage(content="plain text stays a string")
+    request = _RequestStub([human, ai], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered is request
+    assert filtered.messages[1].content == blocks
+    assert filtered.messages[0].content == "plain text stays a string"
+
+
+def test_filter_request_messages_drops_stream_events_for_non_anthropic_only() -> None:
+    """Other providers keep their own blocks (e.g. image_url); only stream events go."""
+    text = {"type": "text", "text": "hi"}
+    image_url = {"type": "image_url", "image_url": {"url": "http://example.test/x.png"}}
+    delta = {"type": "text_delta", "text": "leak"}
+    ai = AIMessage(content=[text, image_url, delta])
+    request = _RequestStub([ai], model=_model_stub("openai-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[0].content == [text, image_url]
+
+
+def test_worker_maps_typed_llm_failure_to_public_message() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import (
+        LLM_GENERIC_ERROR_TEXT,
+    )
+    from deerflow.runtime.runs.worker import _friendly_error_message
+
+    exc = LLMCallFailedError(LLM_GENERIC_ERROR_TEXT, reason="generic")
+
+    assert _friendly_error_message(exc) == LLM_GENERIC_ERROR_TEXT
+
+
 
