@@ -1,6 +1,7 @@
 """Tests for the in-memory StreamBridge implementation."""
 
 import asyncio
+import logging
 import re
 
 import anyio
@@ -417,3 +418,85 @@ async def test_subscribe_uses_resolved_interval(bridge: MemoryStreamBridge, monk
         return False  # pragma: no cover
 
     assert await asyncio.wait_for(consumer(), timeout=2.0) is True
+
+
+# ---------------------------------------------------------------------------
+# Overflow warning rate limiting
+# ---------------------------------------------------------------------------
+
+_OVERFLOW_LOGGER = "deerflow.runtime.stream_bridge.memory"
+_OVERFLOW_WINDOW_SECONDS = 0.2
+
+
+def _overflow_messages(caplog, level: int) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == _OVERFLOW_LOGGER and record.levelno == level
+    ]
+
+
+@pytest.mark.anyio
+async def test_overflow_warning_is_rate_limited_per_run(caplog):
+    """100 overflows in one window yield one WARN plus one counted summary."""
+    limiter = memory_module._OverflowWarningLimiter(window_seconds=_OVERFLOW_WINDOW_SECONDS)
+    caplog.set_level(logging.INFO, logger=_OVERFLOW_LOGGER)
+
+    for offset in range(100):
+        limiter.record("run-1", offset)
+
+    warnings = _overflow_messages(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    assert "resuming from offset 0" in warnings[0]
+    assert "overflow count=1" in warnings[0]
+
+    await asyncio.sleep(_OVERFLOW_WINDOW_SECONDS * 3)
+
+    summaries = _overflow_messages(caplog, logging.INFO)
+    assert len(summaries) == 1
+    assert "100 overflow(s)" in summaries[0]
+    assert "latest offset 99" in summaries[0]
+
+
+@pytest.mark.anyio
+async def test_overflow_warning_counts_runs_independently(caplog):
+    """Each run gets its own window, warning, and summary counts."""
+    limiter = memory_module._OverflowWarningLimiter(window_seconds=_OVERFLOW_WINDOW_SECONDS)
+    caplog.set_level(logging.INFO, logger=_OVERFLOW_LOGGER)
+
+    for offset in range(5):
+        limiter.record("run-a", offset)
+    for offset in range(3):
+        limiter.record("run-b", 100 + offset)
+
+    assert len(_overflow_messages(caplog, logging.WARNING)) == 2
+
+    await asyncio.sleep(_OVERFLOW_WINDOW_SECONDS * 3)
+
+    summaries = _overflow_messages(caplog, logging.INFO)
+    assert len(summaries) == 2
+    assert any("run-a overflow summary: 5 overflow(s)" in message and "latest offset 4" in message for message in summaries)
+    assert any("run-b overflow summary: 3 overflow(s)" in message and "latest offset 102" in message for message in summaries)
+
+
+@pytest.mark.anyio
+async def test_overflow_warning_reenabled_after_window(caplog):
+    """After a window closes, the next overflow is allowed to warn again."""
+    limiter = memory_module._OverflowWarningLimiter(window_seconds=_OVERFLOW_WINDOW_SECONDS)
+    caplog.set_level(logging.INFO, logger=_OVERFLOW_LOGGER)
+
+    limiter.record("run-1", 1)
+    limiter.record("run-1", 2)
+    assert len(_overflow_messages(caplog, logging.WARNING)) == 1
+
+    await asyncio.sleep(_OVERFLOW_WINDOW_SECONDS * 3)
+    assert len(_overflow_messages(caplog, logging.INFO)) == 1
+
+    limiter.record("run-1", 3)
+    assert len(_overflow_messages(caplog, logging.WARNING)) == 2
+
+    await asyncio.sleep(_OVERFLOW_WINDOW_SECONDS * 3)
+    summaries = _overflow_messages(caplog, logging.INFO)
+    assert len(summaries) == 2
+    assert "1 overflow(s)" in summaries[-1]
+    assert "latest offset 3" in summaries[-1]

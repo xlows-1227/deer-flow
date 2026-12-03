@@ -51,12 +51,13 @@ class _FakeThreadStore:
         self.status_updates.append((thread_id, status, user_id))
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.anyio
-async def test_sqlite_runtime_reconciles_orphaned_runs_on_startup(monkeypatch):
-    """SQLite startup should recover stale active runs before serving requests."""
+async def test_runtime_reconciles_orphaned_runs_on_startup(monkeypatch, backend):
+    """Every persistence backend should recover stale active runs at startup."""
     app = FastAPI()
     config = SimpleNamespace(
-        database=SimpleNamespace(backend="sqlite"),
+        database=SimpleNamespace(backend=backend),
         run_events=SimpleNamespace(backend="memory"),
     )
     thread_store = _FakeThreadStore()
@@ -86,16 +87,18 @@ async def test_sqlite_runtime_reconciles_orphaned_runs_on_startup(monkeypatch):
     assert len(_FakeRunManager.instances) == 1
     assert _FakeRunManager.instances[0].reconcile_calls
     assert _FakeRunManager.instances[0].reconcile_calls[0]["error"]
+    assert _FakeRunManager.instances[0].reconcile_calls[0]["before"] is not None
     assert _FakeRunManager.instances[0].list_by_thread_calls == [{"thread_id": "thread-1", "user_id": None, "limit": 1}]
     assert thread_store.status_updates == [("thread-1", "error", None)]
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.anyio
-async def test_sqlite_runtime_does_not_mark_thread_error_when_newer_run_is_success(monkeypatch):
+async def test_runtime_does_not_mark_thread_error_when_newer_run_is_success(monkeypatch, backend):
     """Startup recovery should not let an old orphaned run overwrite a newer terminal thread state."""
     app = FastAPI()
     config = SimpleNamespace(
-        database=SimpleNamespace(backend="sqlite"),
+        database=SimpleNamespace(backend=backend),
         run_events=SimpleNamespace(backend="memory"),
     )
     thread_store = _FakeThreadStore()

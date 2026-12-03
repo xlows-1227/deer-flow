@@ -255,16 +255,22 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
 
         # RunManager with store backing for persistence
         app.state.run_manager = RunManager(store=app.state.run_store)
-        if getattr(config.database, "backend", None) == "sqlite":
-            from deerflow.utils.time import now_iso
 
-            # Startup-only recovery: clean shutdowns return no active rows and
-            # the thread-status update below becomes a no-op.
-            recovered_runs = await app.state.run_manager.reconcile_orphaned_inflight_runs(
-                error="Gateway restarted before this run reached a durable final state.",
-                before=now_iso(),
-            )
-            await _mark_latest_recovered_threads_error(app.state.run_manager, app.state.thread_store, recovered_runs)
+        # Startup-only recovery: clean shutdowns return no active rows and the
+        # thread-status update below becomes a no-op. Runs are process-local, so
+        # a restart leaves durable pending/running rows behind; reconcile them
+        # for every persistence backend (postgres included), not just sqlite.
+        # The manager only converges rows whose last activity predates this
+        # process start minus a safety window, so a live worker sharing the
+        # database is never mistaken for an orphan.
+        from deerflow.utils.time import now_iso
+
+        process_start = now_iso()
+        recovered_runs = await app.state.run_manager.reconcile_orphaned_inflight_runs(
+            error="Gateway restarted before this run reached a durable final state.",
+            before=process_start,
+        )
+        await _mark_latest_recovered_threads_error(app.state.run_manager, app.state.thread_store, recovered_runs)
 
         quota_recovery_task: asyncio.Task | None = None
         if app.state.agent_usage_repo is not None:

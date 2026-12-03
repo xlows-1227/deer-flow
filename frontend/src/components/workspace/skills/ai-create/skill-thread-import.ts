@@ -7,7 +7,7 @@ import {
 } from "@/core/artifacts/preview";
 import { urlOfArtifact } from "@/core/artifacts/utils";
 import { extractPresentFilesFromMessage } from "@/core/messages/utils";
-import { listSandboxFiles, type SandboxFileInfo } from "@/core/sandbox/api";
+import { fetchSandboxFiles, type SandboxFileInfo } from "@/core/sandbox/api";
 import { getFileName } from "@/core/utils/files";
 
 import {
@@ -282,7 +282,7 @@ export async function importThreadOutputsIntoDraft({
 }> {
   const replaceExisting = options.replaceExisting ?? false;
   const preservePaths = options.preservePaths ?? new Set<string>();
-  const sandboxResponse = await listSandboxFiles(threadId);
+  const sandboxResponse = await fetchSandboxFiles(threadId);
   const sandboxPaths = collectThreadOutputSandboxPaths({
     messages,
     artifacts,

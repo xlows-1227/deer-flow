@@ -349,8 +349,44 @@ class TokenUsageMiddleware(AgentMiddleware):
         return max(1, count)
 
     @classmethod
+    def _last_turn_input_tokens(cls, messages: Sequence[Any]) -> tuple[int, int]:
+        """Return (index, provider-reported input tokens) of the latest AI step this turn."""
+        current_turn_start = 0
+        for index in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[index], HumanMessage):
+                current_turn_start = index + 1
+                break
+        for index in range(len(messages) - 1, current_turn_start - 1, -1):
+            message = messages[index]
+            if not isinstance(message, AIMessage):
+                continue
+            usage = getattr(message, "usage_metadata", None) or {}
+            input_tokens = int(usage.get("input_tokens", 0) or 0)
+            if input_tokens > 0:
+                return index, input_tokens
+        return -1, 0
+
+    @classmethod
     def _request_input_tokens(cls, request: ModelRequest) -> int:
         messages: list[Any] = list(request.messages)
+        # The provider-reported input tokens of the previous call already cover the
+        # system prompt, tool schemas and the whole prefix. Only the assistant step
+        # produced by that call and any newer messages are incremental.
+        anchor_index, anchor_input_tokens = cls._last_turn_input_tokens(messages)
+        if anchor_index >= 0:
+            anchor = messages[anchor_index]
+            usage = getattr(anchor, "usage_metadata", None) or {}
+            output_tokens = int(usage.get("output_tokens", 0) or 0)
+            increment = (
+                output_tokens + 4
+                if output_tokens > 0
+                else cls._heuristic_input_tokens([anchor], [])
+            )
+            tail = messages[anchor_index + 1 :]
+            if tail:
+                increment += cls._heuristic_input_tokens(tail, [])
+            return anchor_input_tokens + increment
+
         if request.system_message is not None:
             messages.insert(0, request.system_message)
         tools: list[Any] = []
@@ -393,7 +429,15 @@ class TokenUsageMiddleware(AgentMiddleware):
         if limit is None:
             return request
         consumed = self._cumulative_tokens(list(request.messages))
-        remaining = limit - consumed - self._request_input_tokens(request)
+        estimated_input = self._request_input_tokens(request)
+        remaining = limit - consumed - estimated_input
+        logger.info(
+            "published token preflight: consumed=%s limit=%s estimated_input=%s remaining=%s",
+            consumed,
+            limit,
+            estimated_input,
+            remaining,
+        )
         if remaining <= 0:
             raise PublishedRunTokenLimitError(f"published run token limit exhausted before model call: {consumed}/{limit}")
 

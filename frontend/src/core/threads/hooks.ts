@@ -39,7 +39,13 @@ import {
   withMessageTimestamp,
   type LoadedRunMessage,
 } from "./query";
-import { findRunToRejoin } from "./rejoin";
+import {
+  findRunToRejoin,
+  isRunFinishedConflictError,
+  MAX_REJOIN_ATTEMPTS,
+  nextRejoinDelayMs,
+  shouldRetryRejoin,
+} from "./rejoin";
 import { threadTokenUsageQueryKey } from "./token-usage";
 import type {
   AgentThread,
@@ -146,6 +152,15 @@ export function useThreadStream({
   // detect half-open connections (backend died mid-run, TCP still open,
   // reader.read() hangs forever → isLoading stuck at true).
   const lastStreamEventAtRef = useRef<number>(0);
+  // Bounded, backed-off reconnect state. Without it a store-only run makes
+  // "list runs → joinStream → 409" spin forever (joinStream rejects at once,
+  // isLoading flips back to false, the rejoin effect fires again).
+  const rejoinAttemptsRef = useRef(0);
+  // Run ids that returned 409 / exhausted retries must not be rejoined again.
+  const terminalRunIdsRef = useRef<Set<string>>(new Set());
+  const markRunTerminalRef = useRef<
+    (threadId: string, runId?: string) => Promise<void>
+  >(async () => undefined);
   const listeners = useRef({
     onSend,
     onStart,
@@ -181,6 +196,8 @@ export function useThreadStream({
     // Switching chats clears stop suppression so scheduled/other-client runs
     // can still be auto-joined on the newly selected thread.
     suppressAutoRejoinRef.current = false;
+    // Reconnect budget is per incident/thread; a fresh thread starts clean.
+    rejoinAttemptsRef.current = 0;
     setFlashFallback(false);
     if (!normalizedThreadId) {
       // Reset when the UI moves back to a brand new unsaved thread.
@@ -195,6 +212,7 @@ export function useThreadStream({
   const handleStreamStart = useCallback((_threadId: string, _runId: string) => {
     threadIdRef.current = _threadId;
     activeRunThreadIdRef.current = _threadId;
+    rejoinAttemptsRef.current = 0;
     setFlashFallback(false);
     if (!startedRef.current) {
       listeners.current.onStart?.(_threadId, _runId);
@@ -234,6 +252,9 @@ export function useThreadStream({
     },
     onUpdateEvent(data) {
       lastStreamEventAtRef.current = Date.now();
+      // A live event proves the connection is healthy again; a later drop
+      // should get a fresh reconnect budget.
+      rejoinAttemptsRef.current = 0;
       const eventThreadId = activeRunThreadIdRef.current;
       if (!eventThreadId || !isCurrentStreamThread(eventThreadId)) {
         return;
@@ -339,7 +360,7 @@ export function useThreadStream({
         }
       }
     },
-    onError(error) {
+    onError(error, run) {
       const eventThreadId = activeRunThreadIdRef.current;
       if (!eventThreadId || !isCurrentStreamThread(eventThreadId)) {
         return;
@@ -357,30 +378,19 @@ export function useThreadStream({
           queryKey: threadTokenUsageQueryKey(eventThreadId),
         });
       }
-      // Stream may have dropped because the backend restarted (e.g. during
-      // local dev). The run could already be finished — if so, calling
-      // onFinish resets isLoading instead of leaving the UI stuck on the
-      // spinner. If it's still running, try to rejoin it.
-      void (async () => {
-        try {
-          const apiClient = getAPIClient(isMock);
-          const runs = await apiClient.runs.list(eventThreadId);
-          const activeRun = findRunToRejoin(runs, {
-            suppressRejoin: suppressAutoRejoinRef.current,
-          });
-          if (activeRun && threadRef.current) {
-            await threadRef.current.joinStream(activeRun.run_id);
-          }
-          // No active run: it already finished. The SDK's onFinish will fire
-          // after joinStream resolves for a completed run; if not, the
-          // history refresh below will reflect the final state.
-          void queryClient.invalidateQueries({
-            queryKey: ["threads", eventThreadId, "history"],
-          });
-        } catch {
-          // Ignore — transient failure; user can retry.
-        }
-      })();
+      // 409: the run only exists in the store and has no task on this worker
+      // (typical leftover after a backend restart). Rejoining can never
+      // succeed, so treat it as terminal instead of retrying forever.
+      if (isRunFinishedConflictError(error)) {
+        void markRunTerminalRef.current(
+          run?.thread_id ?? eventThreadId,
+          run?.run_id,
+        );
+        return;
+      }
+      // Network drops / timeouts stay recoverable. The rejoin effect retries
+      // with bounded exponential backoff once isLoading flips back to false —
+      // no list→join loop here.
     },
     onFinish(state) {
       const eventThreadId = activeRunThreadIdRef.current;
@@ -394,6 +404,7 @@ export function useThreadStream({
       // of lingering because the earlier echo-detection logic required a
       // non-empty text to match against.
       setOptimisticMessages([]);
+      rejoinAttemptsRef.current = 0;
       listeners.current.onFinish?.(state.values);
       pendingUsageBaselineMessageIdsRef.current = new Set(
         messagesRef.current
@@ -415,6 +426,35 @@ export function useThreadStream({
   const threadRef = useRef(thread);
   threadRef.current = thread;
 
+  // Terminal handling for a run that can never be joined again (409) or whose
+  // reconnect budget is exhausted: stop the local spinner, remember the run id
+  // so it is excluded from future rejoin attempts, and refresh the history and
+  // sandbox file lists once so the UI reflects the final state.
+  const markRunTerminal = useCallback(
+    async (targetThreadId: string, runId?: string) => {
+      rejoinAttemptsRef.current = MAX_REJOIN_ATTEMPTS;
+      if (runId) {
+        terminalRunIdsRef.current.add(runId);
+      }
+      if (typeof window !== "undefined") {
+        window.sessionStorage.removeItem(`lg:stream:${targetThreadId}`);
+      }
+      try {
+        await threadRef.current?.stop();
+      } catch {
+        // Nothing left to stop.
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["threads", targetThreadId, "history"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: sandboxFilesQueryKey(targetThreadId),
+      });
+    },
+    [queryClient],
+  );
+  markRunTerminalRef.current = markRunTerminal;
+
   // Watchdog: if the stream is "loading" but no event has arrived for
   // STALE_STREAM_TIMEOUT_MS, the connection is half-open (backend died,
   // TCP still open, reader.read() hangs). Query the run status and either
@@ -429,14 +469,23 @@ export function useThreadStream({
       if (lastEvent > 0 && now - lastEvent < STALE_STREAM_TIMEOUT_MS) return;
       const eventThreadId = activeRunThreadIdRef.current;
       if (!eventThreadId) return;
+      // Each watchdog tick is already spaced 30s apart; the shared attempt
+      // budget additionally caps how many rejoin attempts an incident gets.
+      if (rejoinAttemptsRef.current >= MAX_REJOIN_ATTEMPTS) {
+        return;
+      }
       void (async () => {
+        let joinedRunId: string | undefined;
         try {
           const apiClient = getAPIClient(isMock);
           const runs = await apiClient.runs.list(eventThreadId);
           const activeRun = findRunToRejoin(runs, {
             suppressRejoin: suppressAutoRejoinRef.current,
+            excludeRunIds: terminalRunIdsRef.current,
           });
           if (activeRun && threadRef.current) {
+            joinedRunId = activeRun.run_id;
+            rejoinAttemptsRef.current += 1;
             lastStreamEventAtRef.current = Date.now();
             await threadRef.current.joinStream(activeRun.run_id);
           } else {
@@ -444,8 +493,11 @@ export function useThreadStream({
             // Stop the local stream so isLoading resets to false.
             await threadRef.current?.stop();
           }
-        } catch {
-          // Ignore — transient failure; next tick will retry.
+        } catch (error) {
+          if (isRunFinishedConflictError(error)) {
+            await markRunTerminalRef.current(eventThreadId, joinedRunId);
+          }
+          // Other errors: the next 30s tick will retry (bounded above).
         }
       })();
     }, WATCHDOG_INTERVAL_MS);
@@ -458,43 +510,73 @@ export function useThreadStream({
   useEffect(() => {
     const currentThreadId = onStreamThreadId;
     if (!currentThreadId || isMock || thread.isLoading) return;
+    if (rejoinAttemptsRef.current >= MAX_REJOIN_ATTEMPTS) return;
     const streamThreadId = currentThreadId;
 
     let cancelled = false;
-
-    async function rejoinActiveRun() {
-      try {
-        const apiClient = getAPIClient(isMock);
-        const runs = await apiClient.runs.list(streamThreadId);
-        if (
-          cancelled ||
-          threadRef.current?.isLoading ||
-          !isCurrentStreamThread(streamThreadId)
-        ) {
-          return;
+    // Backoff grows with each failed attempt so a run that keeps returning
+    // 409/network errors cannot turn into a list→join tight loop.
+    const attempt = rejoinAttemptsRef.current + 1;
+    const timer = window.setTimeout(() => {
+      rejoinAttemptsRef.current = attempt;
+      void (async () => {
+        let joinedRunId: string | undefined;
+        try {
+          const apiClient = getAPIClient(isMock);
+          const runs = await apiClient.runs.list(streamThreadId);
+          if (
+            cancelled ||
+            threadRef.current?.isLoading ||
+            !isCurrentStreamThread(streamThreadId)
+          ) {
+            return;
+          }
+          const activeRun = findRunToRejoin(runs, {
+            suppressRejoin: suppressAutoRejoinRef.current,
+            excludeRunIds: terminalRunIdsRef.current,
+          });
+          if (
+            activeRun &&
+            threadRef.current &&
+            isCurrentStreamThread(streamThreadId)
+          ) {
+            joinedRunId = activeRun.run_id;
+            activeRunThreadIdRef.current = streamThreadId;
+            await threadRef.current.joinStream(activeRun.run_id);
+            rejoinAttemptsRef.current = 0;
+          } else {
+            // Run already finished on the backend; refresh the history once.
+            void queryClient.invalidateQueries({
+              queryKey: ["threads", streamThreadId, "history"],
+            });
+          }
+        } catch (error) {
+          if (
+            isRunFinishedConflictError(error) ||
+            !shouldRetryRejoin(error, rejoinAttemptsRef.current)
+          ) {
+            // 409 (store-only run) or budget exhausted: treat as terminal so
+            // the spinner stops and this run is never rejoined again.
+            await markRunTerminalRef.current(streamThreadId, joinedRunId);
+            return;
+          }
+          // Transient error: wait for isLoading to flip back to false, which
+          // re-runs this effect with a longer delay (exponential backoff).
         }
-        const activeRun = findRunToRejoin(runs, {
-          suppressRejoin: suppressAutoRejoinRef.current,
-        });
-        if (
-          activeRun &&
-          threadRef.current &&
-          isCurrentStreamThread(streamThreadId)
-        ) {
-          activeRunThreadIdRef.current = streamThreadId;
-          await threadRef.current.joinStream(activeRun.run_id);
-        }
-      } catch {
-        // Silently ignore — run may have finished before we could join
-      }
-    }
+      })();
+    }, nextRejoinDelayMs(attempt));
 
-    const timer = window.setTimeout(() => void rejoinActiveRun(), 500);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [onStreamThreadId, isMock, thread.isLoading, isCurrentStreamThread]);
+  }, [
+    onStreamThreadId,
+    isMock,
+    thread.isLoading,
+    isCurrentStreamThread,
+    queryClient,
+  ]);
 
   // Auto-join active runs for threads that were not started from this client
   // (e.g. scheduled tasks). reconnectOnMount only works when sessionStorage
@@ -515,12 +597,14 @@ export function useThreadStream({
     let cancelled = false;
 
     async function tryJoinRunning() {
+      let joinedRunId: string | undefined;
       try {
         const apiClient = getAPIClient(isMock);
         const runs = await apiClient.runs.list(streamThreadId);
         if (cancelled || !isCurrentStreamThread(streamThreadId)) return;
         const activeRun = findRunToRejoin(runs, {
           suppressRejoin: suppressAutoRejoinRef.current,
+          excludeRunIds: terminalRunIdsRef.current,
         });
         if (
           activeRun &&
@@ -528,11 +612,16 @@ export function useThreadStream({
           !threadRef.current.isLoading &&
           isCurrentStreamThread(streamThreadId)
         ) {
+          joinedRunId = activeRun.run_id;
           activeRunThreadIdRef.current = streamThreadId;
           await threadRef.current.joinStream(activeRun.run_id);
         }
-      } catch {
-        // Silently ignore — run may have finished before we could join
+      } catch (error) {
+        if (isRunFinishedConflictError(error)) {
+          // Store-only run (409): terminal, never retry this run.
+          await markRunTerminalRef.current(streamThreadId, joinedRunId);
+        }
+        // Other errors stay recoverable via the rejoin effect's backoff.
       }
     }
 

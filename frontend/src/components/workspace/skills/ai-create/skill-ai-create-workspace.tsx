@@ -106,6 +106,10 @@ import {
 const TEXT_FILE_PATTERN =
   /\.(md|txt|json|ya?ml|sh|py|ts|js|css|html|csv|xml)$/i;
 
+// Streaming updates arrive per message/tool event. Coalesce them so a burst
+// triggers one sandbox import instead of one per state change.
+const THREAD_OUTPUT_SYNC_DEBOUNCE_MS = 700;
+
 function isTextUploadPath(path: string, file: File) {
   return (
     TEXT_FILE_PATTERN.test(path) ||
@@ -505,7 +509,13 @@ export function SkillAiCreateWorkspace({
 
   useEffect(() => {
     if (!isWorkspaceHydrated || isNewThread) return;
-    void runThreadFileImport();
+    // Trailing debounce: keep resetting while messages/artifacts stream in.
+    // The onFinish handler above still runs an immediate final sync, so the
+    // last artifacts are imported even if this timer never gets to fire.
+    const timer = window.setTimeout(() => {
+      void runThreadFileImport();
+    }, THREAD_OUTPUT_SYNC_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
   }, [isNewThread, isWorkspaceHydrated, runThreadFileImport, threadSyncKey]);
 
   const openFile = useCallback(
