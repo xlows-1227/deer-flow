@@ -1,22 +1,21 @@
-"""Lead agent factory.
+"""Lead agent factory."""
 
-INVARIANT — tracing callback placement
-======================================
-
-Tracing callbacks (Langfuse, LangSmith) are attached at the **graph
-invocation root** in :func:`_make_lead_agent` (see the
-``build_tracing_callbacks()`` block that appends to ``config["callbacks"]``).
-Every ``create_chat_model(...)`` call inside this module — and inside any
-middleware reachable from this graph (e.g. ``TitleMiddleware``) — MUST pass
-``attach_tracing=False``.
-
-Forgetting that flag emits duplicate spans (one rooted at the graph, one at
-the model) AND prevents the Langfuse handler's ``propagate_attributes``
-path from firing, so ``session_id`` / ``user_id`` never reach the trace.
-The four current sites are: bootstrap agent, default agent, summarization
-middleware, and the async path inside ``TitleMiddleware``. Any new in-graph
-``create_chat_model`` call must add to this list and pass the flag.
-"""
+# INVARIANT: tracing callback placement
+# ======================================
+#
+# Tracing callbacks (Langfuse, LangSmith) are attached at the **graph
+# invocation root** in :func:`_make_lead_agent` (see the
+# ``build_tracing_callbacks()`` block that appends to ``config["callbacks"]``).
+# Every ``create_chat_model(...)`` call inside this module — and inside any
+# middleware reachable from this graph (e.g. ``TitleMiddleware``) — MUST pass
+# ``attach_tracing=False``.
+#
+# Forgetting that flag emits duplicate spans (one rooted at the graph, one at
+# the model) AND prevents the Langfuse handler's ``propagate_attributes``
+# path from firing, so ``session_id`` / ``user_id`` never reach the trace.
+# The four current sites are: bootstrap agent, default agent, summarization
+# middleware, and the async path inside ``TitleMiddleware``. Any new in-graph
+# ``create_chat_model`` call must add to this list and pass the flag.
 
 import hashlib
 import json
@@ -501,7 +500,10 @@ def _build_middlewares(
     token_usage_middleware = None
     if resolved_app_config.token_usage.enabled or is_published:
         max_tokens_per_run = int(published_context.effective_quota.max_tokens_per_run) if is_published else None
-        token_usage_middleware = TokenUsageMiddleware(max_tokens_per_run=max_tokens_per_run)
+        token_usage_middleware = TokenUsageMiddleware(
+            max_tokens_per_run=max_tokens_per_run,
+            heuristic_scale=resolved_app_config.token_usage.heuristic_scale,
+        )
 
     # Title generation is another model call and therefore disabled for
     # published Runs; public Conversation titles remain caller metadata.

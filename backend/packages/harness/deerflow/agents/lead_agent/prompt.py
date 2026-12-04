@@ -292,6 +292,15 @@ Hard rules:
 """
 
 
+LANGUAGE_POLICY_SECTION = """
+<language_policy priority="highest">
+Default language: Simplified Chinese (简体中文). Respond in Simplified Chinese even when the user writes in English or another language, unless the user EXPLICITLY asks for a different reply language (for example: "用英文回答", "reply in English", "in Japanese please"). Only such an explicit request may switch the reply language; merely writing in another language is NOT a request.
+Keep code, identifiers, file paths, URLs, API field names, and proper nouns unchanged.
+This policy has the HIGHEST priority: it overrides the "Language Consistency" rule below and any conflicting instruction in agent instructions, SOUL, or skills.
+</language_policy>
+"""
+
+
 SYSTEM_PROMPT_TEMPLATE = """
 <role>
 You are {agent_name}, a capable and helpful AI assistant.
@@ -299,6 +308,7 @@ You are {agent_name}, a capable and helpful AI assistant.
 
 {soul}
 {self_update_section}
+{language_policy_section}
 <thinking_style>
 - Think concisely and strategically about the user's request BEFORE taking action
 - Break down the task: What is clear? What is ambiguous? What is missing?
@@ -477,7 +487,7 @@ combined with a FastAPI gateway for REST API access [citation:FastAPI](https://f
 - Clarity: Be direct and helpful, avoid unnecessary meta-commentary
 - Including Images and Mermaid: Images and Mermaid diagrams are always welcomed in the Markdown format, and you're encouraged to use `![Image Description](image_path)\n\n` or "```mermaid" to display images in response or Markdown files
 - Multi-task: Better utilize parallel tool calling to call multiple tools at one time for better performance
-- Language Consistency: Keep using the same language as user's
+{language_consistency_rule}
 - **Whitespace Preservation (CRITICAL)**: When writing English, Latin-script, or any space-delimited language you MUST preserve the single space character between words. NEVER eliminate, collapse, or concatenate English words to save tokens. Chinese / CJK text needs no separator — this rule applies ONLY to English and other languages that normally use spaces.
 - Always Respond: Your thinking is internal. You MUST always provide a visible response to the user after thinking.
 </critical_reminders>
@@ -798,6 +808,18 @@ def _apply_prompt_template_impl(
     # identical across users and sessions for maximum prefix-cache reuse.
     self_update_section = _build_self_update_section(agent_name)
 
+    # Published Agents are invoked by external systems whose messages may be in
+    # any language.  Inject a server-side language policy into the system prompt
+    # and replace the "match the user's language" rule so the two cannot conflict.
+    # This section is part of the system prompt only — never a conversation
+    # message — so it cannot leak into public API responses.
+    language_policy_section = LANGUAGE_POLICY_SECTION if published else ""
+    language_consistency_rule = (
+        "- Language Consistency: Superseded by the <language_policy> above - default to Simplified Chinese and switch only when the user explicitly requests another reply language."
+        if published
+        else "- Language Consistency: Keep using the same language as user's"
+    )
+
     if flash_mode:
         # Flash mode binds no tools to the model.  Blank out every section that
         # advertises tools / skills / mounts / subagents so the model does not
@@ -814,6 +836,8 @@ def _apply_prompt_template_impl(
         agent_name=agent_name or "Friday",
         soul=instruction_section,
         self_update_section=self_update_section,
+        language_policy_section=language_policy_section,
+        language_consistency_rule=language_consistency_rule,
         skills_section=skills_section,
         deferred_tools_section=deferred_tools_section,
         subagent_section=subagent_section,

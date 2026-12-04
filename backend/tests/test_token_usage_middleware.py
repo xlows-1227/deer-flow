@@ -125,7 +125,13 @@ class TestTokenUsageMiddleware:
 
         bounded = middleware.wrap_model_call(request, lambda value: value)
 
-        assert bounded.model_settings["max_tokens"] == 19
+        assert bounded.model_settings["max_tokens"] == 20
+
+    def test_cjk_aware_heuristic_token_count(self):
+        from deerflow.utils.token_estimation import estimate_text_tokens
+
+        assert 650 <= estimate_text_tokens("中文" * 500) <= 750
+        assert 230 <= estimate_text_tokens("a" * 1000) <= 270
 
     def test_published_run_falls_back_when_tokenizer_unavailable(self, caplog):
         middleware = TokenUsageMiddleware(max_tokens_per_run=100)

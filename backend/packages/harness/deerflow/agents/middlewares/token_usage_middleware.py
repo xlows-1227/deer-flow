@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, override
@@ -16,6 +15,8 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.runtime import Runtime
+
+from deerflow.utils.token_estimation import estimate_text_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -277,8 +278,9 @@ def _build_attribution(message: AIMessage, todos: list[Todo]) -> dict[str, Any]:
 class TokenUsageMiddleware(AgentMiddleware):
     """Logs token usage from model responses and annotates the AI step."""
 
-    def __init__(self, *, max_tokens_per_run: int | None = None) -> None:
+    def __init__(self, *, max_tokens_per_run: int | None = None, heuristic_scale: float = 1.0) -> None:
         self.max_tokens_per_run = max_tokens_per_run
+        self.heuristic_scale = heuristic_scale
 
     @staticmethod
     def _cumulative_tokens(messages: list[Any]) -> int:
@@ -318,11 +320,6 @@ class TokenUsageMiddleware(AgentMiddleware):
                 return name
         raise PublishedRunTokenLimitError(f"published model {type(model).__name__} does not support an enforceable output token cap")
 
-    @staticmethod
-    def _heuristic_token_count(text: str) -> int:
-        """Conservative UTF-8 byte estimate (~2 bytes/token) for unknown tokenizers."""
-        return max(1, math.ceil(len(text.encode("utf-8")) / 2)) if text else 0
-
     @classmethod
     def _message_text(cls, message: Any) -> str:
         content = getattr(message, "content", None)
@@ -335,17 +332,16 @@ class TokenUsageMiddleware(AgentMiddleware):
         except TypeError:
             return str(content)
 
-    @classmethod
-    def _heuristic_input_tokens(cls, messages: Sequence[Any], tools: Sequence[Any]) -> int:
+    def _heuristic_input_tokens(self, messages: Sequence[Any], tools: Sequence[Any]) -> int:
         """Fallback input estimate when provider token counters are unavailable."""
         count = 0
         for message in messages:
-            count += cls._heuristic_token_count(cls._message_text(message))
+            count += estimate_text_tokens(self._message_text(message), scale=self.heuristic_scale)
             # Role / framing overhead so plain-text estimates stay conservative.
             count += 4
         if tools:
             schema_text = json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-            count += cls._heuristic_token_count(schema_text) + (8 * len(tools))
+            count += estimate_text_tokens(schema_text, scale=self.heuristic_scale) + (8 * len(tools))
         return max(1, count)
 
     @classmethod
@@ -366,13 +362,12 @@ class TokenUsageMiddleware(AgentMiddleware):
                 return index, input_tokens
         return -1, 0
 
-    @classmethod
-    def _request_input_tokens(cls, request: ModelRequest) -> int:
+    def _request_input_tokens(self, request: ModelRequest) -> int:
         messages: list[Any] = list(request.messages)
         # The provider-reported input tokens of the previous call already cover the
         # system prompt, tool schemas and the whole prefix. Only the assistant step
         # produced by that call and any newer messages are incremental.
-        anchor_index, anchor_input_tokens = cls._last_turn_input_tokens(messages)
+        anchor_index, anchor_input_tokens = self._last_turn_input_tokens(messages)
         if anchor_index >= 0:
             anchor = messages[anchor_index]
             usage = getattr(anchor, "usage_metadata", None) or {}
@@ -380,11 +375,11 @@ class TokenUsageMiddleware(AgentMiddleware):
             increment = (
                 output_tokens + 4
                 if output_tokens > 0
-                else cls._heuristic_input_tokens([anchor], [])
+                else self._heuristic_input_tokens([anchor], [])
             )
             tail = messages[anchor_index + 1 :]
             if tail:
-                increment += cls._heuristic_input_tokens(tail, [])
+                increment += self._heuristic_input_tokens(tail, [])
             return anchor_input_tokens + increment
 
         if request.system_message is not None:
@@ -409,7 +404,7 @@ class TokenUsageMiddleware(AgentMiddleware):
                 "published token preflight: %s does not implement get_num_tokens_from_messages, using heuristic",
                 type(request.model).__name__,
             )
-            count = cls._heuristic_input_tokens(messages, tools)
+            count = self._heuristic_input_tokens(messages, tools)
         except Exception:
             # Other errors (tiktoken model name not recognized, etc.) — log
             # with exc_info for debugging but still fall back to heuristic so
@@ -419,7 +414,7 @@ class TokenUsageMiddleware(AgentMiddleware):
                 type(request.model).__name__,
                 exc_info=True,
             )
-            count = cls._heuristic_input_tokens(messages, tools)
+            count = self._heuristic_input_tokens(messages, tools)
         if count < 0:
             raise PublishedRunTokenLimitError("published model returned an invalid input token estimate")
         return count

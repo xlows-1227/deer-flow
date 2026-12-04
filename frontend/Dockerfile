@@ -10,6 +10,13 @@ ARG NPM_REGISTRY
 FROM node:22-alpine AS base
 ARG PNPM_STORE_PATH
 ARG NPM_REGISTRY
+# Pass pnpm settings through the environment instead of writing pnpm's global
+# config file. `pnpm config set` writes $HOME/.config/pnpm/rc, which fails with
+# EPERM in builders where the build user cannot write that path (rootless or
+# user-namespace-remapped builders). pnpm reads npm_config_* env vars and
+# ignores empty values.
+ENV npm_config_store_dir=${PNPM_STORE_PATH}
+ENV npm_config_registry=${NPM_REGISTRY}
 # Configure corepack registry before installing pnpm so the download itself
 # succeeds in restricted networks (COREPACK_NPM_REGISTRY controls where
 # corepack fetches package managers from).
@@ -17,9 +24,6 @@ RUN if [ -n "${NPM_REGISTRY}" ]; then \
       export COREPACK_NPM_REGISTRY="${NPM_REGISTRY}"; \
     fi && \
     corepack enable && corepack install -g pnpm@10.26.2
-RUN pnpm config set store-dir ${PNPM_STORE_PATH}
-# Optionally override npm registry for restricted networks (e.g. NPM_REGISTRY=https://registry.npmmirror.com)
-RUN if [ -n "${NPM_REGISTRY}" ]; then pnpm config set registry "${NPM_REGISTRY}"; fi
 WORKDIR /app
 COPY frontend ./frontend
 
@@ -38,12 +42,13 @@ RUN cd /app/frontend && SKIP_ENV_VALIDATION=1 pnpm build
 FROM node:22-alpine AS prod
 ARG PNPM_STORE_PATH
 ARG NPM_REGISTRY
+# See the note in the base stage: avoid writing $HOME/.config/pnpm/rc.
+ENV npm_config_store_dir=${PNPM_STORE_PATH}
+ENV npm_config_registry=${NPM_REGISTRY}
 RUN if [ -n "${NPM_REGISTRY}" ]; then \
       export COREPACK_NPM_REGISTRY="${NPM_REGISTRY}"; \
     fi && \
     corepack enable && corepack install -g pnpm@10.26.2
-RUN pnpm config set store-dir ${PNPM_STORE_PATH}
-RUN if [ -n "${NPM_REGISTRY}" ]; then pnpm config set registry "${NPM_REGISTRY}"; fi
 WORKDIR /app
 COPY --from=builder /app/frontend ./frontend
 EXPOSE 3000
