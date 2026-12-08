@@ -27,7 +27,12 @@
 services:
   # ── Reverse Proxy ──────────────────────────────────────────────────────────
   nginx:
-    image: nginx:alpine
+    # Pin the tag, not `nginx:alpine`: the floating alias now ships musl 1.2.6,
+    # whose pwrite() issues pwritev2(RWF_NOAPPEND). Older Docker seccomp
+    # profiles reject that syscall, so nginx dies writing /run/nginx.pid with
+    # `pwrite() failed (1: Operation not permitted)` and restart-loops.
+    # 1.31.2 is the last Alpine build on musl 1.2.5.
+    image: nginx:1.31.2-alpine
     container_name: deer-flow-nginx
     ports:
       - "${PORT:-2026}:2026"

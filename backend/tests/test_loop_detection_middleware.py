@@ -493,8 +493,8 @@ class TestLoopDetection:
         mw._apply(_make_state(tool_calls=call), runtime_new)
 
         assert "thread-0" not in mw._history
-        assert "thread-0" not in mw._tool_freq
-        assert "thread-0" not in mw._tool_freq_warned
+        assert all(key[0] != "thread-0" for key in mw._tool_freq)
+        assert all(key[0] != "thread-0" for key in mw._tool_freq_warned)
         assert "thread-new" in mw._history
         assert len(mw._history) == 3
 
@@ -920,8 +920,8 @@ class TestToolFrequencyDetection:
         # Reset only thread-A
         mw.reset(thread_id="thread-A")
 
-        assert "thread-A" not in mw._tool_freq
-        assert "thread-A" not in mw._tool_freq_warned
+        assert not any(key[0] == "thread-A" for key in mw._tool_freq)
+        assert not any(key[0] == "thread-A" for key in mw._tool_freq_warned)
 
         # thread-B state should still be intact — 3rd call queues a warn.
         result = mw._apply(_make_state(tool_calls=[self._read_call("/b_2.py")]), runtime_b)
@@ -951,6 +951,89 @@ class TestToolFrequencyDetection:
         assert result is None
         assert "LOOP DETECTED" in mw._pending_warnings[_pending_key("thread-A")][0]
         assert not mw._pending_warnings.get(_pending_key("thread-B"))
+
+    def test_freq_does_not_accumulate_across_runs(self):
+        """A previous run in the same thread must not push a new run over the limit.
+
+        Regression: the cached agent graph reuses one middleware instance, so a
+        thread-scoped counter let historical bash calls hard-stop unrelated runs.
+        """
+        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=5)
+        runtime_a = _make_runtime(thread_id="same-thread", run_id="run-A")
+        runtime_b = _make_runtime(thread_id="same-thread", run_id="run-B")
+
+        # Run A: 4 calls (below the limit on its own).
+        for i in range(4):
+            result = mw._apply(_make_state(tool_calls=[self._read_call(f"/a_{i}.py")]), runtime_a)
+            assert result is None
+
+        # Run B starts from zero even though the thread already saw 4 calls.
+        result = mw._apply(_make_state(tool_calls=[self._read_call("/b_0.py")]), runtime_b)
+        assert result is None
+
+        # Run B still hard-stops when its own count reaches the limit.
+        for i in range(1, 4):
+            result = mw._apply(_make_state(tool_calls=[self._read_call(f"/b_{i}.py")]), runtime_b)
+            assert result is None
+
+        result = mw._apply(_make_state(tool_calls=[self._read_call("/b_4.py")]), runtime_b)
+        assert result is not None
+        msg = result["messages"][0]
+        assert msg.tool_calls == []
+        assert "FORCED STOP" in msg.content
+        assert "read_file" in msg.content
+
+    def test_before_agent_starts_run_with_fresh_freq(self):
+        """A new run boundary resets the per-tool counter for that run."""
+        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=3)
+        runtime = _make_runtime(thread_id="same-thread", run_id="same-run")
+
+        for i in range(2):
+            assert mw._apply(_make_state(tool_calls=[self._read_call(f"/old_{i}.py")]), runtime) is None
+
+        mw.before_agent({"messages": []}, runtime)
+
+        # Without the reset, the 3rd total call would hard-stop.
+        for i in range(2):
+            assert mw._apply(_make_state(tool_calls=[self._read_call(f"/new_{i}.py")]), runtime) is None
+
+    def test_after_agent_clears_current_run_freq(self):
+        """Completed runs should not leave frequency state behind."""
+        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=3)
+        runtime = _make_runtime(thread_id="same-thread", run_id="run-A")
+
+        for i in range(2):
+            mw._apply(_make_state(tool_calls=[self._read_call(f"/f_{i}.py")]), runtime)
+
+        assert ("same-thread", "run-A") in mw._tool_freq
+        mw.after_agent({"messages": []}, runtime)
+        assert ("same-thread", "run-A") not in mw._tool_freq
+        assert ("same-thread", "run-A") not in mw._tool_freq_warned
+
+    def test_hard_stop_log_includes_run_context(self, caplog):
+        """Ops need thread/run/tool/count in the hard-stop log."""
+        import logging
+
+        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=2)
+        runtime = _make_runtime(thread_id="thread-log", run_id="run-log")
+
+        with caplog.at_level(logging.ERROR, logger="deerflow.agents.middlewares.loop_detection_middleware"):
+            mw._apply(_make_state(tool_calls=[self._read_call("/1.py")]), runtime)
+            result = mw._apply(_make_state(tool_calls=[self._read_call("/2.py")]), runtime)
+
+        assert result is not None
+        record = caplog.records[-1]
+        assert record.levelname == "ERROR"
+        assert getattr(record, "thread_id", None) == "thread-log"
+        assert getattr(record, "run_id", None) == "run-log"
+        assert getattr(record, "tool_name", None) == "read_file"
+        assert getattr(record, "count", None) == 2
+
+        message = record.getMessage()
+        assert "thread_id=thread-log" in message
+        assert "run_id=run-log" in message
+        assert "tool_name=read_file" in message
+        assert "count=2" in message
 
     def test_multi_tool_single_response_counted(self):
         """When a single response has multiple tool calls, each is counted."""

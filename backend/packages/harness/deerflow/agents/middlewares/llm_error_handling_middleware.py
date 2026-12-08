@@ -60,6 +60,14 @@ _BUSY_PATTERNS = (
     "稍后重试",
     "请稍后重试",
 )
+# A provider can terminate a stream without ever emitting a chunk.
+# langchain_core raises ``ValueError("No generations found in stream.")``
+# from ``generate_from_stream``; the Codex provider raises its own variant.
+# Retrying is worthwhile — the next call often produces a normal stream.
+_EMPTY_STREAM_PATTERNS = (
+    "no generations found in stream",
+    "stream ended without",
+)
 _QUOTA_PATTERNS = (
     "insufficient_quota",
     "quota",
@@ -253,6 +261,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 return True, "busy"
         if _matches_any(lowered, _AUTH_PATTERNS):
             return False, "auth"
+
+        # Empty stream (provider closed without emitting a chunk): transient.
+        if _matches_any(lowered, _EMPTY_STREAM_PATTERNS):
+            return True, "transient"
 
         if exc_name in {
             "apitimeouterror",
