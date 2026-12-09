@@ -98,7 +98,7 @@ export const zhCN: Translations = {
     ultraMode: "Ultra",
     ultraModeDescription:
       "继承自 Pro 模式，可调用子代理分工协作，适合复杂多步骤任务，能力最强",
-    modeUnsupportedReason: "当前模型不支持思考，暂不可用",
+    modeUnsupportedReason: "当前模型不会下发思考参数，实际按普通模式运行",
     reasoningEffort: "推理深度",
     reasoningEffortMinimal: "最低",
     reasoningEffortMinimalDescription: "检索 + 直接输出",
@@ -964,7 +964,11 @@ export const zhCN: Translations = {
       enabledDescription: "禁用的模型会保留但不会出现在聊天中。",
       supportsThinking: "思考模式",
       supportsThinkingDescription:
-        "允许使用思考、专业、超强模式。关闭后该模型仅可使用闪速模式。",
+        "控制调用该模型时是否下发思考参数。关闭后仍可选择思考/专业/超强模式，只是不会下发思考参数。",
+      thinkingProtocolMissingHint:
+        "未选择思考协议，保存后不会下发思考参数；如需下发，请选择 vLLM 模板。",
+      thinkingProviderUnsupportedHint:
+        "当前 provider 不支持思考参数，保存后不会下发；可继续开启，运行时按普通模式处理。",
       supportsReasoningEffort: "推理力度",
       supportsReasoningEffortDescription:
         "向该模型传递推理力度参数（minimal / low / medium / high）。",

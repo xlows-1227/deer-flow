@@ -236,8 +236,8 @@ async def test_thinking_protocol_persists_and_survives_partial_update(user_model
 
 
 @pytest.mark.asyncio
-async def test_create_anthropic_model_forces_unsupported_capabilities_off(user_model_service):
-    """anthropic provider cannot send thinking/effort params: flags must persist as false."""
+async def test_create_anthropic_model_keeps_capabilities_and_returns_warnings(user_model_service):
+    """anthropic cannot send thinking/effort params, but the user's choice is kept."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
@@ -250,15 +250,16 @@ async def test_create_anthropic_model_forces_unsupported_capabilities_off(user_m
         ),
     )
 
-    assert created.supports_thinking is False
-    assert created.supports_reasoning_effort is False
+    assert created.supports_thinking is True
+    assert created.supports_reasoning_effort is True
     assert len(created.capability_warnings) == 2
     assert any("不支持思考参数" in warning for warning in created.capability_warnings)
     assert any("reasoning_effort" in warning for warning in created.capability_warnings)
 
     configs = await service.list_model_configs("user-a")
-    assert configs[0].supports_thinking is False
-    assert configs[0].supports_reasoning_effort is False
+    assert configs[0].supports_thinking is True
+    assert configs[0].supports_reasoning_effort is True
+    assert configs[0].when_thinking_enabled is None
 
 
 @pytest.mark.asyncio
@@ -321,8 +322,8 @@ async def test_create_defaults_follow_provider_capability(user_model_service):
 
 
 @pytest.mark.asyncio
-async def test_update_anthropic_model_normalizes_flags_and_returns_warning(user_model_service):
-    """Saving true flags for anthropic must not silently persist them."""
+async def test_update_anthropic_model_keeps_flags_and_returns_warning(user_model_service):
+    """Saving true flags for anthropic persists them and returns a warning."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
@@ -340,10 +341,34 @@ async def test_update_anthropic_model_normalizes_flags_and_returns_warning(user_
         UserModelUpdateRequest(supports_thinking=True, supports_reasoning_effort=True),
     )
 
-    assert updated.supports_thinking is False
-    assert updated.supports_reasoning_effort is False
+    assert updated.supports_thinking is True
+    assert updated.supports_reasoning_effort is True
     assert any("不支持思考参数" in warning for warning in updated.capability_warnings)
     assert any("reasoning_effort" in warning for warning in updated.capability_warnings)
+
+
+@pytest.mark.asyncio
+async def test_create_gaia_without_protocol_keeps_thinking_and_warns(user_model_service):
+    """Gaia + protocol none keeps the user's thinking choice but warns it is not sent."""
+    service, _secret_store = user_model_service
+    created = await service.create_model(
+        "user-a",
+        UserModelCreateRequest(
+            name="gaia-no-protocol",
+            provider="gaia",
+            model="DeepSeek-V4-Flash-QSmart",
+            base_url="http://api.llm.prd.yumc.local/v1",
+            supports_thinking=True,
+            thinking_protocol="none",
+        ),
+    )
+
+    assert created.supports_thinking is True
+    assert any("未选择思考协议" in warning for warning in created.capability_warnings)
+
+    configs = await service.list_model_configs("user-a")
+    assert configs[0].supports_thinking is True
+    assert configs[0].when_thinking_enabled is None
 
 
 def test_merge_model_configs_appends_and_overrides_by_name():

@@ -55,6 +55,10 @@ import { cn } from "@/lib/utils";
 
 import { useOnboardingGuide } from "../onboarding/onboarding-guide-provider";
 
+import {
+  getThinkingHint,
+  getThinkingToggleState,
+} from "./model-capabilities";
 import { SettingsDialogSlot } from "./settings-dialog-slots";
 import { SettingsSection } from "./settings-section";
 
@@ -139,9 +143,15 @@ export function ModelSettingsPage({
   const [saving, setSaving] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<ModelForm>(emptyForm);
+  const [formWarnings, setFormWarnings] = useState<string[]>([]);
   // The vLLM template toggles thinking through chat_template_kwargs, so a
   // reasoning-effort setting has no effect for that protocol.
   const isQwenProtocol = form.thinkingProtocol === "qwen";
+  const thinkingToggleState = getThinkingToggleState(
+    form.provider,
+    form.thinkingProtocol,
+  );
+  const thinkingHint = getThinkingHint(form.provider, form.thinkingProtocol);
 
   const refreshModels = useCallback(async () => {
     setLoading(true);
@@ -169,6 +179,7 @@ export function ModelSettingsPage({
 
   const openCreateDialog = () => {
     setForm(emptyForm);
+    setFormWarnings([]);
     setDialogOpen(true);
     if (step === 3) {
       window.dispatchEvent(new Event("onboarding:advance"));
@@ -177,6 +188,7 @@ export function ModelSettingsPage({
 
   const openEditDialog = (model: CustomModel) => {
     setForm(formFromModel(model));
+    setFormWarnings([]);
     setDialogOpen(true);
   };
 
@@ -195,9 +207,11 @@ export function ModelSettingsPage({
 
     setSaving(true);
     try {
+      const wasCreating = !form.id;
+      let saved: CustomModel;
       if (form.id) {
         const apiKey = buildApiKeyUpdateValue(form.apiKey, form.hasStoredKey);
-        await updateCustomModel(form.id, {
+        saved = await updateCustomModel(form.id, {
           name,
           provider: form.provider,
           model: modelId,
@@ -208,9 +222,8 @@ export function ModelSettingsPage({
           thinking_protocol: form.thinkingProtocol,
           ...(apiKey !== undefined ? { api_key: apiKey } : {}),
         });
-        toast.success(t.settings.models.updateSuccess);
       } else {
-        await createCustomModel({
+        saved = await createCustomModel({
           name,
           provider: form.provider,
           model: modelId,
@@ -221,10 +234,32 @@ export function ModelSettingsPage({
           supports_reasoning_effort: form.supportsReasoningEffort,
           thinking_protocol: form.thinkingProtocol,
         });
-        toast.success(t.settings.models.createSuccess);
       }
+
+      const warnings = saved.capability_warnings ?? [];
+      if (warnings.length > 0) {
+        // Keep the dialog open so the user can adjust the protocol without
+        // losing the saved capability choice.
+        setFormWarnings(warnings);
+        setForm((current) => ({
+          ...current,
+          id: saved.id,
+          hasStoredKey: saved.has_api_key,
+          apiKey: saved.has_api_key ? MASKED_API_KEY : current.apiKey,
+        }));
+        toast.warning(warnings.join("；"));
+      } else {
+        setFormWarnings([]);
+        toast.success(
+          wasCreating
+            ? t.settings.models.createSuccess
+            : t.settings.models.updateSuccess,
+        );
+        setDialogOpen(false);
+      }
+
       // Sync onboarding state based on provider changes
-      if (form.id) {
+      if (!wasCreating) {
         // Editing existing model — check if provider changed
         const original = models.find((m) => m.id === form.id);
         const oldProvider = original?.provider;
@@ -243,7 +278,6 @@ export function ModelSettingsPage({
         // New Gaia model created
         clearOnboarding();
       }
-      setDialogOpen(false);
       await invalidateModelLists();
     } catch (error) {
       toast.error(
@@ -574,9 +608,24 @@ export function ModelSettingsPage({
                 <p className="text-muted-foreground text-xs">
                   {t.settings.models.supportsThinkingDescription}
                 </p>
+                {thinkingHint === "protocol" && (
+                  <p className="mt-1 text-xs text-amber-600">
+                    {t.settings.models.thinkingProtocolMissingHint}
+                  </p>
+                )}
+                {thinkingHint === "provider" && (
+                  <p className="mt-1 text-xs text-amber-600">
+                    {t.settings.models.thinkingProviderUnsupportedHint}
+                  </p>
+                )}
               </div>
               <Switch
                 checked={form.supportsThinking}
+                disabled={thinkingToggleState.disabled}
+                className={cn(
+                  !thinkingToggleState.canSendParams &&
+                    "ring-1 ring-amber-500/40",
+                )}
                 onCheckedChange={(supportsThinking) =>
                   setForm((current) => ({ ...current, supportsThinking }))
                 }
@@ -666,11 +715,20 @@ export function ModelSettingsPage({
           </div>
           </div>
 
+          {formWarnings.length > 0 && (
+            <div className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700">
+              {formWarnings.map((warning) => (
+                <p key={warning}>{warning}</p>
+              ))}
+            </div>
+          )}
+
           <DialogFooter>
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => {
+                  setFormWarnings([]);
                   setDialogOpen(false);
                   // If the guide is active, canceling means the user is
                   // abandoning model setup — exit the guide too so it does

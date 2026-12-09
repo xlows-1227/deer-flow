@@ -790,6 +790,8 @@ export interface Translations {
       enabledDescription: string;
       supportsThinking: string;
       supportsThinkingDescription: string;
+      thinkingProtocolMissingHint: string;
+      thinkingProviderUnsupportedHint: string;
       supportsReasoningEffort: string;
       supportsReasoningEffortDescription: string;
       thinkingProtocol: string;

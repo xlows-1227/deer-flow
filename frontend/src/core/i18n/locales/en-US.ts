@@ -103,7 +103,7 @@ export const enUS: Translations = {
     ultraModeDescription:
       "Pro mode with subagents to divide work; best for complex multi-step tasks",
     modeUnsupportedReason:
-      "This model doesn't support thinking, so this mode is unavailable",
+      "This model won't receive thinking parameters; it will run in normal mode",
     reasoningEffort: "Reasoning Effort",
     reasoningEffortMinimal: "Minimal",
     reasoningEffortMinimalDescription: "Retrieval + Direct Output",
@@ -1010,7 +1010,11 @@ export const enUS: Translations = {
         "Disabled models stay saved but won't appear in chat.",
       supportsThinking: "Thinking modes",
       supportsThinkingDescription:
-        "Allow thinking, pro, and ultra modes. Disable to restrict this model to flash mode only.",
+        "Controls whether thinking parameters are sent to this model. Thinking/pro/ultra modes remain selectable when disabled; they just run without thinking parameters.",
+      thinkingProtocolMissingHint:
+        "No thinking protocol selected. Thinking parameters will not be sent after saving; choose the vLLM template to enable them.",
+      thinkingProviderUnsupportedHint:
+        "This provider cannot send thinking parameters. You can keep the switch on; requests will run in normal mode.",
       supportsReasoningEffort: "Reasoning effort",
       supportsReasoningEffortDescription:
         "Pass the reasoning effort parameter (minimal / low / medium / high) to this model.",
