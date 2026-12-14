@@ -54,6 +54,8 @@ import type {
 } from "./types";
 
 export type ToolEndEvent = {
+  /** LangChain run id; stable across SSE replays, used to de-dupe events. */
+  id: string;
   name: string;
   data: unknown;
 };
@@ -245,6 +247,7 @@ export function useThreadStream({
     onLangChainEvent(event) {
       if (event.event === "on_tool_end") {
         listeners.current.onToolEnd?.({
+          id: event.run_id,
           name: event.name,
           data: event.data,
         });
