@@ -111,12 +111,12 @@ class TestTokenUsageMiddleware:
         assert bounded.model_settings["max_tokens"] == 6
 
     def test_published_run_caps_each_model_call_to_remaining_budget(self):
-        middleware = TokenUsageMiddleware(max_tokens_per_run=10)
+        middleware = TokenUsageMiddleware(max_tokens_per_run=230)
         request = _ModelRequest(
             model=_TokenCountingModel(),
             messages=[
                 HumanMessage(content="current"),
-                AIMessage(content="step", usage_metadata={"input_tokens": 2, "output_tokens": 2, "total_tokens": 4}),
+                AIMessage(content="step", usage_metadata={"input_tokens": 84, "output_tokens": 16, "total_tokens": 100}),
                 ToolMessage(content="result", tool_call_id="call-1"),
             ],
             tools=[],
@@ -125,7 +125,13 @@ class TestTokenUsageMiddleware:
 
         bounded = middleware.wrap_model_call(request, lambda value: value)
 
-        assert bounded.model_settings["max_tokens"] == 3
+        assert bounded.model_settings["max_tokens"] == 20
+
+    def test_cjk_aware_heuristic_token_count(self):
+        from deerflow.utils.token_estimation import estimate_text_tokens
+
+        assert 650 <= estimate_text_tokens("中文" * 500) <= 750
+        assert 230 <= estimate_text_tokens("a" * 1000) <= 270
 
     def test_published_run_falls_back_when_tokenizer_unavailable(self, caplog):
         middleware = TokenUsageMiddleware(max_tokens_per_run=100)

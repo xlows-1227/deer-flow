@@ -29,10 +29,14 @@ _THINKING_PROTOCOL_SETTINGS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = 
     ),
 }
 
-# 保存时若 provider/协议组合根本无法下发对应参数，会自动关闭能力开关并返回这里的提示。
-THINKING_UNSUPPORTED_WARNING = "该 provider 不支持思考参数，已关闭 supports_thinking。"
+# 保存时若 provider/协议组合无法下发对应参数，保留用户选择，只返回提示；
+# 实际是否发送由 create_chat_model 决定。
+THINKING_UNSUPPORTED_WARNING = "当前 provider 不支持思考参数，运行时不会下发思考参数。"
+THINKING_PROTOCOL_MISSING_WARNING = (
+    "未选择思考协议，运行时不会下发思考参数；如需下发，请选择 vLLM 模板。"
+)
 REASONING_EFFORT_UNSUPPORTED_WARNING = (
-    "该 provider 不支持 reasoning_effort 参数，已关闭 supports_reasoning_effort。"
+    "当前 provider 不支持 reasoning_effort 参数，运行时不会下发该参数。"
 )
 
 
@@ -66,28 +70,31 @@ def _normalize_capability_flags(
     *,
     name: str,
 ) -> tuple[bool, bool, list[str]]:
-    """Disable capability flags that this provider/protocol cannot honor.
+    """Keep user-selected capability flags and explain when they cannot be sent.
 
-    Returns the normalized flags plus user-facing warnings for anything that
-    had to be turned off. Combinations that genuinely work are untouched.
+    The UI is allowed to enable any mode; the model factory is responsible for
+    dropping parameters the provider/protocol cannot honor. This helper only
+    produces user-facing warnings so the choice is not changed silently.
     """
     warnings: list[str] = []
     if supports_thinking and not _can_send_thinking(provider, thinking_protocol):
-        supports_thinking = False
-        warnings.append(THINKING_UNSUPPORTED_WARNING)
+        warnings.append(
+            THINKING_PROTOCOL_MISSING_WARNING
+            if _provider_use_is_openai_compatible(provider)
+            else THINKING_UNSUPPORTED_WARNING
+        )
         logger.warning(
             "User model %r: provider %r with thinking_protocol %r cannot send "
-            "thinking parameters; supports_thinking forced to false.",
+            "thinking parameters; the request will run in non-thinking mode.",
             name,
             provider,
             thinking_protocol,
         )
     if supports_reasoning_effort and not _can_send_reasoning_effort(provider):
-        supports_reasoning_effort = False
         warnings.append(REASONING_EFFORT_UNSUPPORTED_WARNING)
         logger.warning(
             "User model %r: provider %r drops reasoning_effort; "
-            "supports_reasoning_effort forced to false.",
+            "the parameter will not be sent.",
             name,
             provider,
         )
@@ -302,8 +309,8 @@ class UserModelService:
         if payload.thinking_protocol is not None:
             values["thinking_protocol"] = payload.thinking_protocol
 
-        # 合并后的有效能力也要校验：provider/协议不能下发时必须落成 false，
-        # 这样历史数据在下一次保存时也会被纠正。
+        # 保留用户选择的能力开关；provider/协议无法下发时只返回警告，
+        # 实际参数发送由 create_chat_model 决定。
         provider = str(values.get("provider") or existing["provider"])
         effective_name = str(values.get("name") or existing["name"])
         effective_protocol = str(

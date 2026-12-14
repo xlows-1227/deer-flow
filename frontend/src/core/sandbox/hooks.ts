@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { listSandboxFiles } from "./api";
+import { fetchSandboxFiles } from "./api";
 
 // The sandbox file list only changes after a run finishes or a file is
 // uploaded, and both paths invalidate this key explicitly. A long staleTime
@@ -42,7 +42,7 @@ export function useSandboxFiles(threadId: string, enabled = true) {
 
   return useQuery({
     queryKey: sandboxFilesQueryKey(threadId),
-    queryFn: () => listSandboxFiles(threadId),
+    queryFn: () => fetchSandboxFiles(threadId),
     // Only fetch while the file panel is open and the page is in the
     // foreground. No interval is configured, so a background tab makes no
     // requests at all.

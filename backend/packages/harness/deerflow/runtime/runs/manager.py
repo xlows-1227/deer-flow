@@ -8,6 +8,7 @@ import sqlite3
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from deerflow.utils.time import now_iso as _now_iso
@@ -18,6 +19,15 @@ if TYPE_CHECKING:
     from deerflow.runtime.runs.store.base import RunStore
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ORPHAN_SAFETY_WINDOW_SECONDS = 600.0
+"""How stale ``updated_at`` must be before an inflight run is treated as orphaned.
+
+``updated_at`` is refreshed by the run journal while events flow, but it can
+legitimately stay quiet during long tool calls. Multiple gateway processes may
+share one database and there is no worker/lease column, so a generous window
+(10 minutes) is used to avoid killing a run another worker still owns.
+"""
 
 _RETRYABLE_SQLITE_MESSAGES = (
     "database is locked",
@@ -657,18 +667,35 @@ class RunManager:
         *,
         error: str,
         before: str | None = None,
+        stale_after_seconds: float = DEFAULT_ORPHAN_SAFETY_WINDOW_SECONDS,
     ) -> list[RunRecord]:
-        """Mark persisted active runs as failed when no local task owns them.
+        """Mark persisted active runs as failed once they are provably stale.
 
         Gateway runs are process-local: the asyncio task and abort event live in
-        memory, while the run row is durable.  After a SQLite-backed gateway
-        restart, any persisted ``pending`` or ``running`` row created before
-        startup cannot still have a local worker.  This recovery step turns that
-        ambiguous state into an explicit error instead of letting the UI show an
-        indefinite active run.
+        memory, while the run row is durable.  A restart therefore leaves rows
+        that no local task owns.  Multiple gateway processes may share one
+        database, so a row missing from this process is *not* enough to call it
+        orphaned -- another worker may still be running it.
+
+        Without a worker/lease column, ``updated_at`` is the only liveness
+        signal, and it can legitimately go quiet during long tool calls.  This
+        reconcile only converges rows whose ``updated_at`` is at or before
+        ``before - stale_after_seconds``, where ``before`` is the process start
+        time.  The write is an atomic conditional update, so concurrent
+        processes converge each run at most once and never overwrite a
+        heartbeat that arrived in between.
         """
         if self._store is None:
             return []
+
+        reference = before or _now_iso()
+        try:
+            cutoff_dt = datetime.fromisoformat(reference) - timedelta(seconds=max(0.0, stale_after_seconds))
+        except ValueError:
+            logger.warning("Invalid process start timestamp %r for orphan reconciliation", reference)
+            return []
+        cutoff = cutoff_dt.isoformat()
+
         try:
             rows = await self._call_store_with_retry(
                 "list_inflight",
@@ -680,7 +707,6 @@ class RunManager:
             return []
 
         recovered: list[RunRecord] = []
-        now = _now_iso()
         for row in rows:
             try:
                 record = self._record_from_store(row)
@@ -688,23 +714,70 @@ class RunManager:
                 logger.warning("Failed to map orphaned run row during reconciliation", exc_info=True)
                 continue
 
+            if not self._is_stale_for_recovery(row, cutoff_dt):
+                continue
+
             async with self._lock:
                 live_record = self._runs.get(record.run_id)
                 if live_record is not None and live_record.status in (RunStatus.pending, RunStatus.running):
                     continue
 
+            try:
+                transitioned = await self._call_store_with_retry(
+                    "mark_orphaned",
+                    record.run_id,
+                    lambda: self._store.mark_orphaned(
+                        record.run_id,
+                        error=error,
+                        status=RunStatus.error.value,
+                        updated_before=cutoff,
+                    ),
+                )
+            except Exception:
+                logger.warning("Failed to persist orphaned run %s recovery", record.run_id, exc_info=True)
+                continue
+            if not transitioned:
+                # Another process won the race, or a heartbeat landed in
+                # between. Not an error and not ours to report.
+                continue
+
             record.status = RunStatus.error
             record.error = error
-            record.updated_at = now
-            persisted = await self._persist_status(record, RunStatus.error, error=error)
-            if not persisted:
-                logger.warning("Skipped orphaned run %s recovery because error status was not persisted", record.run_id)
-                continue
+            record.updated_at = _now_iso()
             recovered.append(record)
+            logger.info(
+                "Recovered orphaned run %s (thread=%s, status=%s)",
+                record.run_id,
+                record.thread_id,
+                record.status.value,
+            )
 
         if recovered:
-            logger.warning("Recovered %d orphaned inflight run(s) as error", len(recovered))
+            logger.info(
+                "Recovered %d orphaned run(s) after gateway restart "
+                "(criterion: status in pending/running AND updated_at <= %s; "
+                "safety window=%.0fs)",
+                len(recovered),
+                cutoff,
+                stale_after_seconds,
+            )
         return recovered
+
+    @staticmethod
+    def _is_stale_for_recovery(row: dict[str, Any], cutoff: datetime) -> bool:
+        """Return True when a persisted row's last activity predates *cutoff*."""
+        raw = row.get("updated_at")
+        if not raw:
+            return True
+        try:
+            updated_at = datetime.fromisoformat(str(raw))
+        except ValueError:
+            return False
+        if updated_at.tzinfo is None and cutoff.tzinfo is not None:
+            updated_at = updated_at.replace(tzinfo=cutoff.tzinfo)
+        elif updated_at.tzinfo is not None and cutoff.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=None)
+        return updated_at <= cutoff
 
     async def has_inflight(self, thread_id: str) -> bool:
         """Return ``True`` if *thread_id* has a pending or running run."""

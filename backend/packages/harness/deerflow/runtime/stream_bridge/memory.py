@@ -14,6 +14,7 @@ from .base import END_SENTINEL, HEARTBEAT_SENTINEL, StreamBridge, StreamEvent
 logger = logging.getLogger(__name__)
 
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
+_DEFAULT_OVERFLOW_WARNING_WINDOW_SECONDS = 60.0
 
 
 def _resolve_heartbeat_interval(heartbeat_interval: float | None) -> float:
@@ -46,6 +47,83 @@ class _RunStream:
     start_offset: int = 0
 
 
+@dataclass
+class _OverflowWindow:
+    started_at: float
+    count: int
+    latest_offset: int
+    generation: int
+
+
+class _OverflowWarningLimiter:
+    """Rate-limit the per-run "fell behind retained buffer" warning.
+
+    The first overflow in a window is logged immediately (WARN) so operators
+    see the problem without waiting. Further overflows in the same window only
+    update the counters. A timer closes the window and emits exactly one INFO
+    summary with the total overflow count and latest offset, so suppressed
+    occurrences are never silently lost.
+    """
+
+    def __init__(self, *, window_seconds: float = _DEFAULT_OVERFLOW_WARNING_WINDOW_SECONDS) -> None:
+        self._window_seconds = max(0.001, float(window_seconds))
+        self._windows: dict[str, _OverflowWindow] = {}
+        self._generations: dict[str, int] = {}
+
+    def record(self, run_id: str, offset: int) -> None:
+        now = time.monotonic()
+        window = self._windows.get(run_id)
+        if window is None or now - window.started_at >= self._window_seconds:
+            if window is not None:
+                # The window timer has not fired yet (busy loop); flush it now
+                # so its count is not lost before starting a new window.
+                self._close_window(run_id, window)
+            generation = self._generations.get(run_id, 0) + 1
+            self._generations[run_id] = generation
+            window = _OverflowWindow(
+                started_at=now,
+                count=0,
+                latest_offset=offset,
+                generation=generation,
+            )
+            self._windows[run_id] = window
+            self._schedule_close(run_id, generation)
+            logger.warning(
+                "subscriber for run %s fell behind retained buffer; resuming from offset %s "
+                "(overflow count=1 in %.0fs window; further overflows are summarized)",
+                run_id,
+                offset,
+                self._window_seconds,
+            )
+
+        window.count += 1
+        window.latest_offset = offset
+
+    def _schedule_close(self, run_id: str, generation: int) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.call_later(self._window_seconds, self._close_if_current, run_id, generation)
+
+    def _close_if_current(self, run_id: str, generation: int) -> None:
+        window = self._windows.get(run_id)
+        if window is None or window.generation != generation:
+            return
+        self._close_window(run_id, window)
+
+    def _close_window(self, run_id: str, window: _OverflowWindow) -> None:
+        if self._windows.get(run_id) is window:
+            self._windows.pop(run_id, None)
+        logger.info(
+            "subscriber for run %s overflow summary: %d overflow(s) in %.0fs window, latest offset %s",
+            run_id,
+            window.count,
+            self._window_seconds,
+            window.latest_offset,
+        )
+
+
 class MemoryStreamBridge(StreamBridge):
     """Per-run in-memory event log implementation.
 
@@ -53,10 +131,16 @@ class MemoryStreamBridge(StreamBridge):
     and reconnecting clients can replay buffered events from ``Last-Event-ID``.
     """
 
-    def __init__(self, *, queue_maxsize: int = 256) -> None:
+    def __init__(
+        self,
+        *,
+        queue_maxsize: int = 256,
+        overflow_warning_window_seconds: float = _DEFAULT_OVERFLOW_WARNING_WINDOW_SECONDS,
+    ) -> None:
         self._maxsize = queue_maxsize
         self._streams: dict[str, _RunStream] = {}
         self._counters: dict[str, int] = {}
+        self._overflow_limiter = _OverflowWarningLimiter(window_seconds=overflow_warning_window_seconds)
 
     # -- helpers ---------------------------------------------------------------
 
@@ -121,11 +205,7 @@ class MemoryStreamBridge(StreamBridge):
         while True:
             async with stream.condition:
                 if next_offset < stream.start_offset:
-                    logger.warning(
-                        "subscriber for run %s fell behind retained buffer; resuming from offset %s",
-                        run_id,
-                        stream.start_offset,
-                    )
+                    self._overflow_limiter.record(run_id, stream.start_offset)
                     next_offset = stream.start_offset
 
                 local_index = next_offset - stream.start_offset

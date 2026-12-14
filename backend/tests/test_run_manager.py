@@ -12,6 +12,7 @@ from sqlalchemy.exc import DatabaseError as SQLAlchemyDatabaseError
 from deerflow.runtime import DisconnectMode, RunManager, RunStatus
 from deerflow.runtime.runs.manager import PersistenceRetryPolicy
 from deerflow.runtime.runs.store.memory import MemoryRunStore
+from deerflow.utils.time import now_iso
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
@@ -61,16 +62,25 @@ class PermanentStatusRunStore(MemoryRunStore):
         )
 
 
-class FailingStatusRunStore(MemoryRunStore):
-    """Memory run store that always fails status updates."""
+class FailingOrphanRunStore(MemoryRunStore):
+    """Memory run store whose atomic orphan transition always fails."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.status_update_attempts = 0
+        self.mark_orphaned_attempts = 0
 
-    async def update_status(self, run_id, status, *, error=None):
-        self.status_update_attempts += 1
+    async def mark_orphaned(self, run_id, *, error, status="error", updated_before):
+        self.mark_orphaned_attempts += 1
         raise sqlite3.OperationalError("database is locked")
+
+
+class BarrierRunStore(MemoryRunStore):
+    """Memory store whose candidate read yields, exposing concurrent startups."""
+
+    async def list_inflight(self, *, before=None):
+        rows = await super().list_inflight(before=before)
+        await asyncio.sleep(0)
+        return rows
 
 
 class MissingCompletionRunStore(MemoryRunStore):
@@ -105,6 +115,16 @@ async def _stored_statuses(store: MemoryRunStore, *run_ids: str) -> dict[str, An
         row = await store.get(run_id)
         rows[run_id] = row["status"] if row else None
     return rows
+
+
+STALE_ERROR = "Gateway restarted before this run reached a durable final state."
+PROCESS_START = "2026-01-01T01:00:00+00:00"
+STALE_UPDATED_AT = "2025-12-31T23:00:00+00:00"
+
+
+def _set_updated_at(store: MemoryRunStore, run_id: str, value: str) -> None:
+    """Force a row's last-activity timestamp to simulate a dead worker."""
+    store._runs[run_id]["updated_at"] = value
 
 
 @pytest.mark.anyio
@@ -262,17 +282,20 @@ async def test_completion_persistence_warns_when_recreated_row_still_missing(cap
 
 
 @pytest.mark.anyio
-async def test_reconcile_orphaned_inflight_runs_marks_stale_rows_error():
-    """Startup recovery should turn persisted active rows into explicit errors."""
+async def test_reconcile_orphaned_inflight_runs_marks_stale_rows_error(caplog):
+    """Startup recovery should turn provably stale active rows into errors."""
     store = MemoryRunStore()
     await store.put("pending-run", thread_id="thread-1", status="pending", created_at="2026-01-01T00:00:00+00:00")
     await store.put("running-run", thread_id="thread-1", status="running", created_at="2026-01-01T00:00:01+00:00")
     await store.put("success-run", thread_id="thread-1", status="success", created_at="2026-01-01T00:00:02+00:00")
+    _set_updated_at(store, "pending-run", STALE_UPDATED_AT)
+    _set_updated_at(store, "running-run", STALE_UPDATED_AT)
     manager = RunManager(store=store)
+    caplog.set_level(logging.INFO, logger="deerflow.runtime.runs.manager")
 
     recovered = await manager.reconcile_orphaned_inflight_runs(
-        error="Gateway restarted before this run reached a durable final state.",
-        before="2026-01-01T00:00:02+00:00",
+        error=STALE_ERROR,
+        before=PROCESS_START,
     )
 
     assert {record.run_id for record in recovered} == {"pending-run", "running-run"}
@@ -281,18 +304,25 @@ async def test_reconcile_orphaned_inflight_runs_marks_stale_rows_error():
         "running-run": "error",
         "success-run": "success",
     }
+    assert (await store.get("pending-run"))["error"] == STALE_ERROR
+
+    messages = [record.getMessage() for record in caplog.records if record.name == "deerflow.runtime.runs.manager"]
+    assert sum("Recovered orphaned run" in message for message in messages) == 2
+    assert any("Recovered 2 orphaned run(s)" in message and "safety window=600s" in message for message in messages)
+    assert all(record.levelno != logging.WARNING for record in caplog.records if record.name == "deerflow.runtime.runs.manager")
 
 
 @pytest.mark.anyio
-async def test_reconcile_orphaned_inflight_runs_skips_live_local_run():
-    """Startup recovery should not mark an active row orphaned when this worker owns it."""
+async def test_reconcile_orphaned_inflight_runs_skips_rows_within_safety_window():
+    """A run whose heartbeat is inside the safety window must not be killed."""
     store = MemoryRunStore()
     manager = RunManager(store=store)
     record = await manager.create("thread-1")
     await manager.set_status(record.run_id, RunStatus.running)
 
     recovered = await manager.reconcile_orphaned_inflight_runs(
-        error="Gateway restarted before this run reached a durable final state.",
+        error=STALE_ERROR,
+        before=now_iso(),
     )
 
     stored = await store.get(record.run_id)
@@ -301,24 +331,78 @@ async def test_reconcile_orphaned_inflight_runs_skips_live_local_run():
 
 
 @pytest.mark.anyio
-async def test_reconcile_orphaned_inflight_runs_skips_rows_when_error_status_is_not_persisted():
-    """Startup recovery must not report a row as recovered if the error update failed."""
-    store = FailingStatusRunStore()
+async def test_reconcile_orphaned_inflight_runs_skips_live_local_run():
+    """Even a stale row this worker still owns locally must not be recovered."""
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    record = await manager.create("thread-1")
+    await manager.set_status(record.run_id, RunStatus.running)
+    _set_updated_at(store, record.run_id, STALE_UPDATED_AT)
+
+    recovered = await manager.reconcile_orphaned_inflight_runs(
+        error=STALE_ERROR,
+        before=now_iso(),
+    )
+
+    stored = await store.get(record.run_id)
+    assert recovered == []
+    assert stored["status"] == "running"
+
+
+@pytest.mark.anyio
+async def test_reconcile_orphaned_inflight_runs_is_idempotent():
+    """A second startup pass must not report or rewrite an already converged run."""
+    store = MemoryRunStore()
     await store.put("running-run", thread_id="thread-1", status="running", created_at="2026-01-01T00:00:00+00:00")
+    _set_updated_at(store, "running-run", STALE_UPDATED_AT)
+    manager = RunManager(store=store)
+
+    first = await manager.reconcile_orphaned_inflight_runs(error=STALE_ERROR, before=PROCESS_START)
+    second = await manager.reconcile_orphaned_inflight_runs(error=STALE_ERROR, before=PROCESS_START)
+
+    assert [record.run_id for record in first] == ["running-run"]
+    assert second == []
+
+
+@pytest.mark.anyio
+async def test_reconcile_orphaned_inflight_runs_concurrent_startups_converge_once():
+    """Two processes racing on the same row must converge it exactly once."""
+    store = BarrierRunStore()
+    await store.put("running-run", thread_id="thread-1", status="running", created_at="2026-01-01T00:00:00+00:00")
+    _set_updated_at(store, "running-run", STALE_UPDATED_AT)
+    first_manager = RunManager(store=store)
+    second_manager = RunManager(store=store)
+
+    batches = await asyncio.gather(
+        first_manager.reconcile_orphaned_inflight_runs(error=STALE_ERROR, before=PROCESS_START),
+        second_manager.reconcile_orphaned_inflight_runs(error=STALE_ERROR, before=PROCESS_START),
+    )
+
+    recovered = [record.run_id for batch in batches for record in batch]
+    assert recovered == ["running-run"]
+    assert (await store.get("running-run"))["status"] == "error"
+
+
+@pytest.mark.anyio
+async def test_reconcile_orphaned_inflight_runs_skips_rows_when_transition_fails():
+    """A failed atomic transition must not be reported as recovered."""
+    store = FailingOrphanRunStore()
+    await store.put("running-run", thread_id="thread-1", status="running", created_at="2026-01-01T00:00:00+00:00")
+    _set_updated_at(store, "running-run", STALE_UPDATED_AT)
     manager = RunManager(
         store=store,
         persistence_retry_policy=PersistenceRetryPolicy(max_attempts=2, initial_delay=0),
     )
 
     recovered = await manager.reconcile_orphaned_inflight_runs(
-        error="Gateway restarted before this run reached a durable final state.",
-        before="2026-01-01T00:00:01+00:00",
+        error=STALE_ERROR,
+        before=PROCESS_START,
     )
 
     stored = await store.get("running-run")
     assert recovered == []
     assert stored["status"] == "running"
-    assert store.status_update_attempts == 2
+    assert store.mark_orphaned_attempts == 2
 
 
 @pytest.mark.anyio

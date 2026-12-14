@@ -68,6 +68,27 @@ class RunStore(abc.ABC):
         """
         pass
 
+    async def mark_orphaned(
+        self,
+        run_id: str,
+        *,
+        error: str,
+        status: str = "error",
+        updated_before: str,
+    ) -> bool:
+        """Atomically transition a still-inflight run to a terminal status.
+
+        The transition only succeeds while the row is still ``pending`` or
+        ``running`` and its ``updated_at`` is at or before ``updated_before``.
+        Returns ``True`` only for the caller that actually moved the row, so
+        concurrent gateway processes converge a given run at most once.
+
+        The default implementation refuses to act. Stores without an atomic
+        conditional update stay on the safe side and recover nothing rather
+        than overwriting a run another worker may still own.
+        """
+        return False
+
     @abc.abstractmethod
     async def delete(self, run_id: str) -> None:
         pass

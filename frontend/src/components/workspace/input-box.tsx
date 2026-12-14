@@ -2,6 +2,7 @@
 
 import type { ChatStatus } from "ai";
 import {
+  AlertTriangleIcon,
   AtSignIcon,
   CheckIcon,
   CommandIcon,
@@ -110,9 +111,8 @@ import {
 
 import { useThread } from "./messages/context";
 import { ModeHoverGuide } from "./mode-hover-guide";
+import { getResolvedMode, isModeDegraded, type InputMode } from "./mode-selection";
 import { Tooltip } from "./tooltip";
-
-type InputMode = "flash" | "thinking" | "pro" | "ultra";
 
 const IMAGE_FILE_EXTENSIONS = new Set([
   ".avif",
@@ -132,19 +132,6 @@ function normalizeFileExtension(extension: string) {
   const normalized = extension.trim().toLowerCase();
   if (!normalized) return "";
   return normalized.startsWith(".") ? normalized : `.${normalized}`;
-}
-
-function getResolvedMode(
-  mode: InputMode | undefined,
-  supportsThinking: boolean,
-): InputMode {
-  if (!supportsThinking && mode !== "flash") {
-    return "flash";
-  }
-  if (mode) {
-    return mode;
-  }
-  return supportsThinking ? "thinking" : "flash";
 }
 
 export function InputBox({
@@ -422,6 +409,10 @@ export function InputBox({
     () => selectedModel?.supports_thinking ?? false,
     [selectedModel],
   );
+
+  const sendsThinkingParams =
+    selectedModel?.sends_thinking_params ?? supportThinking;
+  const modeDegraded = isModeDegraded(context.mode, sendsThinkingParams);
 
   const activeConnectors = useMemo(
     () =>
@@ -1395,6 +1386,14 @@ export function InputBox({
                       (context.mode === "pro" && t.inputBox.proMode) ||
                       (context.mode === "ultra" && t.inputBox.ultraMode)}
                   </div>
+                  {modeDegraded && (
+                    <span
+                      title={t.inputBox.modeUnsupportedReason}
+                      className="inline-flex"
+                    >
+                      <AlertTriangleIcon className="size-3 text-amber-500" />
+                    </span>
+                  )}
                 </PromptInputActionMenuTrigger>
               </ModeHoverGuide>
               <PromptInputActionMenuContent className="w-80">
@@ -1432,44 +1431,45 @@ export function InputBox({
                         <div className="ml-auto size-4" />
                       )}
                     </PromptInputActionMenuItem>
-                    {supportThinking && (
-                      <PromptInputActionMenuItem
-                        className={cn(
-                          context.mode === "thinking"
-                            ? "text-accent-foreground"
-                            : "text-muted-foreground/65",
-                        )}
-                        onSelect={() => handleModeSelect("thinking")}
-                      >
-                        <div className="flex flex-col gap-2">
-                          <div className="flex items-center gap-1 font-bold">
-                            <LightbulbIcon
-                              className={cn(
-                                "mr-2 size-4",
-                                context.mode === "thinking" &&
-                                  "text-accent-foreground",
-                              )}
-                            />
-                            {t.inputBox.reasoningMode}
-                          </div>
-                          <div className="pl-7 text-xs">
-                            {t.inputBox.reasoningModeDescription}
-                          </div>
-                        </div>
-                        {context.mode === "thinking" ? (
-                          <CheckIcon className="ml-auto size-4" />
-                        ) : (
-                          <div className="ml-auto size-4" />
-                        )}
-                      </PromptInputActionMenuItem>
-                    )}
                     <PromptInputActionMenuItem
-                      disabled={!supportThinking}
+                      className={cn(
+                        context.mode === "thinking"
+                          ? "text-accent-foreground"
+                          : "text-muted-foreground/65",
+                      )}
+                      onSelect={() => handleModeSelect("thinking")}
+                    >
+                      <div className="flex flex-col gap-2">
+                        <div className="flex items-center gap-1 font-bold">
+                          <LightbulbIcon
+                            className={cn(
+                              "mr-2 size-4",
+                              context.mode === "thinking" &&
+                                "text-accent-foreground",
+                            )}
+                          />
+                          {t.inputBox.reasoningMode}
+                        </div>
+                        <div className="pl-7 text-xs">
+                          {t.inputBox.reasoningModeDescription}
+                        </div>
+                        {!sendsThinkingParams && (
+                          <div className="pl-7 text-xs text-amber-600">
+                            {t.inputBox.modeUnsupportedReason}
+                          </div>
+                        )}
+                      </div>
+                      {context.mode === "thinking" ? (
+                        <CheckIcon className="ml-auto size-4" />
+                      ) : (
+                        <div className="ml-auto size-4" />
+                      )}
+                    </PromptInputActionMenuItem>
+                    <PromptInputActionMenuItem
                       className={cn(
                         context.mode === "pro"
                           ? "text-accent-foreground"
                           : "text-muted-foreground/65",
-                        !supportThinking && "opacity-50",
                       )}
                       onSelect={() => handleModeSelect("pro")}
                     >
@@ -1485,7 +1485,7 @@ export function InputBox({
                           {t.inputBox.proMode}
                         </div>
                         <div className="pl-7 text-xs">
-                          {supportThinking
+                          {sendsThinkingParams
                             ? t.inputBox.proModeDescription
                             : t.inputBox.modeUnsupportedReason}
                         </div>
@@ -1497,12 +1497,10 @@ export function InputBox({
                       )}
                     </PromptInputActionMenuItem>
                     <PromptInputActionMenuItem
-                      disabled={!supportThinking}
                       className={cn(
                         context.mode === "ultra"
                           ? "text-accent-foreground"
                           : "text-muted-foreground/65",
-                        !supportThinking && "opacity-50",
                       )}
                       onSelect={() => handleModeSelect("ultra")}
                     >
@@ -1523,7 +1521,7 @@ export function InputBox({
                           </div>
                         </div>
                         <div className="pl-7 text-xs">
-                          {supportThinking
+                          {sendsThinkingParams
                             ? t.inputBox.ultraModeDescription
                             : t.inputBox.modeUnsupportedReason}
                         </div>

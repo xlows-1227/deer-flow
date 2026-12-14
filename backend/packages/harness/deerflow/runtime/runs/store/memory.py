@@ -68,6 +68,35 @@ class MemoryRunStore(RunStore):
             return True
         return False
 
+    async def mark_orphaned(self, run_id, *, error, status="error", updated_before):
+        """Atomically converge an inflight row whose heartbeat is stale."""
+        run = self._runs.get(run_id)
+        if run is None or run.get("status") not in ("pending", "running"):
+            return False
+
+        try:
+            cutoff = datetime.fromisoformat(updated_before) if isinstance(updated_before, str) else updated_before
+        except ValueError:
+            return False
+
+        raw_updated_at = run.get("updated_at")
+        if raw_updated_at:
+            try:
+                updated_at = datetime.fromisoformat(raw_updated_at)
+            except ValueError:
+                return False
+            if updated_at.tzinfo is None and cutoff.tzinfo is not None:
+                updated_at = updated_at.replace(tzinfo=cutoff.tzinfo)
+            elif updated_at.tzinfo is not None and cutoff.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=None)
+            if updated_at > cutoff:
+                return False
+
+        run["status"] = status
+        run["error"] = error
+        run["updated_at"] = datetime.now(UTC).isoformat()
+        return True
+
     async def update_model_name(self, run_id, model_name):
         if run_id in self._runs:
             self._runs[run_id]["model_name"] = model_name

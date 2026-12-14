@@ -1,10 +1,30 @@
-import { describe, expect, test } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 
+import { createEmptyLocalDraft } from "@/components/workspace/skills/ai-create/skill-local-draft";
 import {
+  clearArtifactContentCache,
   collectThreadOutputSandboxPaths,
+  createImportScheduler,
+  createRequestGate,
+  importThreadOutputsIntoDraft,
+  isImportableSandboxPath,
   sandboxPathToWorkspacePath,
   scrubPollutedMountPathsFromDraft,
 } from "@/components/workspace/skills/ai-create/skill-thread-import";
+import { loadArtifactContent } from "@/core/artifacts/loader";
+import { fetchSandboxFiles } from "@/core/sandbox/api";
+
+vi.mock("@/core/artifacts/loader", () => ({
+  loadArtifactContent: vi.fn(),
+}));
+vi.mock("@/core/sandbox/api", () => ({
+  fetchSandboxFiles: vi.fn(),
+}));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  clearArtifactContentCache();
+});
 
 describe("sandboxPathToWorkspacePath", () => {
   test("maps user-data workspace and outputs into skills/", () => {
@@ -119,5 +139,134 @@ describe("collectThreadOutputSandboxPaths", () => {
       ]),
     );
     expect(paths.some((path) => path.includes("/mnt/skills"))).toBe(false);
+  });
+
+  test("excludes vendored and tooling directories", () => {
+    const paths = collectThreadOutputSandboxPaths({
+      messages: [],
+      artifacts: [],
+      sandboxFiles: [
+        {
+          path: "/mnt/user-data/workspace/project/_vendor/openpyxl/a.py",
+          name: "a.py",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+        {
+          path: "/mnt/user-data/workspace/project/node_modules/pkg/index.js",
+          name: "index.js",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+        {
+          path: "/mnt/user-data/workspace/project/.git/config",
+          name: "config",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+        {
+          path: "/mnt/user-data/workspace/project/main.py",
+          name: "main.py",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+      ],
+    });
+
+    expect(paths).toEqual(["/mnt/user-data/workspace/project/main.py"]);
+    expect(
+      isImportableSandboxPath(
+        "/mnt/user-data/workspace/project/_vendor/openpyxl/a.py",
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("importThreadOutputsIntoDraft", () => {
+  test("reuses cached content for unchanged sandbox versions", async () => {
+    vi.mocked(fetchSandboxFiles).mockResolvedValue({
+      files: [
+        {
+          path: "/mnt/user-data/workspace/main.py",
+          name: "main.py",
+          size: 8,
+          modified_at: 100,
+          source: "workspace",
+        },
+      ],
+      count: 1,
+    });
+    vi.mocked(loadArtifactContent).mockResolvedValue({
+      content: "print(1)",
+      url: "http://localhost/artifacts/main.py",
+    });
+
+    const base = {
+      threadId: "thread-1",
+      messages: [],
+      artifacts: [],
+      binaries: [],
+      options: { replaceExisting: true },
+    };
+
+    await importThreadOutputsIntoDraft({
+      ...base,
+      draft: createEmptyLocalDraft(),
+    });
+    await importThreadOutputsIntoDraft({
+      ...base,
+      draft: createEmptyLocalDraft(),
+    });
+
+    expect(loadArtifactContent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("createImportScheduler", () => {
+  test("coalesces concurrent triggers into a single extra pass", async () => {
+    let runs = 0;
+    let releaseFirstPass!: () => void;
+    const firstPass = new Promise<void>((resolve) => {
+      releaseFirstPass = resolve;
+    });
+    const scheduler = createImportScheduler(async () => {
+      runs += 1;
+      if (runs === 1) await firstPass;
+      return [];
+    });
+
+    const first = scheduler({ replaceExisting: true });
+    const second = scheduler();
+    const third = scheduler({ replaceExisting: false });
+
+    expect(runs).toBe(1);
+    releaseFirstPass();
+    await Promise.all([first, second, third]);
+    expect(runs).toBe(2);
+  });
+});
+
+describe("createRequestGate", () => {
+  test("caps concurrent requests", async () => {
+    const gate = createRequestGate({ maxConcurrency: 2 });
+    let active = 0;
+    let peak = 0;
+
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        gate.run(async () => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          active -= 1;
+        }),
+      ),
+    );
+
+    expect(peak).toBe(2);
   });
 });

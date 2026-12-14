@@ -96,7 +96,11 @@ import {
   type SkillLocalDraft,
 } from "./skill-local-draft";
 import { SkillQuickActions } from "./skill-quick-actions";
-import { importThreadOutputsIntoDraft } from "./skill-thread-import";
+import {
+  createImportScheduler,
+  importThreadOutputsIntoDraft,
+  type ImportSchedulerOptions,
+} from "./skill-thread-import";
 import {
   extractSkillManageName,
   extractSkillManageServerPath,
@@ -105,6 +109,10 @@ import {
 
 const TEXT_FILE_PATTERN =
   /\.(md|txt|json|ya?ml|sh|py|ts|js|css|html|csv|xml)$/i;
+
+// Streaming updates arrive per message/tool event. Coalesce them so a burst
+// triggers one sandbox import instead of one per state change.
+const THREAD_OUTPUT_SYNC_DEBOUNCE_MS = 700;
 
 function isTextUploadPath(path: string, file: File) {
   return (
@@ -180,9 +188,21 @@ export function SkillAiCreateWorkspace({
   const threadRef = useRef<BaseStream<AgentThreadState> | null>(null);
   const isWorkspaceHydratedRef = useRef(isWorkspaceHydrated);
   const isNewThreadRef = useRef(isNewThread);
-  const runThreadFileImportRef = useRef<
-    (options?: { replaceExisting?: boolean }) => Promise<string[]>
+  const runImportPassRef = useRef<
+    (options: ImportSchedulerOptions) => Promise<string[]>
   >(async () => []);
+  const importSchedulerRef = useRef<
+    ((options?: ImportSchedulerOptions) => Promise<string[]>) | null
+  >(null);
+  importSchedulerRef.current ??= createImportScheduler((options) =>
+    runImportPassRef.current(options),
+  );
+  const importScheduler = importSchedulerRef.current;
+  const runThreadFileImportRef = useRef<
+    (options?: ImportSchedulerOptions) => Promise<string[]>
+  >(async () => []);
+  const processedToolEndIdsRef = useRef(new Set<string>());
+  const toolEndImportTimerRef = useRef<number | null>(null);
   const [settings] = useThreadSettings(threadId);
 
   isWorkspaceHydratedRef.current = isWorkspaceHydrated;
@@ -195,6 +215,15 @@ export function SkillAiCreateWorkspace({
   useEffect(() => {
     activeSkillNameRef.current = activeSkillName;
   }, [activeSkillName]);
+
+  useEffect(
+    () => () => {
+      if (toolEndImportTimerRef.current !== null) {
+        window.clearTimeout(toolEndImportTimerRef.current);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!isWorkspaceHydrated) return;
@@ -378,12 +407,29 @@ export function SkillAiCreateWorkspace({
       );
     },
     onToolEnd: (event) => {
+      // SSE replays reuse the same LangChain run id; skip already-handled ones.
+      if (event.id) {
+        if (processedToolEndIdsRef.current.has(event.id)) return;
+        processedToolEndIdsRef.current.add(event.id);
+        if (processedToolEndIdsRef.current.size > 5000) {
+          processedToolEndIdsRef.current.clear();
+          processedToolEndIdsRef.current.add(event.id);
+        }
+      }
+
       if (
         event.name === "write_file" ||
         event.name === "present_files" ||
         event.name === "str_replace"
       ) {
-        void runThreadFileImportRef.current({ replaceExisting: true });
+        // Coalesce bursts of tool events into one trailing import.
+        if (toolEndImportTimerRef.current !== null) {
+          window.clearTimeout(toolEndImportTimerRef.current);
+        }
+        toolEndImportTimerRef.current = window.setTimeout(() => {
+          toolEndImportTimerRef.current = null;
+          void runThreadFileImportRef.current({ replaceExisting: true });
+        }, THREAD_OUTPUT_SYNC_DEBOUNCE_MS);
       }
 
       if (event.name !== "skill_manage") return;
@@ -424,6 +470,10 @@ export function SkillAiCreateWorkspace({
       })();
     },
     onFinish: () => {
+      if (toolEndImportTimerRef.current !== null) {
+        window.clearTimeout(toolEndImportTimerRef.current);
+        toolEndImportTimerRef.current = null;
+      }
       void runThreadFileImportRef.current({ replaceExisting: true });
       const skillName = activeSkillNameRef.current;
       if (!skillName) return;
@@ -437,8 +487,8 @@ export function SkillAiCreateWorkspace({
 
   threadRef.current = thread;
 
-  const runThreadFileImport = useCallback(
-    async (options: { replaceExisting?: boolean } = {}) => {
+  const runImportPass = useCallback(
+    async (options: ImportSchedulerOptions = {}) => {
       const currentThread = threadRef.current;
       if (
         !isWorkspaceHydratedRef.current ||
@@ -495,18 +545,25 @@ export function SkillAiCreateWorkspace({
     [threadId],
   );
 
-  runThreadFileImportRef.current = runThreadFileImport;
+  runImportPassRef.current = runImportPass;
+  runThreadFileImportRef.current = importScheduler;
 
+  const lastMessageId = thread.messages.at(-1)?.id ?? "";
   const threadSyncKey = useMemo(
-    () =>
-      `${thread.messages.length}:${(thread.values?.artifacts ?? []).join("\u0000")}`,
-    [thread.messages.length, thread.values?.artifacts],
+    () => `${lastMessageId}:${(thread.values?.artifacts ?? []).join("\u0000")}`,
+    [lastMessageId, thread.values?.artifacts],
   );
 
   useEffect(() => {
     if (!isWorkspaceHydrated || isNewThread) return;
-    void runThreadFileImport();
-  }, [isNewThread, isWorkspaceHydrated, runThreadFileImport, threadSyncKey]);
+    // Trailing debounce: keep resetting while messages/artifacts stream in.
+    // The onFinish handler above still runs an immediate final sync, so the
+    // last artifacts are imported even if this timer never gets to fire.
+    const timer = window.setTimeout(() => {
+      void importScheduler();
+    }, THREAD_OUTPUT_SYNC_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [importScheduler, isNewThread, isWorkspaceHydrated, threadSyncKey]);
 
   const openFile = useCallback(
     (path: string, contentOverride?: string) => {
@@ -640,7 +697,7 @@ export function SkillAiCreateWorkspace({
 
       setIsRefreshingFiles(true);
       try {
-        await runThreadFileImport({ replaceExisting });
+        await importScheduler({ replaceExisting });
 
         if (!activeSkillName) {
           for (const tab of openTabs) {
@@ -701,7 +758,7 @@ export function SkillAiCreateWorkspace({
       importServerSkillIntoDraft,
       localDraft,
       openTabs,
-      runThreadFileImport,
+      importScheduler,
     ],
   );
 

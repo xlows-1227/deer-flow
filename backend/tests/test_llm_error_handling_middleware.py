@@ -367,6 +367,77 @@ def test_classify_error_remote_protocol_error_is_retriable() -> None:
     assert reason == "transient"
 
 
+# ---------- Empty stream (no generations) is retriable ----------
+
+
+def test_classify_error_empty_stream_is_retriable() -> None:
+    middleware = _build_middleware()
+    exc = ValueError("No generations found in stream.")
+    retriable, reason = middleware._classify_error(exc)
+    assert retriable is True
+    assert reason == "transient"
+
+
+def test_classify_error_empty_stream_match_is_case_insensitive() -> None:
+    middleware = _build_middleware()
+    exc = RuntimeError("Codex API STREAM ENDED WITHOUT response.completed event")
+    retriable, reason = middleware._classify_error(exc)
+    assert retriable is True
+    assert reason == "transient"
+
+
+def test_classify_error_quota_stays_non_retriable() -> None:
+    """Regression: quota must never be retried."""
+    middleware = _build_middleware()
+    exc = FakeError("insufficient_quota: account balance is empty", status_code=429)
+    retriable, reason = middleware._classify_error(exc)
+    assert retriable is False
+    assert reason == "quota"
+
+
+def test_classify_error_generic_stays_non_retriable() -> None:
+    """Regression: ordinary unknown errors must still not be retried."""
+    middleware = _build_middleware()
+    exc = ValueError("Unexpected value in response payload")
+    retriable, reason = middleware._classify_error(exc)
+    assert retriable is False
+    assert reason == "generic"
+
+
+def test_classify_error_existing_transient_branch_unchanged() -> None:
+    """Regression: pre-existing transient classifiers keep their behavior."""
+    middleware = _build_middleware()
+    assert middleware._classify_error(FakeError("Server Error", status_code=503)) == (
+        True,
+        "transient",
+    )
+    assert middleware._classify_error(_ReadError("Connection dropped mid-stream")) == (
+        True,
+        "transient",
+    )
+
+
+def test_sync_empty_stream_triggers_retry_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The empty-stream error goes through retry_max_attempts, not one-shot failure."""
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    attempts = 0
+    waits: list[float] = []
+    monkeypatch.setattr("time.sleep", lambda d: waits.append(d))
+
+    def handler(_request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise ValueError("No generations found in stream.")
+
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        middleware.wrap_model_call(SimpleNamespace(), handler)
+
+    assert exc_info.value.public_message == LLM_BUSY_ERROR_TEXT
+    assert exc_info.value.reason == "transient"
+    assert attempts == 4  # initial attempt + 3 retries
+    assert len(waits) == 3
+
+
 def test_sync_read_error_triggers_retry_loop(monkeypatch: pytest.MonkeyPatch) -> None:
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
     attempts = 0

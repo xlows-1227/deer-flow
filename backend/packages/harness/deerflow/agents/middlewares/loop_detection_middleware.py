@@ -187,11 +187,11 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         max_tracked_threads: Maximum number of threads to track before
             evicting the least recently used. Default: 100.
         tool_freq_warn: Number of calls to the same tool *type* (regardless
-            of arguments) before injecting a frequency warning. Catches
-            cross-file read loops that hash-based detection misses.
-            Default: 30.
-        tool_freq_hard_limit: Number of calls to the same tool type before
-            forcing a stop. Default: 50.
+            of arguments) within the current run before injecting a
+            frequency warning. Catches cross-file read loops that
+            hash-based detection misses. Default: 30.
+        tool_freq_hard_limit: Number of calls to the same tool type within
+            the current run before forcing a stop. Default: 50.
         tool_freq_overrides: Per-tool overrides for frequency thresholds,
             keyed by tool name. Each value is a ``(warn, hard_limit)`` tuple
             that replaces ``tool_freq_warn`` / ``tool_freq_hard_limit`` for
@@ -223,14 +223,20 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._lock = threading.Lock()
         self._history: OrderedDict[str, list[str]] = OrderedDict()
         self._warned: dict[str, set[str]] = defaultdict(set)
-        self._tool_freq: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-        self._tool_freq_warned: dict[str, set[str]] = defaultdict(set)
+        # Per-tool-type counts are scoped to (thread_id, run_id): the cached
+        # agent graph reuses this middleware instance across runs, so a
+        # thread-only key would let earlier runs push a fresh run over the
+        # limit. OrderedDict is used as a cheap LRU for abnormal runs that
+        # never reach ``after_agent``.
+        self._tool_freq: OrderedDict[tuple[str, str], dict[str, int]] = OrderedDict()
+        self._tool_freq_warned: OrderedDict[tuple[str, str], set[str]] = OrderedDict()
         # Per-thread/run queue of warnings to inject at the next model call.
         # Populated by ``after_model`` (detection) and drained by
         # ``wrap_model_call`` (injection); see module docstring.
         self._pending_warnings: dict[tuple[str, str], list[str]] = defaultdict(list)
         self._pending_warning_touch_order: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._max_pending_warning_keys = max(1, self.max_tracked_threads * 2)
+        self._max_tool_freq_keys = max(1, self.max_tracked_threads * 2)
 
     @classmethod
     def from_config(cls, config: LoopDetectionConfig) -> LoopDetectionMiddleware:
@@ -271,12 +277,33 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         while len(self._history) > self.max_tracked_threads:
             evicted_id, _ = self._history.popitem(last=False)
             self._warned.pop(evicted_id, None)
-            self._tool_freq.pop(evicted_id, None)
-            self._tool_freq_warned.pop(evicted_id, None)
+            for key in [k for k in self._tool_freq if k[0] == evicted_id]:
+                self._drop_tool_freq_key_locked(key)
             for key in list(self._pending_warnings):
                 if key[0] == evicted_id:
                     self._drop_pending_warning_key_locked(key)
             logger.debug("Evicted loop tracking for thread %s (LRU)", evicted_id)
+
+    def _drop_tool_freq_key_locked(self, key: tuple[str, str]) -> None:
+        """Drop per-run tool frequency bookkeeping for one thread/run key.
+
+        Must be called while holding self._lock.
+        """
+        self._tool_freq.pop(key, None)
+        self._tool_freq_warned.pop(key, None)
+
+    def _prune_tool_freq_state_locked(self, protected_key: tuple[str, str]) -> None:
+        """Cap run-scoped frequency state for runs that never reach after_agent.
+
+        Must be called while holding self._lock.
+        """
+        overflow = len(self._tool_freq) - self._max_tool_freq_keys
+        if overflow <= 0:
+            return
+
+        candidates = [key for key in self._tool_freq if key != protected_key]
+        for key in candidates[:overflow]:
+            self._drop_tool_freq_key_locked(key)
 
     def _drop_pending_warning_key_locked(self, key: tuple[str, str]) -> None:
         """Drop all pending-warning bookkeeping for one thread/run key.
@@ -344,6 +371,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, False
 
         thread_id = self._get_thread_id(runtime)
+        run_id = self._get_run_id(runtime)
         call_hash = _hash_tool_calls(tool_calls)
 
         with self._lock:
@@ -371,9 +399,14 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # --- Layer 1: hash-based (identical call sets) ---
             if count >= self.hard_limit:
                 logger.error(
-                    "Loop hard limit reached — forcing stop",
+                    "Loop hard limit reached — forcing stop (thread_id=%s run_id=%s count=%s tools=%s)",
+                    thread_id,
+                    run_id,
+                    count,
+                    tool_names,
                     extra={
                         "thread_id": thread_id,
+                        "run_id": run_id,
                         "call_hash": call_hash,
                         "count": count,
                         "tools": tool_names,
@@ -389,6 +422,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         "Repetitive tool calls detected — injecting warning",
                         extra={
                             "thread_id": thread_id,
+                            "run_id": run_id,
                             "call_hash": call_hash,
                             "count": count,
                             "tools": tool_names,
@@ -396,13 +430,25 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     )
                     return _WARNING_MSG, False
 
-            # --- Layer 2: per-tool-type frequency ---
-            freq = self._tool_freq[thread_id]
+            # --- Layer 2: per-tool-type frequency (scoped to this run) ---
+            freq_key = (thread_id, run_id)
+            freq = self._tool_freq.get(freq_key)
+            if freq is None:
+                freq = {}
+                self._tool_freq[freq_key] = freq
+            warned_freq_tools = self._tool_freq_warned.get(freq_key)
+            if warned_freq_tools is None:
+                warned_freq_tools = set()
+                self._tool_freq_warned[freq_key] = warned_freq_tools
+            self._tool_freq.move_to_end(freq_key)
+            self._tool_freq_warned.move_to_end(freq_key)
+            self._prune_tool_freq_state_locked(protected_key=freq_key)
+
             for tc in tool_calls:
                 name = tc.get("name", "")
                 if not name:
                     continue
-                freq[name] += 1
+                freq[name] = freq.get(name, 0) + 1
                 tc_count = freq[name]
 
                 if name in self._tool_freq_overrides:
@@ -412,9 +458,14 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
                 if tc_count >= eff_hard:
                     logger.error(
-                        "Tool frequency hard limit reached — forcing stop",
+                        "Tool frequency hard limit reached — forcing stop (thread_id=%s run_id=%s tool_name=%s count=%s)",
+                        thread_id,
+                        run_id,
+                        name,
+                        tc_count,
                         extra={
                             "thread_id": thread_id,
+                            "run_id": run_id,
                             "tool_name": name,
                             "count": tc_count,
                         },
@@ -422,13 +473,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     return _TOOL_FREQ_HARD_STOP_MSG.format(tool_name=name, count=tc_count), True
 
                 if tc_count >= eff_warn:
-                    warned = self._tool_freq_warned[thread_id]
-                    if name not in warned:
-                        warned.add(name)
+                    if name not in warned_freq_tools:
+                        warned_freq_tools.add(name)
                         logger.warning(
                             "Tool frequency warning — too many calls to same tool type",
                             extra={
                                 "thread_id": thread_id,
+                                "run_id": run_id,
                                 "tool_name": name,
                                 "count": tc_count,
                             },
@@ -515,6 +566,18 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         with self._lock:
             self._drop_pending_warning_key_locked(pending_key)
 
+    def _reset_current_run_tool_freq(self, runtime: Runtime) -> None:
+        """Start the current run with a fresh per-tool frequency counter.
+
+        Counters are keyed by ``(thread_id, run_id)`` already, but clearing the
+        current key at run boundaries also covers run-id reuse, graph-cache
+        hits after a resumed run, and abnormal exits that skip ``after_agent``
+        for other runs.
+        """
+        freq_key = self._pending_key(runtime)
+        with self._lock:
+            self._drop_tool_freq_key_locked(freq_key)
+
     @staticmethod
     def _format_warning_message(warnings: list[str]) -> str:
         """Merge pending warnings into one prompt message."""
@@ -524,11 +587,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
     @override
     def before_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
         self._clear_other_run_pending_warnings(runtime)
+        self._reset_current_run_tool_freq(runtime)
         return None
 
     @override
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
         self._clear_other_run_pending_warnings(runtime)
+        self._reset_current_run_tool_freq(runtime)
         return None
 
     @override
@@ -542,11 +607,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
     @override
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
         self._clear_current_run_pending_warnings(runtime)
+        self._reset_current_run_tool_freq(runtime)
         return None
 
     @override
     async def aafter_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
         self._clear_current_run_pending_warnings(runtime)
+        self._reset_current_run_tool_freq(runtime)
         return None
 
     def _drain_pending_warnings(self, runtime: Runtime) -> list[str]:
@@ -598,8 +665,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             if thread_id:
                 self._history.pop(thread_id, None)
                 self._warned.pop(thread_id, None)
-                self._tool_freq.pop(thread_id, None)
-                self._tool_freq_warned.pop(thread_id, None)
+                for key in [k for k in self._tool_freq if k[0] == thread_id]:
+                    self._drop_tool_freq_key_locked(key)
                 for key in list(self._pending_warnings):
                     if key[0] == thread_id:
                         self._drop_pending_warning_key_locked(key)

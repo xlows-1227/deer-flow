@@ -7,7 +7,7 @@ import {
 } from "@/core/artifacts/preview";
 import { urlOfArtifact } from "@/core/artifacts/utils";
 import { extractPresentFilesFromMessage } from "@/core/messages/utils";
-import { listSandboxFiles, type SandboxFileInfo } from "@/core/sandbox/api";
+import { fetchSandboxFiles, type SandboxFileInfo } from "@/core/sandbox/api";
 import { getFileName } from "@/core/utils/files";
 
 import {
@@ -27,6 +27,13 @@ const IMPORT_SOURCE_PREFIXES = ["outputs/", "workspace/"] as const;
 /** Virtual mounts that must never enter the skill editor draft tree. */
 const REJECTED_MOUNT_PREFIXES = ["mnt/skills/", "mnt/acp-workspace/"] as const;
 
+/** Third-party/vendored trees that must never enter the skill editor draft. */
+const EXCLUDED_IMPORT_SEGMENTS = new Set([
+  "_vendor",
+  "node_modules",
+  ".git",
+]);
+
 function isRejectedSandboxMountPath(path: string) {
   const normalized = path.replace(/\\/g, "/").replace(/^\/+/, "");
   return REJECTED_MOUNT_PREFIXES.some(
@@ -35,7 +42,16 @@ function isRejectedSandboxMountPath(path: string) {
   );
 }
 
+export function isExcludedImportPath(path: string) {
+  return path
+    .replace(/\\/g, "/")
+    .toLowerCase()
+    .split("/")
+    .some((segment) => EXCLUDED_IMPORT_SEGMENTS.has(segment));
+}
+
 export function isImportableSandboxPath(sandboxPath: string) {
+  if (isExcludedImportPath(sandboxPath)) return false;
   return sandboxPathToWorkspacePath(sandboxPath) !== "";
 }
 
@@ -117,6 +133,159 @@ function shouldImportSandboxFile(file: SandboxFileInfo) {
 function normalizeSandboxPath(path: string) {
   const normalized = path.replace(/\\/g, "/");
   return normalized.startsWith("/") ? normalized : `/${normalized}`;
+}
+
+const ARTIFACT_CONTENT_CACHE_LIMIT = 500;
+const artifactContentCache = new Map<string, string>();
+
+/** Test helper: drop all cached artifact bodies. */
+export function clearArtifactContentCache() {
+  artifactContentCache.clear();
+}
+
+function artifactContentCacheKey(
+  threadId: string,
+  sandboxPath: string,
+  version?: number,
+) {
+  return `${threadId}|${normalizeSandboxPath(sandboxPath)}|${version ?? ""}`;
+}
+
+function cacheArtifactContent(key: string, content: string) {
+  if (
+    !artifactContentCache.has(key) &&
+    artifactContentCache.size >= ARTIFACT_CONTENT_CACHE_LIMIT
+  ) {
+    const oldest = artifactContentCache.keys().next().value;
+    if (oldest !== undefined) artifactContentCache.delete(oldest);
+  }
+  artifactContentCache.set(key, content);
+}
+
+export type ImportSchedulerOptions = { replaceExisting?: boolean };
+
+export type ImportScheduler<T> = (
+  options?: ImportSchedulerOptions,
+) => Promise<T>;
+
+/**
+ * Coalesce concurrent import triggers: while one pass is running, further
+ * triggers only mark that one more pass is needed. The extra pass runs once
+ * after the current one finishes, so bursts cannot fan out into parallel
+ * full-tree scans.
+ */
+export function createImportScheduler<T>(
+  run: (options: ImportSchedulerOptions) => Promise<T>,
+): ImportScheduler<T> {
+  let inFlight: Promise<T> | null = null;
+  let pending: ImportSchedulerOptions | null = null;
+
+  return (options = {}) => {
+    pending = {
+      replaceExisting:
+        pending?.replaceExisting === true || options.replaceExisting === true,
+    };
+    if (inFlight) return inFlight;
+
+    const promise = (async () => {
+      let result!: T;
+      while (pending) {
+        const current = pending;
+        pending = null;
+        result = await run(current);
+      }
+      return result;
+    })().finally(() => {
+      inFlight = null;
+    });
+    inFlight = promise;
+    return promise;
+  };
+}
+
+export type RequestGate = {
+  run<T>(task: () => Promise<T>): Promise<T>;
+};
+
+/**
+ * Bounds artifact traffic even if several callers overlap: at most
+ * `maxConcurrency` requests in flight and at most one start per
+ * `minIntervalMs` (5 req/s at the default 200ms below).
+ */
+export function createRequestGate({
+  maxConcurrency,
+  minIntervalMs = 0,
+}: {
+  maxConcurrency: number;
+  minIntervalMs?: number;
+}): RequestGate {
+  let active = 0;
+  let nextStartAt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const queue: Array<() => void> = [];
+
+  const pump = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    while (queue.length > 0 && active < maxConcurrency) {
+      const wait = nextStartAt - Date.now();
+      if (wait > 0) {
+        timer = setTimeout(pump, wait);
+        return;
+      }
+      const start = queue.shift();
+      if (!start) return;
+      nextStartAt = Date.now() + minIntervalMs;
+      active += 1;
+      start();
+    }
+  };
+
+  return {
+    run(task) {
+      return new Promise((resolve, reject) => {
+        queue.push(() => {
+          void Promise.resolve()
+            .then(task)
+            .then(resolve, reject)
+            .finally(() => {
+              active -= 1;
+              pump();
+            });
+        });
+        pump();
+      });
+    },
+  };
+}
+
+const ARTIFACT_REQUEST_GATE = createRequestGate({
+  maxConcurrency: 3,
+  minIntervalMs: 200,
+});
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const item = items[index];
+        if (item === undefined) continue;
+        results[index] = await mapper(item);
+      }
+    }),
+  );
+  return results;
 }
 
 function parseSandboxPathFromWriteArtifact(artifact: string): string | null {
@@ -208,18 +377,20 @@ async function fetchArtifactBinaryFile(
   workspacePath: string,
 ): Promise<SkillLocalBinaryFile | null> {
   try {
-    const response = await fetch(
-      urlOfArtifact({ filepath: sandboxPath, threadId, download: true }),
-    );
-    if (!response.ok) return null;
-    const blob = await response.blob();
-    const name = getFileName(workspacePath) || getFileName(sandboxPath);
-    return {
-      path: workspacePath,
-      file: new File([blob], name, {
-        type: blob.type || "application/octet-stream",
-      }),
-    };
+    return await ARTIFACT_REQUEST_GATE.run(async () => {
+      const response = await fetch(
+        urlOfArtifact({ filepath: sandboxPath, threadId, download: true }),
+      );
+      if (!response.ok) return null;
+      const blob = await response.blob();
+      const name = getFileName(workspacePath) || getFileName(sandboxPath);
+      return {
+        path: workspacePath,
+        file: new File([blob], name, {
+          type: blob.type || "application/octet-stream",
+        }),
+      };
+    });
   } catch {
     return null;
   }
@@ -230,11 +401,13 @@ async function resolveTextContent({
   threadId,
   messages,
   artifacts,
+  version,
 }: {
   sandboxPath: string;
   threadId: string;
   messages: Message[];
   artifacts: string[];
+  version?: number;
 }): Promise<string | null> {
   for (const artifact of artifacts) {
     if (!isWriteFileArtifact(artifact)) continue;
@@ -249,11 +422,18 @@ async function resolveTextContent({
     if (draft !== undefined) return draft;
   }
 
+  const cacheKey = artifactContentCacheKey(threadId, sandboxPath, version);
+  const cached = artifactContentCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   try {
-    const { content } = await loadArtifactContent({
-      filepath: sandboxPath,
-      threadId,
-    });
+    const { content } = await ARTIFACT_REQUEST_GATE.run(() =>
+      loadArtifactContent({
+        filepath: sandboxPath,
+        threadId,
+      }),
+    );
+    cacheArtifactContent(cacheKey, content);
     return content;
   } catch {
     return null;
@@ -282,7 +462,7 @@ export async function importThreadOutputsIntoDraft({
 }> {
   const replaceExisting = options.replaceExisting ?? false;
   const preservePaths = options.preservePaths ?? new Set<string>();
-  const sandboxResponse = await listSandboxFiles(threadId);
+  const sandboxResponse = await fetchSandboxFiles(threadId);
   const sandboxPaths = collectThreadOutputSandboxPaths({
     messages,
     artifacts,
@@ -300,6 +480,15 @@ export async function importThreadOutputsIntoDraft({
       .map((entry) => [entry.path, entry]),
   );
   const importedPaths: string[] = [];
+  const sandboxVersions = new Map<string, number>();
+  for (const file of sandboxResponse.files) {
+    sandboxVersions.set(normalizeSandboxPath(file.path), file.modified_at);
+  }
+  const textTasks: Array<{
+    sandboxPath: string;
+    workspacePath: string;
+    version?: number;
+  }> = [];
 
   for (const sandboxPath of sandboxPaths) {
     if (!isImportableSandboxPath(sandboxPath)) continue;
@@ -324,16 +513,30 @@ export async function importThreadOutputsIntoDraft({
     if (!isTextArtifactPath(sandboxPath)) continue;
     if (!replaceExisting && workspacePath in nextDraft.files) continue;
 
-    const content = await resolveTextContent({
+    textTasks.push({
       sandboxPath,
+      workspacePath,
+      version: sandboxVersions.get(normalizeSandboxPath(sandboxPath)),
+    });
+  }
+
+  const textResults = await mapWithConcurrency(textTasks, 3, async (task) => ({
+    ...task,
+    content: await resolveTextContent({
+      sandboxPath: task.sandboxPath,
       threadId,
       messages,
       artifacts,
-    });
-    if (content === null) continue;
+      version: task.version,
+    }),
+  }));
 
-    nextDraft = addLocalFile(nextDraft, workspacePath, content);
-    importedPaths.push(workspacePath);
+  for (const result of textResults) {
+    if (result.content === null) continue;
+    // A cached pass re-reads the same body; skip no-op state updates.
+    if (nextDraft.files[result.workspacePath] === result.content) continue;
+    nextDraft = addLocalFile(nextDraft, result.workspacePath, result.content);
+    importedPaths.push(result.workspacePath);
   }
 
   return {

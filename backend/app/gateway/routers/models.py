@@ -16,6 +16,10 @@ class ModelResponse(BaseModel):
     description: str | None = Field(None, description="Model description")
     supports_thinking: bool = Field(default=False, description="Whether model supports thinking mode")
     supports_reasoning_effort: bool = Field(default=False, description="Whether model supports reasoning effort")
+    sends_thinking_params: bool = Field(
+        default=False,
+        description="Whether thinking parameters will actually be sent for this model",
+    )
 
 
 class TokenUsageResponse(BaseModel):
@@ -81,6 +85,10 @@ async def list_models(config: AppConfig = Depends(get_config)) -> ModelsListResp
             description=model.description,
             supports_thinking=model.supports_thinking,
             supports_reasoning_effort=model.supports_reasoning_effort,
+            sends_thinking_params=bool(
+                model.supports_thinking
+                and (model.when_thinking_enabled is not None or model.thinking is not None)
+            ),
         )
         for model in config.models
     ]
@@ -129,4 +137,8 @@ async def get_model(model_name: str, config: AppConfig = Depends(get_config)) ->
         description=model.description,
         supports_thinking=model.supports_thinking,
         supports_reasoning_effort=model.supports_reasoning_effort,
+        sends_thinking_params=bool(
+            model.supports_thinking
+            and (model.when_thinking_enabled is not None or model.thinking is not None)
+        ),
     )

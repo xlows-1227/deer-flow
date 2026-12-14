@@ -6,6 +6,7 @@ export interface Model {
   description?: string | null;
   supports_thinking?: boolean;
   supports_reasoning_effort?: boolean;
+  sends_thinking_params?: boolean;
 }
 
 export interface TokenUsageSettings {

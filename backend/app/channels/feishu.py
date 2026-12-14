@@ -73,6 +73,8 @@ FEISHU_ATTACHMENT_BACKLOG_SCANNER_MAX_RETRY_SECONDS = 5.0
 FEISHU_ATTACHMENT_BACKLOG_SCANNER_READY_POLL_SECONDS = 0.05
 FEISHU_ATTACHMENT_BACKLOG_SCANNER_SHUTDOWN_SECONDS = 2.0
 FEISHU_ATTACHMENT_CURSOR_REPLACE_RETRY_SECONDS = 0.01
+# 用户打开与机器人的单聊时发送的一次性欢迎语；文案后续可能调整，统一在此维护。
+FEISHU_P2P_WELCOME_TEXT = "你好，我是这边的智能助手。查数据、整理表格、写材料、做分析都可以直接跟我说，把需求描述清楚就行。"
 
 _ACTIVE_ATTACHMENT_PRODUCERS: set[str] = set()
 _ACTIVE_ATTACHMENT_CLAIMS: set[str] = set()
@@ -1131,6 +1133,7 @@ class WebSocketSessionFactory(Protocol):
         encrypt_key: str,
         verification_token: str,
         card_action_handler: Callable[[Any], Any] | None = None,
+        p2p_chat_entered_handler: Callable[[Any], None] | None = None,
     ) -> FeishuWebSocketSession: ...
 
 
@@ -1418,6 +1421,64 @@ def _ack_noop_event(event: Any) -> None:
     )
 
 
+class FeishuP2pWelcomeStore:
+    """Durable per-chat marker for the one-time p2p welcome message.
+
+    A dedicated JSON file (guarded by an OS file lock) survives process
+    restarts and is shared by every binding of the same Feishu tenant, so a
+    chat never receives the welcome twice. It is deliberately separate from
+    conversation mappings, which are created on the first inbound message.
+    """
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self._path = Path(path) if path is not None else get_paths().base_dir / "channels" / "feishu_p2p_welcome.json"
+        self._lock = FileLock(f"{self._path}.lock")
+
+    def claim(self, chat_id: str) -> bool:
+        """Reserve the welcome slot; True only for the first caller."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            sent = self._read()
+            if chat_id in sent:
+                return False
+            sent.add(chat_id)
+            self._write(sent)
+            return True
+
+    def release(self, chat_id: str) -> None:
+        """Drop a reservation after a failed send so a later event may retry."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            sent = self._read()
+            if chat_id not in sent:
+                return
+            sent.discard(chat_id)
+            self._write(sent)
+
+    def is_sent(self, chat_id: str) -> bool:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            return chat_id in self._read()
+
+    def _read(self) -> set[str]:
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set()
+        except (OSError, json.JSONDecodeError):
+            logger.exception("[Feishu] failed to read p2p welcome store at %s", self._path)
+            return set()
+        if not isinstance(raw, list):
+            return set()
+        return {str(item).strip() for item in raw if str(item).strip()}
+
+    def _write(self, chat_ids: set[str]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._path.with_name(f"{self._path.name}.tmp")
+        tmp_path.write_text(json.dumps(sorted(chat_ids), ensure_ascii=False), encoding="utf-8")
+        tmp_path.replace(self._path)
+
+
 def _default_websocket_session_factory(
     *,
     app_id: str,
@@ -1427,6 +1488,7 @@ def _default_websocket_session_factory(
     encrypt_key: str,
     verification_token: str,
     card_action_handler: Callable[[Any], Any] | None = None,
+    p2p_chat_entered_handler: Callable[[Any], None] | None = None,
 ) -> FeishuWebSocketSession:
     import lark_oapi as lark
 
@@ -1438,6 +1500,9 @@ def _default_websocket_session_factory(
         # "processor not found" per frame.
         .register_p2_im_message_message_read_v1(_ack_noop_event)
         .register_p2_im_message_reaction_created_v1(_ack_noop_event)
+        # p2p chat access events drive the one-time welcome message; fall back
+        # to a no-op when the channel did not supply a handler.
+        .register_p2_im_chat_access_event_bot_p2p_chat_entered_v1(p2p_chat_entered_handler or _ack_noop_event)
     )
     if card_action_handler is not None:
         builder = builder.register_p2_card_action_trigger(card_action_handler)
@@ -1491,6 +1556,7 @@ class FeishuChannel(Channel):
         runtime_error_callback: RuntimeErrorCallback | None = None,
         runtime_health_callback: RuntimeHealthCallback | None = None,
         published_http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        welcome_store_path: str | Path | None = None,
     ) -> None:
         resolved_config = dict(config or {})
         if app_id is not None:
@@ -1521,6 +1587,7 @@ class FeishuChannel(Channel):
         self._runtime_error_callback = runtime_error_callback
         self._runtime_health_callback = runtime_health_callback
         self._published_http_client_factory = published_http_client_factory or self._new_published_http_client
+        self._welcome_store = FeishuP2pWelcomeStore(welcome_store_path)
         self._ws_session: FeishuWebSocketSession | None = None
         # 同一卡片的消息补丁必须串行且间隔发送：并发的 patch 可能在飞书
         # 侧乱序落库（旧内容覆盖新内容），过密则会触发接口频控。
@@ -1736,6 +1803,7 @@ class FeishuChannel(Channel):
                 encrypt_key=str(self.config.get("encrypt_key", "")),
                 verification_token=str(self.config.get("verification_token", "")),
                 card_action_handler=self._on_card_action,
+                p2p_chat_entered_handler=self._on_p2p_chat_entered,
             )
             self._ws_session = session
             session.run(on_ready=self._on_ws_ready, on_error=self._on_ws_error)
@@ -3532,6 +3600,29 @@ class FeishuChannel(Channel):
         response = await asyncio.to_thread(self._api_client.im.v1.message.create, request)
         self._check_api_response(response, "card create")
 
+    async def _create_text(self, chat_id: str, text: str) -> None:
+        """Create a plain-text message in the target chat."""
+        if not self._api_client or not self._CreateMessageRequest:
+            raise RuntimeError("Feishu API client is not initialized")
+
+        content = json.dumps({"text": text}, ensure_ascii=False)
+        request = self._CreateMessageRequest.builder().receive_id_type("chat_id").request_body(self._CreateMessageRequestBody.builder().receive_id(chat_id).msg_type("text").content(content).build()).build()
+        response = await asyncio.to_thread(self._api_client.im.v1.message.create, request)
+        self._check_api_response(response, f"text create (chat={chat_id})")
+
+    async def _send_p2p_welcome(self, chat_id: str) -> None:
+        """Send the one-time welcome message; never raise into the ack path."""
+        try:
+            await self._create_text(chat_id, FEISHU_P2P_WELCOME_TEXT)
+            logger.info("[Feishu] p2p welcome sent: chat_id=%s", chat_id)
+        except Exception:
+            logger.exception("[Feishu] failed to send p2p welcome: chat_id=%s", chat_id)
+            # Release the reservation so a later enter event can retry.
+            try:
+                await asyncio.to_thread(self._welcome_store.release, chat_id)
+            except Exception:
+                logger.exception("[Feishu] failed to release p2p welcome marker: chat_id=%s", chat_id)
+
     async def _update_card(self, message_id: str, text: str) -> None:
         """Patch an existing card message in place.
 
@@ -3954,6 +4045,33 @@ class FeishuChannel(Channel):
                 logger.warning("[Feishu] main loop not running, cannot publish inbound message")
         except Exception:
             logger.exception("[Feishu] error processing message")
+
+    def _on_p2p_chat_entered(self, event: Any) -> None:
+        """Send a first-time welcome when a user opens the bot's p2p chat.
+
+        The frame must always be acked, so every failure is logged and
+        swallowed; sending happens on the main loop after the ack.
+        """
+        try:
+            if self._stop_requested:
+                return
+            event_data = getattr(event, "event", None)
+            chat_id = str(getattr(event_data, "chat_id", "") or "").strip()
+            if not chat_id:
+                logger.warning("[Feishu] p2p chat entered event missing chat_id")
+                return
+            if not self._welcome_store.claim(chat_id):
+                logger.info("[Feishu] p2p welcome already sent, chat_id=%s", chat_id)
+                return
+            main_loop = self._main_loop
+            if main_loop is None or not main_loop.is_running():
+                logger.warning("[Feishu] main loop not running, skip p2p welcome: chat_id=%s", chat_id)
+                self._welcome_store.release(chat_id)
+                return
+            future = asyncio.run_coroutine_threadsafe(self._send_p2p_welcome(chat_id), main_loop)
+            future.add_done_callback(lambda done, cid=chat_id: self._log_future_error(done, "p2p_welcome", cid))
+        except Exception:
+            logger.exception("[Feishu] error processing p2p chat entered event")
 
     @staticmethod
     def _card_action_response(*, ok: bool, content: str) -> Any:

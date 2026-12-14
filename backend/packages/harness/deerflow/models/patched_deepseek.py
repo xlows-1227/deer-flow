@@ -17,6 +17,8 @@ from langchain_core.tools import BaseTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_deepseek import ChatDeepSeek
 
+from deerflow.utils.token_estimation import estimate_text_tokens
+
 
 class PatchedChatDeepSeek(ChatDeepSeek):
     """ChatDeepSeek with proper reasoning_content preservation.
@@ -71,7 +73,7 @@ class PatchedChatDeepSeek(ChatDeepSeek):
                 separators=(",", ":"),
             )
             envelope_tokens = (4 * len(messages)) + (8 * len(tools or ())) + 3
-            return int(self.get_num_tokens(canonical)) + envelope_tokens
+            return estimate_text_tokens(canonical) + envelope_tokens
 
     def _get_request_payload(
         self,

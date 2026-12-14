@@ -17,6 +17,7 @@ export interface CustomModel {
   supports_thinking: boolean;
   supports_reasoning_effort: boolean;
   thinking_protocol: ThinkingProtocol;
+  capability_warnings?: string[];
   has_api_key: boolean;
   api_key_last_four: string | null;
   created_at: string | null;

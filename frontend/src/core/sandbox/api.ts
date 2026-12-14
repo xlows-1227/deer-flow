@@ -25,6 +25,33 @@ async function readErrorDetail(
   return error.detail ?? fallback;
 }
 
+// In-flight requests per thread. Shared by the React Query hook and the
+// skill-import path so concurrent callers collapse into one HTTP request.
+// Entries are removed as soon as the request settles, so a later call always
+// sees fresh data (new files are not hidden behind a stale completed result).
+const inFlightSandboxFileRequests = new Map<
+  string,
+  Promise<SandboxFilesResponse>
+>();
+
+export function fetchSandboxFiles(
+  threadId: string,
+): Promise<SandboxFilesResponse> {
+  const existing = inFlightSandboxFileRequests.get(threadId);
+  if (existing) {
+    return existing;
+  }
+  const request = listSandboxFiles(threadId);
+  inFlightSandboxFileRequests.set(threadId, request);
+  const clear = () => {
+    if (inFlightSandboxFileRequests.get(threadId) === request) {
+      inFlightSandboxFileRequests.delete(threadId);
+    }
+  };
+  request.then(clear, clear);
+  return request;
+}
+
 export async function listSandboxFiles(
   threadId: string,
 ): Promise<SandboxFilesResponse> {

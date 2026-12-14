@@ -31,7 +31,21 @@ log_level: info
 # and shows usage metadata in the workspace UI when providers return it.
 token_usage:
   enabled: true
+  # 无真实分词器时的 CJK 感知估算系数。1.0 适配 Qwen/DeepSeek 类分词器；
+  # 对分词更激进的模型可调大（0.1~3.0），用于保守兜底。
+  heuristic_scale: 1.0
 
+# ============================================================================
+# Model Defaults (per-user custom models)
+# ============================================================================
+# Per-user custom models do not store max_tokens; these fallbacks are applied
+# when a user model row is materialised at runtime. Thinking models get the
+# larger budget because reasoning and answer share the same completion cap.
+model_defaults:
+  default_max_tokens: 8192
+  thinking_max_tokens: 16384
+  max_output_tokens: 32768
+               
 # ============================================================================
 # Published Agent Runtime Quotas
 # ============================================================================

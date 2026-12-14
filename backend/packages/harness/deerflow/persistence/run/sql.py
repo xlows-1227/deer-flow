@@ -11,7 +11,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import RunRow
@@ -163,6 +163,29 @@ class RunRepository(RunStore):
             values["error"] = error
         async with self._sf() as session:
             result = await session.execute(update(RunRow).where(RunRow.run_id == run_id).values(**values))
+            await session.commit()
+            return result.rowcount != 0
+
+    async def mark_orphaned(self, run_id, *, error, status="error", updated_before) -> bool:
+        """Atomically converge an inflight run owned by a dead process.
+
+        The ``status``/``updated_at`` predicates make this safe under
+        concurrent gateway startups: only the first conditional UPDATE matches
+        the row, and a heartbeat that lands between the candidate query and
+        this write also invalidates the update.
+        """
+        cutoff = updated_before if isinstance(updated_before, datetime) else datetime.fromisoformat(updated_before)
+        stmt = (
+            update(RunRow)
+            .where(
+                RunRow.run_id == run_id,
+                RunRow.status.in_(("pending", "running")),
+                or_(RunRow.updated_at.is_(None), RunRow.updated_at <= cutoff),
+            )
+            .values(status=status, error=error, updated_at=datetime.now(UTC))
+        )
+        async with self._sf() as session:
+            result = await session.execute(stmt)
             await session.commit()
             return result.rowcount != 0
 
