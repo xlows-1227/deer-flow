@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from deerflow.sandbox.exceptions import SandboxRuntimeError, SandboxUnavailableError
+
 
 @pytest.fixture()
 def sandbox():
@@ -390,3 +392,45 @@ class TestDeleteFile:
             sandbox.delete_file("/mnt/user-data/uploads/input.bin")
         with pytest.raises(PermissionError, match="must be under"):
             sandbox.delete_file("/etc/passwd")
+
+
+class TestConnectionFailureSemantics:
+    """A dead endpoint must never be rendered as command output or empty results."""
+
+    def test_execute_command_raises_unavailable_on_connection_refused(self, sandbox):
+        sandbox._client.shell.exec_command = MagicMock(side_effect=OSError(111, "Connection refused"))
+
+        with pytest.raises(SandboxUnavailableError) as exc_info:
+            sandbox.execute_command("echo hello")
+
+        assert exc_info.value.sandbox_id == "test-sandbox"
+        assert "Connection refused" in str(exc_info.value)
+
+    def test_execute_command_keeps_business_errors_as_output(self, sandbox):
+        sandbox._client.shell.exec_command = MagicMock(side_effect=ValueError("bad payload"))
+
+        assert sandbox.execute_command("echo hello") == "Error: bad payload"
+
+    def test_list_dir_raises_unavailable_on_connection_error(self, sandbox):
+        sandbox._client.shell.exec_command = MagicMock(side_effect=OSError(111, "Connection refused"))
+
+        with pytest.raises(SandboxUnavailableError):
+            sandbox.list_dir("/mnt/user-data/workspace")
+
+    def test_list_dir_no_longer_returns_empty_list_on_other_errors(self, sandbox):
+        sandbox._client.shell.exec_command = MagicMock(side_effect=ValueError("unexpected response shape"))
+
+        with pytest.raises(SandboxRuntimeError, match="Failed to list directory"):
+            sandbox.list_dir("/mnt/user-data/workspace")
+
+    def test_read_file_raises_unavailable_on_connection_error(self, sandbox):
+        sandbox._client.file.read_file = MagicMock(side_effect=OSError(104, "Connection reset by peer"))
+
+        with pytest.raises(SandboxUnavailableError):
+            sandbox.read_file("/mnt/user-data/workspace/report.md")
+
+    def test_write_file_raises_unavailable_on_connection_error(self, sandbox):
+        sandbox._client.file.write_file = MagicMock(side_effect=OSError(111, "Connection refused"))
+
+        with pytest.raises(SandboxUnavailableError):
+            sandbox.write_file("/mnt/user-data/outputs/report.docx", "body")

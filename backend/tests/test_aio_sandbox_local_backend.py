@@ -404,3 +404,56 @@ def test_create_uses_localhost_sandbox_url_on_bare_metal(monkeypatch):
     info = backend.create(thread_id="thread-1", sandbox_id="abc123")
 
     assert info.sandbox_url == "http://localhost:18080"
+
+
+def test_start_container_disables_inherited_healthcheck_and_applies_resource_limits(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+        memory_limit="3g",
+        cpu_limit="1.5",
+    )
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert "--no-healthcheck" in captured_cmd
+    assert captured_cmd[captured_cmd.index("--memory") + 1] == "3g"
+    assert captured_cmd[captured_cmd.index("--memory-swap") + 1] == "3g"
+    assert captured_cmd[captured_cmd.index("--cpus") + 1] == "1.5"
+
+
+def test_start_container_omits_resource_limits_when_disabled(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+        memory_limit="",
+        cpu_limit="",
+    )
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend)
+
+    assert "--no-healthcheck" in captured_cmd
+    assert "--memory" not in captured_cmd
+    assert "--cpus" not in captured_cmd
+
+
+def test_start_container_skips_docker_healthcheck_flag_for_apple_container(monkeypatch):
+    backend = LocalContainerBackend(
+        image="sandbox:latest",
+        base_port=8080,
+        container_prefix="sandbox",
+        config_mounts=[],
+        environment={},
+        memory_limit="3g",
+    )
+
+    captured_cmd = _capture_start_container_command(monkeypatch, backend, runtime="container")
+
+    assert "--no-healthcheck" not in captured_cmd
+    assert "--memory" not in captured_cmd

@@ -94,6 +94,16 @@ class SandboxProvider(ABC):
         """
         pass
 
+    def recover(self, sandbox_id: str) -> Sandbox | None:
+        """Invalidate a cached handle and rebuild it after an availability failure.
+
+        Providers that can rebuild sandboxes return the replacement handle.
+        The default implementation cannot recover and returns ``None`` so the
+        caller reports a structured "sandbox unavailable" error instead of
+        silently continuing.
+        """
+        return None
+
     def reset(self) -> None:
         """Clear cached state that survives provider instance replacement."""
         pass

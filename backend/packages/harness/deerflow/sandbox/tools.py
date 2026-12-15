@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import posixpath
 import re
 import shlex
@@ -14,6 +15,8 @@ from deerflow.sandbox.exceptions import (
     SandboxError,
     SandboxNotFoundError,
     SandboxRuntimeError,
+    SandboxUnavailableError,
+    is_sandbox_connection_error,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.sandbox import Sandbox
@@ -21,6 +24,8 @@ from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.tools.types import Runtime
+
+logger = logging.getLogger(__name__)
 
 _ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![:\w])(?<!:/)/(?:[^\s\"'`;&|<>()]+)")
 _FILE_URL_PATTERN = re.compile(r"\bfile://\S+", re.IGNORECASE)
@@ -1212,7 +1217,8 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
 
     Raises:
         SandboxRuntimeError: If runtime is not available or thread_id is missing.
-        SandboxNotFoundError: If sandbox acquisition fails.
+        SandboxNotFoundError: If the sandbox disappears after acquisition.
+        SandboxUnavailableError: If the sandbox cannot be acquired or rebuilt.
     """
     if runtime is None:
         raise SandboxRuntimeError("Tool runtime not available")
@@ -1240,7 +1246,15 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
         raise SandboxRuntimeError("Thread ID not available in runtime context")
 
     provider = get_sandbox_provider()
-    sandbox_id = provider.acquire(thread_id)
+    try:
+        sandbox_id = provider.acquire(thread_id)
+    except SandboxError:
+        raise
+    except Exception as e:
+        raise SandboxUnavailableError(
+            f"Failed to acquire sandbox for thread {thread_id}: {_sanitize_error(e, runtime)}",
+            reason=str(e),
+        ) from e
 
     # Update runtime state - this persists across tool calls
     runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
@@ -1248,7 +1262,10 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     # Retrieve and return the sandbox
     sandbox = provider.get(sandbox_id)
     if sandbox is None:
-        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
+        raise SandboxUnavailableError(
+            "Sandbox is unavailable after acquisition; the container was lost and could not be rebuilt.",
+            sandbox_id=sandbox_id,
+        )
 
     if runtime.context is not None:
         runtime.context["sandbox_id"] = sandbox_id  # Ensure sandbox_id is in context for releasing in after_agent
@@ -1285,13 +1302,24 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
         raise SandboxRuntimeError("Thread ID not available in runtime context")
 
     provider = get_sandbox_provider()
-    sandbox_id = await provider.acquire_async(thread_id)
+    try:
+        sandbox_id = await provider.acquire_async(thread_id)
+    except SandboxError:
+        raise
+    except Exception as e:
+        raise SandboxUnavailableError(
+            f"Failed to acquire sandbox for thread {thread_id}: {_sanitize_error(e, runtime)}",
+            reason=str(e),
+        ) from e
 
     runtime.state["sandbox"] = {"sandbox_id": sandbox_id}
 
     sandbox = provider.get(sandbox_id)
     if sandbox is None:
-        raise SandboxNotFoundError("Sandbox not found after acquisition", sandbox_id=sandbox_id)
+        raise SandboxUnavailableError(
+            "Sandbox is unavailable after acquisition; the container was lost and could not be rebuilt.",
+            sandbox_id=sandbox_id,
+        )
 
     if runtime.context is not None:
         runtime.context["sandbox_id"] = sandbox_id
@@ -1315,6 +1343,49 @@ async def _run_sync_tool_after_async_sandbox_init(
         return "Error: Tool implementation not available"
 
     return await asyncio.to_thread(func, runtime, *args)
+
+
+def _recover_sandbox(runtime: Runtime | None, sandbox_id: str) -> Sandbox | None:
+    """Ask the provider to rebuild a sandbox after a connection-level failure."""
+    provider = get_sandbox_provider()
+    recover = getattr(provider, "recover", None)
+    if not callable(recover):
+        return None
+    try:
+        return recover(sandbox_id)
+    except Exception as e:
+        logger.warning("Sandbox %s recovery failed: %s", sandbox_id, _sanitize_error(e, runtime))
+        return None
+
+
+def _call_sandbox[SandboxResult](
+    runtime: Runtime | None,
+    operation: Callable[[Sandbox], SandboxResult],
+    sandbox: Sandbox | None = None,
+) -> SandboxResult:
+    """Run one sandbox operation, rebuilding once if the endpoint is unreachable.
+
+    Business failures are propagated unchanged. Only transport failures trigger
+    a single rebuild+retry so a deleted container cannot poison the rest of the
+    run, while a failed rebuild surfaces an explicit "sandbox unavailable"
+    error instead of an empty result.
+    """
+    current = sandbox if sandbox is not None else ensure_sandbox_initialized(runtime)
+    try:
+        return operation(current)
+    except Exception as e:
+        if not is_sandbox_connection_error(e):
+            raise
+        logger.warning("Sandbox %s unreachable during tool call; rebuilding once", current.id)
+        recovered = _recover_sandbox(runtime, current.id)
+        if recovered is None:
+            raise SandboxUnavailableError(
+                f"Sandbox {current.id} is unavailable and could not be rebuilt. "
+                "The sandbox container is gone; retry the operation.",
+                sandbox_id=current.id,
+                reason=str(e),
+            ) from e
+        return operation(recovered)
 
 
 def ensure_thread_directories_exist(runtime: Runtime | None) -> None:
@@ -1488,7 +1559,10 @@ def bash_tool(runtime: Runtime, description: str, command: str) -> str:
             max_chars = sandbox_cfg.bash_output_max_chars if sandbox_cfg else 20000
         except Exception:
             max_chars = 20000
-        return _truncate_bash_output(sandbox.execute_command(command), max_chars)
+        return _truncate_bash_output(
+            _call_sandbox(runtime, lambda sb: sb.execute_command(command), sandbox),
+            max_chars,
+        )
     except SandboxError as e:
         return f"Error: {e}"
     except PermissionError as e:
@@ -1539,7 +1613,7 @@ def ls_tool(runtime: Runtime, description: str, path: str) -> str:
             elif not _is_custom_mount_path(path):
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
-        children = sandbox.list_dir(path)
+        children = _call_sandbox(runtime, lambda sb: sb.list_dir(path), sandbox)
         if not children:
             return "(empty)"
         output = "\n".join(children)
@@ -1615,7 +1689,11 @@ def glob_tool(
             if thread_data is None:
                 raise SandboxRuntimeError("Thread data not available for local sandbox")
             path = _resolve_local_read_path(path, thread_data)
-        matches, truncated = sandbox.glob(path, pattern, include_dirs=include_dirs, max_results=effective_max_results)
+        matches, truncated = _call_sandbox(
+            runtime,
+            lambda sb: sb.glob(path, pattern, include_dirs=include_dirs, max_results=effective_max_results),
+            sandbox,
+        )
         if thread_data is not None:
             matches = [mask_local_paths_in_output(match, thread_data) for match in matches]
         return _format_glob_results(requested_path, matches, truncated)
@@ -1691,13 +1769,17 @@ def grep_tool(
             if thread_data is None:
                 raise SandboxRuntimeError("Thread data not available for local sandbox")
             path = _resolve_local_read_path(path, thread_data)
-        matches, truncated = sandbox.grep(
-            path,
-            pattern,
-            glob=glob,
-            literal=literal,
-            case_sensitive=case_sensitive,
-            max_results=effective_max_results,
+        matches, truncated = _call_sandbox(
+            runtime,
+            lambda sb: sb.grep(
+                path,
+                pattern,
+                glob=glob,
+                literal=literal,
+                case_sensitive=case_sensitive,
+                max_results=effective_max_results,
+            ),
+            sandbox,
         )
         if thread_data is not None:
             matches = [
@@ -1796,7 +1878,7 @@ def read_file_tool(
             size = sandbox.get_file_size(path)
             if size is not None and size > size_limit:
                 return _too_large_file_message(path, size, size_limit)
-        content = sandbox.read_file(path)
+        content = _call_sandbox(runtime, lambda sb: sb.read_file(path), sandbox)
         if not content:
             return "(empty)"
         if start_line is not None and end_line is not None:
@@ -1872,7 +1954,7 @@ def write_file_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
-            sandbox.write_file(path, content, append)
+            _call_sandbox(runtime, lambda sb: sb.write_file(path, content, append), sandbox)
         return "OK"
     except SandboxError as e:
         return _format_write_file_error(requested_path, e, runtime)
@@ -1935,7 +2017,7 @@ def str_replace_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
-            content = sandbox.read_file(path)
+            content = _call_sandbox(runtime, lambda sb: sb.read_file(path), sandbox)
             if not content:
                 return "OK"
             if old_str not in content:
@@ -1944,7 +2026,7 @@ def str_replace_tool(
                 content = content.replace(old_str, new_str)
             else:
                 content = content.replace(old_str, new_str, 1)
-            sandbox.write_file(path, content)
+            _call_sandbox(runtime, lambda sb: sb.write_file(path, content), sandbox)
         return "OK"
     except SandboxError as e:
         return f"Error: {e}"

@@ -1,5 +1,83 @@
 """Sandbox-related exceptions with structured error information."""
 
+import errno
+
+# errno values that mean "the sandbox endpoint is unreachable", never a business
+# failure of the command itself.
+_CONNECTION_ERRNOS = {
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.ETIMEDOUT,
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+    errno.EPIPE,
+}
+
+_CONNECTION_ERROR_MARKERS = (
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "connect error",
+    "connecttimeout",
+    "connect timeout",
+    "max retries exceeded",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "remote end closed connection",
+    "server disconnected",
+    "all connection attempts failed",
+    "errno 111",
+    "errno 104",
+    "errno 113",
+)
+
+
+def is_sandbox_connection_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` means the sandbox endpoint itself is unavailable.
+
+    Business failures (non-zero exit code, missing file, ...) are surfaced by the
+    sandbox protocol as values, not exceptions. An exception that looks like a
+    transport failure therefore always means "the sandbox cannot be reached",
+    which callers must report instead of treating it as an empty result.
+    """
+    if isinstance(exc, SandboxUnavailableError):
+        return True
+
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - httpx is a runtime dependency
+        httpx = None  # type: ignore[assignment]
+    if httpx is not None and isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.ReadError,
+            httpx.ReadTimeout,
+            httpx.WriteError,
+            httpx.WriteTimeout,
+            httpx.RemoteProtocolError,
+            httpx.NetworkError,
+        ),
+    ):
+        return True
+
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - requests is a runtime dependency
+        requests = None  # type: ignore[assignment]
+    if requests is not None and isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+        return True
+
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _CONNECTION_ERRNOS:
+        return True
+
+    message = str(exc).lower()
+    return any(marker in message for marker in _CONNECTION_ERROR_MARKERS)
+
 
 class SandboxError(Exception):
     """Base exception for all sandbox-related errors."""
@@ -69,3 +147,54 @@ class SandboxFileNotFoundError(SandboxFileError):
     """Raised when a file or directory is not found."""
 
     pass
+
+
+class SandboxUnavailableError(SandboxRuntimeError):
+    """Raised when the sandbox endpoint cannot be reached.
+
+    This is deliberately distinct from business failures: the tool layer may
+    rebuild the sandbox once and retry the operation, while callers must never
+    render it as an empty listing or as command output.
+    """
+
+    def __init__(self, message: str = "Sandbox is unavailable", sandbox_id: str | None = None, reason: str | None = None):
+        details = {}
+        if sandbox_id:
+            details["sandbox_id"] = sandbox_id
+        if reason:
+            details["reason"] = reason
+        super().__init__(message, details)
+        self.sandbox_id = sandbox_id
+        self.reason = reason
+
+
+class SandboxQuotaExceededError(SandboxRuntimeError):
+    """Raised when one user already occupies the maximum number of sandboxes."""
+
+    def __init__(self, message: str, user_id: str | None = None, limit: int | None = None):
+        details = {}
+        if user_id:
+            details["user_id"] = user_id
+        if limit is not None:
+            details["limit"] = limit
+        super().__init__(message, details)
+        self.user_id = user_id
+        self.limit = limit
+
+
+class SandboxCapacityError(SandboxRuntimeError):
+    """Raised when the global sandbox protection line rejects a new sandbox.
+
+    Running sandboxes are never interrupted by this condition; only new
+    sandbox creation is rejected until reconciliation frees capacity.
+    """
+
+    def __init__(self, message: str, active: int | None = None, limit: int | None = None):
+        details = {}
+        if active is not None:
+            details["active"] = active
+        if limit is not None:
+            details["limit"] = limit
+        super().__init__(message, details)
+        self.active = active
+        self.limit = limit

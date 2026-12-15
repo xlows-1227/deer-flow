@@ -56,6 +56,26 @@ def _make_provider(tmp_path):
         provider._sandboxes = {}
         provider._lock = MagicMock()
         provider._idle_checker_stop = MagicMock()
+        provider._sandbox_infos = {}
+        provider._thread_sandboxes = {}
+        provider._thread_owners = {}
+        provider._thread_locks = {}
+        provider._last_activity = {}
+        provider._sandbox_use_versions = {}
+        provider._late_create_cleanup_tasks = set()
+        provider._backend_create_operations = {}
+        provider._sandbox_lifecycle_paths = {}
+        provider._warm_pool = {}
+        provider._probe_ok_at = {}
+        provider._probe_locks = {}
+        provider._run_leases = {}
+        provider._sandbox_owners = {}
+        provider._foreign_owned_sandbox_ids = None
+        provider._instance_id = aio_mod.uuid.uuid4().hex
+        provider._shutdown_called = False
+        provider._idle_checker_thread = None
+        provider._heartbeat_stop = aio_mod.threading.Event()
+        provider._heartbeat_thread = None
     return provider
 
 
@@ -74,9 +94,16 @@ def _make_lifecycle_provider(aio_mod: Any, backend: Any) -> Any:
     provider._instance_id = aio_mod.uuid.uuid4().hex
     provider._sandbox_lifecycle_paths = {}
     provider._warm_pool = {}
+    provider._probe_ok_at = {}
+    provider._probe_locks = {}
+    provider._run_leases = {}
+    provider._sandbox_owners = {}
+    provider._foreign_owned_sandbox_ids = None
     provider._shutdown_called = False
     provider._idle_checker_stop = aio_mod.threading.Event()
     provider._idle_checker_thread = None
+    provider._heartbeat_stop = aio_mod.threading.Event()
+    provider._heartbeat_thread = None
     provider._lock = aio_mod.threading.Lock()
     provider._backend = backend
     return provider
@@ -322,6 +349,13 @@ def test_aio_provider_scopes_same_thread_cache_id_and_mounts_by_explicit_owner(t
     provider._thread_locks = {}
     provider._last_activity = {}
     provider._warm_pool = {}
+    provider._sandbox_owners = {}
+    provider._probe_ok_at = {}
+    provider._probe_locks = {}
+    provider._run_leases = {}
+    provider._sandbox_lifecycle_paths = {}
+    provider._backend_create_operations = {}
+    provider._foreign_owned_sandbox_ids = None
     provider._lock = aio_mod.threading.Lock()
 
     create_calls: list[tuple[str | None, str, list[tuple[str, str, bool]] | None]] = []
@@ -462,6 +496,8 @@ async def test_discover_or_create_with_lock_async_offloads_lock_file_open_and_cl
     provider._sandbox_infos = {}
     provider._thread_sandboxes = {"thread-async-lock": "sandbox-async-lock"}
     provider._sandboxes = {"sandbox-async-lock": aio_mod.AioSandbox(id="sandbox-async-lock", base_url="http://sandbox")}
+    provider._sandbox_infos["sandbox-async-lock"] = aio_mod.SandboxInfo(sandbox_id="sandbox-async-lock", sandbox_url="http://sandbox")
+    provider._probe_ok_at["sandbox-async-lock"] = aio_mod.time.time()
     provider._last_activity = {}
     provider._lock = aio_mod.threading.Lock()
     provider._backend = SimpleNamespace(discover=MagicMock(return_value=None))
@@ -598,6 +634,8 @@ async def test_abandoning_reused_acquisition_keeps_active_thread_sandbox(tmp_pat
     provider._last_activity = {"sandbox-active": 1.0}
     provider._sandbox_use_versions = {"sandbox-active": 1}
     provider._sandboxes = {"sandbox-active": object()}
+    provider._sandbox_infos["sandbox-active"] = aio_mod.SandboxInfo(sandbox_id="sandbox-active", sandbox_url="http://sandbox-active")
+    provider._probe_ok_at["sandbox-active"] = aio_mod.time.time()
     provider._lock = aio_mod.threading.Lock()
 
     acquisition = await provider.acquire_with_lease_async(
@@ -1006,7 +1044,7 @@ async def test_destroy_failure_retains_durable_cleanup_for_next_provider(
     assert not lifecycle_path.exists()
 
 
-def test_startup_keeps_cleanup_intent_until_sandbox_materializes(
+def test_startup_converges_cleanup_intent_and_destroys_materialized_container(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1014,21 +1052,17 @@ def test_startup_keeps_cleanup_intent_until_sandbox_materializes(
     monkeypatch.setattr(aio_mod, "get_paths", lambda: Paths(base_dir=tmp_path))
     lifecycle_path = tmp_path / "users" / "owner-a" / "threads" / "thread-materializing" / ".sandbox-materializing.lifecycle.json"
     lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
-    lifecycle_path.write_text(
-        json.dumps(
-            {
-                "sandbox_id": "sandbox-materializing",
-                "thread_id": "thread-materializing",
-                "owner_user_id": "owner-a",
-                "operation_token": "still-creating",
-                "generation": 1,
-                "state": "cleanup_pending",
-                "created_at": aio_mod.time.time(),
-                "cleanup_not_before": aio_mod.time.time() - 1,
-            }
-        ),
-        encoding="utf-8",
-    )
+    state = {
+        "sandbox_id": "sandbox-materializing",
+        "thread_id": "thread-materializing",
+        "owner_user_id": "owner-a",
+        "operation_token": "still-creating",
+        "generation": 1,
+        "state": "cleanup_pending",
+        "created_at": aio_mod.time.time(),
+        "cleanup_not_before": aio_mod.time.time() - 1,
+    }
+    lifecycle_path.write_text(json.dumps(state), encoding="utf-8")
     other = aio_mod.SandboxInfo(sandbox_id="sandbox-other", sandbox_url="http://sandbox-other")
     materialized = aio_mod.SandboxInfo(sandbox_id="sandbox-materializing", sandbox_url="http://sandbox-materializing")
     running = [other]
@@ -1040,7 +1074,14 @@ def test_startup_keeps_cleanup_intent_until_sandbox_materializes(
 
     provider._reconcile_orphans()
 
-    assert lifecycle_path.exists()
+    # The container is already gone: there is nothing left to clean, so the
+    # durable record must converge instead of lingering forever.
+    assert not lifecycle_path.exists()
+    destroy.assert_not_called()
+
+    # A fresh cleanup intent appears while the container is materialized; the
+    # next pass must destroy it and remove the record.
+    lifecycle_path.write_text(json.dumps(state), encoding="utf-8")
     running.append(materialized)
     provider._reconcile_orphans()
     destroy.assert_called_once_with(materialized)
@@ -1126,6 +1167,11 @@ async def test_cancelled_file_lock_waiter_releases_and_closes_only_after_worker_
             base_url="http://sandbox",
         )
     }
+    provider._sandbox_infos["sandbox-file-lock-cancel"] = aio_mod.SandboxInfo(
+        sandbox_id="sandbox-file-lock-cancel",
+        sandbox_url="http://sandbox",
+    )
+    provider._probe_ok_at["sandbox-file-lock-cancel"] = aio_mod.time.time()
     provider._last_activity = {}
     provider._lock = aio_mod.threading.Lock()
     provider._backend = SimpleNamespace(discover=MagicMock(return_value=None))

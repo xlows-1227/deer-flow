@@ -8,6 +8,7 @@ import uuid
 from agent_sandbox import Sandbox as AioSandboxClient
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.sandbox.exceptions import SandboxRuntimeError, SandboxUnavailableError, is_sandbox_connection_error
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.search import GrepMatch, path_matches, should_ignore_path, truncate_line
 
@@ -16,6 +17,15 @@ logger = logging.getLogger(__name__)
 _MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024  # 100 MB
 
 _ERROR_OBSERVATION_SIGNATURE = "'ErrorObservation' object has no attribute 'exit_code'"
+
+
+def _unavailable_error(sandbox_id: str, operation: str, exc: BaseException) -> SandboxUnavailableError:
+    """Build the structured sandbox-unavailable error used by every operation."""
+    return SandboxUnavailableError(
+        f"Sandbox {sandbox_id} is unavailable during {operation}: {exc}",
+        sandbox_id=sandbox_id,
+        reason=str(exc),
+    )
 
 
 class AioSandbox(Sandbox):
@@ -87,6 +97,12 @@ class AioSandbox(Sandbox):
 
                 return output if output else "(no output)"
             except Exception as e:
+                if is_sandbox_connection_error(e):
+                    logger.error(
+                        "Sandbox endpoint unreachable while executing command",
+                        extra={"sandbox_id": self._id, "operation": "execute_command", "reason": str(e)},
+                    )
+                    raise _unavailable_error(self._id, "execute_command", e) from e
                 logger.error(f"Failed to execute command in sandbox: {e}")
                 return f"Error: {e}"
 
@@ -103,6 +119,12 @@ class AioSandbox(Sandbox):
             result = self._client.file.read_file(file=path)
             return result.data.content if result.data else ""
         except Exception as e:
+            if is_sandbox_connection_error(e):
+                logger.error(
+                    "Sandbox endpoint unreachable while reading file",
+                    extra={"sandbox_id": self._id, "operation": "read_file", "reason": str(e), "path": path},
+                )
+                raise _unavailable_error(self._id, "read_file", e) from e
             logger.error(f"Failed to read file in sandbox: {e}")
             return f"Error: {e}"
 
@@ -167,8 +189,14 @@ class AioSandbox(Sandbox):
                     return [line.strip() for line in output.strip().split("\n") if line.strip()]
                 return []
             except Exception as e:
+                if is_sandbox_connection_error(e):
+                    logger.error(
+                        "Sandbox endpoint unreachable while listing directory",
+                        extra={"sandbox_id": self._id, "operation": "list_dir", "reason": str(e), "path": path},
+                    )
+                    raise _unavailable_error(self._id, "list_dir", e) from e
                 logger.error(f"Failed to list directory in sandbox: {e}")
-                return []
+                raise SandboxRuntimeError(f"Failed to list directory '{path}' in sandbox: {e}") from e
 
     def write_file(self, path: str, content: str, append: bool = False) -> None:
         """Write content to a file in the sandbox.
@@ -186,6 +214,12 @@ class AioSandbox(Sandbox):
                         content = existing + content
                 self._client.file.write_file(file=path, content=content)
             except Exception as e:
+                if is_sandbox_connection_error(e):
+                    logger.error(
+                        "Sandbox endpoint unreachable while writing file",
+                        extra={"sandbox_id": self._id, "operation": "write_file", "reason": str(e), "path": path},
+                    )
+                    raise _unavailable_error(self._id, "write_file", e) from e
                 logger.error(f"Failed to write file in sandbox: {e}")
                 raise
 
@@ -281,6 +315,12 @@ class AioSandbox(Sandbox):
                 base64_content = base64.b64encode(content).decode("utf-8")
                 self._client.file.write_file(file=path, content=base64_content, encoding="base64")
             except Exception as e:
+                if is_sandbox_connection_error(e):
+                    logger.error(
+                        "Sandbox endpoint unreachable while updating file",
+                        extra={"sandbox_id": self._id, "operation": "update_file", "reason": str(e), "path": path},
+                    )
+                    raise _unavailable_error(self._id, "update_file", e) from e
                 logger.error(f"Failed to update file in sandbox: {e}")
                 raise
 
@@ -299,6 +339,12 @@ class AioSandbox(Sandbox):
                 with open(source_path, "rb") as fh:
                     self._client.file.upload_file(file=fh, path=path)
             except Exception as e:
+                if is_sandbox_connection_error(e):
+                    logger.error(
+                        "Sandbox endpoint unreachable while uploading file",
+                        extra={"sandbox_id": self._id, "operation": "update_file_from_path", "reason": str(e), "path": path},
+                    )
+                    raise _unavailable_error(self._id, "update_file_from_path", e) from e
                 logger.error(f"Failed to upload file to sandbox: {e}")
                 raise
 

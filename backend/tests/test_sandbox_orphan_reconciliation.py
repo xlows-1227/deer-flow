@@ -348,6 +348,13 @@ def _make_provider_for_reconciliation():
     provider._thread_locks = {}
     provider._last_activity = {}
     provider._warm_pool = {}
+    provider._probe_ok_at = {}
+    provider._probe_locks = {}
+    provider._run_leases = {}
+    provider._sandbox_owners = {}
+    provider._sandbox_lifecycle_paths = {}
+    provider._backend_create_operations = {}
+    provider._foreign_owned_sandbox_ids = None
     provider._shutdown_called = False
     provider._idle_checker_stop = threading.Event()
     provider._idle_checker_thread = None

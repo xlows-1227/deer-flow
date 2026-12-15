@@ -190,6 +190,8 @@ class LocalContainerBackend(SandboxBackend):
         container_prefix: str,
         config_mounts: list,
         environment: dict[str, str],
+        memory_limit: str | None = None,
+        cpu_limit: str | None = None,
     ):
         """Initialize the local container backend.
 
@@ -199,12 +201,17 @@ class LocalContainerBackend(SandboxBackend):
             container_prefix: Prefix for container names (e.g., "deer-flow-sandbox").
             config_mounts: Volume mount configurations from config (list of VolumeMountConfig).
             environment: Environment variables to inject into containers.
+            memory_limit: Optional Docker memory ceiling (e.g. ``4g``). ``None``
+                keeps the current default of no explicit limit.
+            cpu_limit: Optional Docker CPU ceiling (e.g. ``2``).
         """
         self._image = image
         self._base_port = base_port
         self._container_prefix = container_prefix
         self._config_mounts = config_mounts
         self._environment = environment
+        self._memory_limit = memory_limit
+        self._cpu_limit = cpu_limit
         self._runtime = self._detect_runtime()
 
     @property
@@ -509,6 +516,17 @@ class LocalContainerBackend(SandboxBackend):
             # A crashing browser/tool otherwise dumps core into /home/gem and
             # can fill the host overlay disk (thousands of ~25MB core.* files).
             cmd.extend(["--ulimit", "core=0"])
+            # The base sandbox image ships a HEALTHCHECK that is never satisfied
+            # (it exits 1 every 10s and DeerFlow does not read State.Health), so
+            # containers showed as `unhealthy` forever. DeerFlow performs its
+            # own /v1/sandbox readiness/liveness checks instead.
+            cmd.append("--no-healthcheck")
+            # Per-container resource ceilings so a leaked sandbox cannot starve
+            # the host; the provider scavenges containers independently.
+            if self._memory_limit:
+                cmd.extend(["--memory", self._memory_limit, "--memory-swap", self._memory_limit])
+            if self._cpu_limit:
+                cmd.extend(["--cpus", self._cpu_limit])
 
         if self._runtime == "docker":
             port_mapping = f"{_resolve_docker_bind_host()}:{port}:8080"
