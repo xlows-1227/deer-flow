@@ -55,6 +55,13 @@ DEFAULT_REPLICAS = 3  # Maximum concurrent sandbox containers
 DEFAULT_MAX_SANDBOXES_PER_USER = 3
 DEFAULT_CONTAINER_MEMORY_LIMIT = "4g"
 DEFAULT_CONTAINER_CPU_LIMIT = "2"
+# Docker's default 64m /dev/shm crashes Chromium inside the sandbox.
+DEFAULT_SHM_SIZE = "2g"
+# Cap the browser metrics directory so .pma files cannot fill the writable layer.
+DEFAULT_BROWSER_METRICS_TMPFS = "64m"
+# Chrome cannot create a zygote namespace inside the sandbox and FATAL-aborts;
+# gem.sh expands this into BROWSER_EXTRA_ARGS (empty string = no extra flag).
+DEFAULT_BROWSER_NO_SANDBOX = "--no-sandbox"
 AIO_LATE_CREATE_COMPENSATION_TIMEOUT_SECONDS = 120.0
 AIO_CLEANUP_PENDING_MATERIALIZATION_GRACE_SECONDS = 300.0
 AIO_LIFECYCLE_LEASE_SECONDS = 180.0
@@ -365,6 +372,8 @@ class AioSandboxProvider(SandboxProvider):
             memory_limit=self._config.get("container_memory_limit"),
             cpu_limit=self._config.get("container_cpu_limit"),
             tmpfs_mounts=self._config.get("tmpfs_mounts") or None,
+            shm_size=self._config.get("shm_size"),
+            browser_metrics_tmpfs=self._config.get("browser_metrics_tmpfs"),
         )
 
     def _provider_instance_id(self) -> str:
@@ -385,6 +394,15 @@ class AioSandboxProvider(SandboxProvider):
         idle_timeout = getattr(sandbox_config, "idle_timeout", None)
         replicas = getattr(sandbox_config, "replicas", None)
 
+        environment = self._resolve_env_vars(sandbox_config.environment or {})
+        # Chrome inside the sandbox dies on startup: the zygote cannot move to a
+        # new namespace ("Operation not permitted") and FATAL-aborts, and every
+        # restart leaves ~4MB BrowserMetrics/*.pma files behind. gem.sh expands
+        # BROWSER_NO_SANDBOX into the chrome args, so default it to --no-sandbox.
+        # Operators can opt out with an explicit empty string in config.yaml,
+        # which gem.sh expands to nothing (setdefault keeps existing keys).
+        environment.setdefault("BROWSER_NO_SANDBOX", DEFAULT_BROWSER_NO_SANDBOX)
+
         return {
             "image": sandbox_config.image or DEFAULT_IMAGE,
             "port": sandbox_config.port or DEFAULT_PORT,
@@ -403,8 +421,19 @@ class AioSandboxProvider(SandboxProvider):
                 getattr(sandbox_config, "container_cpu_limit", None),
                 DEFAULT_CONTAINER_CPU_LIMIT,
             ),
+            # Docker's 64m /dev/shm crashes Chromium; "0"/"" keeps the legacy
+            # behavior (no --shm-size flag) for rollback.
+            "shm_size": self._resolve_docker_option(
+                getattr(sandbox_config, "shm_size", None),
+                DEFAULT_SHM_SIZE,
+            ),
+            # tmpfs hard cap for BrowserMetrics only (never the whole profile).
+            "browser_metrics_tmpfs": self._resolve_docker_option(
+                getattr(sandbox_config, "browser_metrics_tmpfs", None),
+                DEFAULT_BROWSER_METRICS_TMPFS,
+            ),
             "mounts": sandbox_config.mounts or [],
-            "environment": self._resolve_env_vars(sandbox_config.environment or {}),
+            "environment": environment,
             # Disk governance is opt-in: both thresholds default to 0 so a
             # deployment cannot kill sandboxes by accident.
             "disk_usage_warn_bytes": int(getattr(sandbox_config, "disk_usage_warn_bytes", 0) or 0),
@@ -423,6 +452,20 @@ class AioSandboxProvider(SandboxProvider):
         if configured is None:
             return default
         return configured
+
+    @staticmethod
+    def _resolve_docker_option(configured: str | None, default: str) -> str:
+        """Resolve a Docker flag value: default when unset, ``""`` when disabled.
+
+        ``"0"`` and empty/blank strings mean "do not pass the flag", which keeps
+        the pre-existing docker run command available as a rollback path.
+        """
+        if configured is None:
+            return default
+        value = str(configured).strip()
+        if value in {"", "0"}:
+            return ""
+        return value
 
     @staticmethod
     def _resolve_env_vars(env_config: dict[str, str]) -> dict[str, str]:

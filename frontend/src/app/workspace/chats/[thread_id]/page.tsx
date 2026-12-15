@@ -22,6 +22,7 @@ import { TodoList } from "@/components/workspace/todo-list";
 import { TokenUsageIndicator } from "@/components/workspace/token-usage-indicator";
 import { Welcome } from "@/components/workspace/welcome";
 import { useI18n } from "@/core/i18n/hooks";
+import { type TokenUsagePreferences } from "@/core/messages/usage-model";
 import { useModels } from "@/core/models/hooks";
 import { useNotification } from "@/core/notification/hooks";
 import {
@@ -162,6 +163,17 @@ export default function ChatPage() {
     ? localSettings.tokenUsage.inlineMode
     : "off";
   const hasTodos = (thread.values.todos?.length ?? 0) > 0;
+  // Context value 必须是稳定引用：每个 token 新建对象会让所有 useThread()
+  // 消费者（面板、输入框、artifacts）跟着整页重渲染。
+  const threadContextValue = useMemo(
+    () => ({ thread, isMock }),
+    [thread, isMock],
+  );
+  const handleTokenUsagePreferencesChange = useCallback(
+    (preferences: TokenUsagePreferences) =>
+      setLocalSettings("tokenUsage", preferences),
+    [setLocalSettings],
+  );
   // Flash mode skips the agent graph; if this conversation already has real
   // tool activity, the next turn likely needs tools again, so prompt the user
   // to pick a stronger mode instead of silently falling back.
@@ -192,7 +204,7 @@ export default function ChatPage() {
   }
 
   return (
-    <ThreadContext.Provider value={{ thread, isMock }}>
+    <ThreadContext.Provider value={threadContextValue}>
       <ChatBox
         threadId={threadId}
         sandboxFilesEnabled={!isNewThread && !isMock}
@@ -217,9 +229,7 @@ export default function ChatPage() {
                 messages={thread.messages}
                 pendingMessages={pendingUsageMessages}
                 preferences={localSettings.tokenUsage}
-                onPreferencesChange={(preferences) =>
-                  setLocalSettings("tokenUsage", preferences)
-                }
+                onPreferencesChange={handleTokenUsagePreferencesChange}
               />
               <ExportTrigger threadId={threadId} />
               <ArtifactTrigger />

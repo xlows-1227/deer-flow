@@ -26,6 +26,9 @@ class SandboxConfig(BaseModel):
         max_sandboxes_per_user: Per-user concurrent sandbox quota (default: 3).
         max_containers: Global container protection line (default: max(2 * replicas, 8)).
         container_memory_limit / container_cpu_limit: Docker resource ceilings per sandbox (defaults: 4g / 2).
+        shm_size: Docker --shm-size for sandbox containers (default: 2g; "0" or "" disables it).
+        browser_metrics_tmpfs: Size cap for a tmpfs mounted only on the container's BrowserMetrics
+            directory (default: 64m; "0" or "" disables it).
         tmpfs_mounts: Optional docker --tmpfs mounts (disabled by default; verify in-image paths first).
         disk_usage_warn_bytes / disk_usage_hard_limit_bytes: Writable-layer sampling thresholds
             (both default 0 = disabled, so a misconfigured limit cannot kill sandboxes).
@@ -87,6 +90,23 @@ class SandboxConfig(BaseModel):
     container_cpu_limit: str | None = Field(
         default=None,
         description="Docker CPU ceiling per sandbox container (default: 2; empty string disables the limit).",
+    )
+    shm_size: str | None = Field(
+        default=None,
+        description=(
+            "Docker --shm-size for sandbox containers (default: 2g). Chromium crashes when /dev/shm "
+            "is left at the Docker default of 64m. Set to \"0\" or an empty string to omit the flag "
+            "and keep the old behavior."
+        ),
+    )
+    browser_metrics_tmpfs: str | None = Field(
+        default=None,
+        description=(
+            "Size cap (e.g. \"64m\") for a tmpfs mounted on the container's "
+            "/home/gem/.config/browser/BrowserMetrics directory, so runaway .pma files cannot fill "
+            "the writable layer (default: 64m). Only that subdirectory is mounted; the browser "
+            "profile itself stays on disk. Set to \"0\" or an empty string to disable the mount."
+        ),
     )
     tmpfs_mounts: list[str] = Field(
         default_factory=list,

@@ -13,7 +13,7 @@ import {
   SquareTerminalIcon,
   WrenchIcon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 
 import {
   ChainOfThought,
@@ -44,7 +44,7 @@ import { Tooltip } from "../tooltip";
 
 import { MarkdownContent } from "./markdown-content";
 
-export function MessageGroup({
+export function MessageGroup_({
   className,
   messages,
   isLoading = false,
@@ -360,6 +360,13 @@ export function MessageGroup({
     </ChainOfThought>
   );
 }
+
+/**
+ * 处理过程 / 子智能体分组：与 MessageListItem 一样按 props 引用跳过重渲染，
+ * 避免流式期间对已完成的历史分组重复做 markdown / 工具步骤构建。
+ */
+export const MessageGroup = memo(MessageGroup_);
+MessageGroup.displayName = "MessageGroup";
 
 function formatDebugToken(
   debugStep: TokenDebugStep,

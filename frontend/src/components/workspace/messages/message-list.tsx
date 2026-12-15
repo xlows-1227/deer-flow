@@ -285,6 +285,8 @@ export function MessageList_({
   // resets to empty Map, then useEffect re-fills with "now").  Showing a blank
   // is vastly preferable to showing a constantly-changing fake time.
   const timestampScanKeyRef = useRef("");
+  // 消息对象 → 预计算的工具名（WeakMap：消息被替换后自动回收）
+  const toolNamesCacheRef = useRef(new WeakMap<Message, string[][] | null>());
   useEffect(() => {
     // 流式期间 groupedMessages 每次快照都会变，但 AI 分组 id 基本不变；
     // 先用轻量签名短路，避免每个快照都全量扫描分组。
@@ -476,12 +478,19 @@ export function MessageList_({
                   // 否则会导致其他消息的工具调用被错误地应用到当前消息上
                   let precomputedToolNames: string[][] | undefined = undefined;
                   if (isAiMessage(msg)) {
-                    const rawContent = extractContentFromMessage(msg);
-                    if (rawContent && rawContent.includes("[工具调用")) {
-                      const { toolNames } = detectToolOmissions(rawContent, [msg]);
-                      if (toolNames.length > 0) {
-                        precomputedToolNames = toolNames;
+                    // 按消息对象缓存：历史消息引用不变，不必每次重扫全文
+                    const cached = toolNamesCacheRef.current.get(msg);
+                    if (cached !== undefined) {
+                      precomputedToolNames = cached ?? undefined;
+                    } else {
+                      const rawContent = extractContentFromMessage(msg);
+                      if (rawContent?.includes("[工具调用")) {
+                        const { toolNames } = detectToolOmissions(rawContent, [msg]);
+                        if (toolNames.length > 0) {
+                          precomputedToolNames = toolNames;
+                        }
                       }
+                      toolNamesCacheRef.current.set(msg, precomputedToolNames ?? null);
                     }
                   }
                   return (

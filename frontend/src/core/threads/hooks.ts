@@ -127,6 +127,69 @@ function getStreamErrorMessage(error: unknown): string {
   return "Request failed.";
 }
 
+/**
+ * 消息“结构签名”（数量 + 类型 + id）。流式期间只有最后一条消息的 content
+ * 在增长，签名不变，可据此跳过 merge / overlap 之类的重计算。
+ */
+function messagesShapeKey(messages: Message[]): string {
+  let key = String(messages.length);
+  for (const message of messages) {
+    key += `|${message.type}:${message.id ?? ""}`;
+  }
+  return key;
+}
+
+const STREAM_RENDER_THROTTLE_MS = 50;
+
+/**
+ * 把“用于渲染”的消息快照限制到约 20fps。
+ *
+ * SDK 的 useStream 每个 SSE 事件都会 setState，一条 5k 字的回复会带来数百次
+ * 全应用重渲染；渲染侧并不需要那么高的频率。流式结束时（isLoading → false）
+ * 会立即 flush，因此最后一次更新不会丢。
+ */
+function useThrottledRenderMessages(
+  messages: Message[],
+  isLoading: boolean,
+): Message[] {
+  const [snapshot, setSnapshot] = useState<Message[]>(messages);
+  const latestRef = useRef(messages);
+  latestRef.current = messages;
+  const lastFlushRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!isLoading) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastFlushRef.current = Date.now();
+      setSnapshot((prev) =>
+        prev === latestRef.current ? prev : latestRef.current,
+      );
+      return;
+    }
+    if (timerRef.current !== null) return;
+    const elapsed = Date.now() - lastFlushRef.current;
+    const delay = Math.max(0, STREAM_RENDER_THROTTLE_MS - elapsed);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      lastFlushRef.current = Date.now();
+      setSnapshot(latestRef.current);
+    }, delay);
+  }, [messages, isLoading]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  return snapshot;
+}
+
 export function useThreadStream({
   threadId,
   context,
@@ -1067,6 +1130,12 @@ export function useThreadStream({
     });
   }, [mergedMessages]);
 
+  // 仅用于渲染的节流快照：逻辑（merge / usage）仍然吃实时消息。
+  const renderMessages = useThrottledRenderMessages(
+    timestampedMessages,
+    thread.isLoading,
+  );
+
   const pendingUsageMessages = useMemo(
     () =>
       thread.isLoading
@@ -1077,21 +1146,6 @@ export function useThreadStream({
         : [],
     [renderMessages, thread.isLoading],
   );
-
-  // TEMP-PERF-TRACE
-  if (typeof window !== "undefined" && (window as unknown as { __PERF_TRACE__?: boolean }).__PERF_TRACE__) {
-    // eslint-disable-next-line no-console
-    console.log(
-      "[trace] render",
-      "threadMsgs=", thread.messages.length,
-      "isLoading=", thread.isLoading,
-      "history=", history.length,
-      "optimistic=", optimisticMessages.length,
-      "merged=", mergedMessages.length,
-      "err=", thread.error ? String(thread.error).slice(0, 120) : "none",
-      "ids=", JSON.stringify(thread.messages.slice(-3).map((m) => [m.type, m.id])),
-    );
-  }
 
   const stop = useCallback(async () => {
     // Set before awaiting stop so the isLoading→false rejoin effect cannot
@@ -1116,11 +1170,31 @@ export function useThreadStream({
 
   // Merge history, live stream, and optimistic messages for display
   // History messages may overlap with thread.messages; thread.messages take precedence
-  const mergedThread = {
-    ...thread,
-    messages: mergedMessages,
-    stop,
-  } as typeof thread;
+  //
+  // 用节流后的快照构造“渲染用 thread”：引用在节流窗口内保持稳定，
+  // memo(MessageList) / ThreadContext 的消费者因此不会每个 token 重渲染。
+  const mergedThread = useMemo(
+    () =>
+      ({
+        ...thread,
+        messages: renderMessages,
+        values: { ...thread.values, messages: renderMessages },
+        stop,
+      }) as typeof thread,
+    // thread 对象的引用每个 token 都会变，故意不作为依赖；真正驱动视图的
+    // 字段（messages / isLoading / error / title / todos / artifacts）已列出。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      renderMessages,
+      thread.isLoading,
+      thread.isThreadLoading,
+      thread.error,
+      thread.values?.title,
+      thread.values?.todos,
+      thread.values?.artifacts,
+      stop,
+    ],
+  );
 
   return {
     thread: mergedThread,

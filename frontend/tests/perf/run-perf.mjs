@@ -14,8 +14,12 @@
  *   pnpm build            # or: pnpm dev server already running on PERF_BASE_URL
  *   node tests/perf/run-perf.mjs [--label=baseline]
  *
- * Env knobs: PERF_PORT, PERF_BASE_URL, PERF_CHUNK_DELAY, PERF_CHUNK_SIZE,
- *            PERF_TOTAL_CHARS, PERF_HISTORY_TURNS, PERF_HEADFUL=1
+ * Env knobs: PERF_PORT, PERF_NEXT_PORT, PERF_BASE_URL, PERF_CHUNK_DELAY,
+ *            PERF_CHUNK_SIZE, PERF_TOTAL_CHARS, PERF_HISTORY_TURNS,
+ *            PERF_RUNS, PERF_REGRESSION=1, PERF_HEADFUL=1,
+ *            PERF_DEBUG=1 (dump body/console per run),
+ *            PERF_WHOLE=1 / PERF_MINIMAL=1 (transport diagnostics: serve the
+ *            whole SSE body at once, or a minimal values+end stream)
  */
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -506,6 +510,88 @@ async function main() {
       summaries.push(summarize(raw, tEnd));
     }
     await page.screenshot({ path: path.join(__dirname, `perf-${LABEL}.png`) });
+
+    if (process.env.PERF_REGRESSION === "1") {
+      const checks = [];
+      const record = (name, pass, detail = "") =>
+        checks.push({ name, pass, detail });
+
+      const codeBlocks = await page.locator("pre code").count();
+      record("markdown 代码块已高亮渲染", codeBlocks > 0, `pre code=${codeBlocks}`);
+      const toolCardVisible = await page
+        .getByText(/在网络上搜索|web_search/)
+        .first()
+        .isVisible()
+        .catch(() => false);
+      record("工具调用卡片可见", toolCardVisible);
+
+      // 滚动到本次回复开头（h2 “压测回复”），确认标题/表格/工具卡片渲染
+      const heading = page.getByRole("heading", { name: "压测回复" }).first();
+      const headingVisible = await heading.isVisible().catch(() => false);
+      record("markdown 标题已解析", headingVisible);
+      if (headingVisible) {
+        await heading.scrollIntoViewIfNeeded();
+        await page.waitForTimeout(600);
+      }
+      await page.screenshot({
+        path: path.join(__dirname, `perf-${LABEL}-top.png`),
+      });
+      const markerCount = await page.evaluate(
+        () => (document.body.textContent?.match(/PERF_STREAM_END/g) ?? []).length,
+      );
+      record("流式结束后完整文本仍在（memo 未冻结视图）", markerCount > 0);
+
+      // 停止生成：流式过程中回车 = onStop
+      await textarea.fill("再来一段");
+      await textarea.press("Enter");
+      await page.waitForTimeout(1500);
+      const lenBeforeStop = await page.evaluate(
+        () => document.body.textContent?.length ?? 0,
+      );
+      await textarea.press("Enter");
+      await page.waitForTimeout(1500);
+      const lenAfterStop = await page.evaluate(
+        () => document.body.textContent?.length ?? 0,
+      );
+      await page.waitForTimeout(1500);
+      const lenSettled = await page.evaluate(
+        () => document.body.textContent?.length ?? 0,
+      );
+      record(
+        "停止生成后不再增长",
+        Math.abs(lenSettled - lenAfterStop) <= 20,
+        `${lenBeforeStop} -> ${lenAfterStop} -> ${lenSettled}`,
+      );
+
+      // 深色模式：切换后消息仍然可见（memo 不应阻塞主题/重建）
+      await page.evaluate(() => {
+        localStorage.setItem("theme", "dark");
+      });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(2000);
+      const darkText = await page.evaluate(
+        () => document.body.textContent?.includes("PERF_STREAM_END") ?? false,
+      );
+      const isDark = await page.evaluate(() =>
+        document.documentElement.classList.contains("dark"),
+      );
+      record("深色模式切换后消息仍渲染", darkText, `darkClass=${isDark}`);
+
+      const historyCount = await page.evaluate(
+        () => (document.body.textContent?.match(/重复说明/g) ?? []).length,
+      );
+      record("历史消息仍可见", historyCount >= 10, `历史回答=${historyCount}`);
+
+      console.log("\n=== REGRESSION CHECKS ===");
+      for (const check of checks) {
+        console.log(
+          `${check.pass ? "PASS" : "FAIL"}  ${check.name}${check.detail ? ` (${check.detail})` : ""}`,
+        );
+      }
+      await page.screenshot({
+        path: path.join(__dirname, `perf-${LABEL}-regression.png`),
+      });
+    }
 
     console.log(`\n=== PERF RESULT (${LABEL}) ===`);
     for (const summary of summaries) console.log(JSON.stringify(summary));
