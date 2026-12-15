@@ -2,7 +2,7 @@ import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 
@@ -655,10 +655,26 @@ export function useThreadStream({
 
   summarizedRef.current ??= new Set<string>();
 
-  const serverMessagesWithoutOptimistic = mergeMessages(
-    history,
-    thread.messages,
-    [],
+  // 消息“结构签名”（id/类型/顺序）。流式期间只有最后一条的 content 在变，
+  // 签名保持稳定，据此把 merge / overlap 这类 O(n²) 计算挡在每 token 之外。
+  const threadShapeKey = useMemo(
+    () => messagesShapeKey(thread.messages),
+    [thread.messages],
+  );
+
+  // id → 最新消息对象，用于结构未变时把增长中的 content 同步到 merge 结果里。
+  const liveMessagesById = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const message of thread.messages) {
+      if (message.id) map.set(message.id, message);
+    }
+    return map;
+  }, [thread.messages]);
+
+  const serverMessagesWithoutOptimistic = useMemo(
+    () => mergeMessages(history, thread.messages, []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [history, threadShapeKey],
   );
 
   // Reset thread-local pending UI state when switching between threads so
@@ -986,19 +1002,45 @@ export function useThreadStream({
     }
   }, [thread.messages]);
 
-  const visibleOptimisticMessages =
-    getVisibleOptimisticMessagesForServerMessages(
-      optimisticMessages,
-      optimisticBaselineHumanKeysRef.current,
-      serverMessagesWithoutOptimistic,
-    );
-
-  let mergedMessages = mergeMessages(
-    history,
-    thread.messages,
-    visibleOptimisticMessages,
-    thread.isLoading,
+  const visibleOptimisticMessages = useMemo(
+    () =>
+      getVisibleOptimisticMessagesForServerMessages(
+        optimisticMessages,
+        optimisticBaselineHumanKeysRef.current,
+        serverMessagesWithoutOptimistic,
+      ),
+    [optimisticMessages, serverMessagesWithoutOptimistic],
   );
+
+  // 仅在 id/类型结构变化时才重算 merge（含 findHistoryThreadOverlap 的
+  // 全文比对）。流式期间变化的只是最后一条消息的 content，结构不变。
+  const mergedByShape = useMemo(
+    () =>
+      mergeMessages(
+        history,
+        thread.messages,
+        visibleOptimisticMessages,
+        thread.isLoading,
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [history, threadShapeKey, visibleOptimisticMessages, thread.isLoading],
+  );
+
+  // 结构未变时把最新对象换进去（content 增长），保持视图实时。
+  const mergedMessages = useMemo(() => {
+    if (mergedByShape.length === 0) return mergedByShape;
+    let changed = false;
+    const patched = mergedByShape.map((message) => {
+      if (!message.id) return message;
+      const live = liveMessagesById.get(message.id);
+      if (live && live !== message) {
+        changed = true;
+        return live;
+      }
+      return message;
+    });
+    return changed ? patched : mergedByShape;
+  }, [mergedByShape, liveMessagesById]);
 
   // Copy timestamps from optimistic human messages to server human messages
   // that lack a timestamp.  The optimistic bubbles are cleared once the
@@ -1006,8 +1048,9 @@ export function useThreadStream({
   // timestamp during streaming (only the history/backfill path adds one on
   // refresh).  We persist the optimistic timestamp in a ref so it survives
   // the clear and can be copied onto the server message across re-renders.
-  if (optimisticTimestampsRef.current.size > 0) {
-    mergedMessages = mergedMessages.map((m) => {
+  const timestampedMessages = useMemo(() => {
+    if (optimisticTimestampsRef.current.size === 0) return mergedMessages;
+    return mergedMessages.map((m) => {
       if (m.type !== "human") return m;
       if (getMessageTimestamp(m)) return m; // already has timestamp
       const text = normalizeHumanMessageText(m);
@@ -1022,13 +1065,33 @@ export function useThreadStream({
         },
       };
     });
+  }, [mergedMessages]);
+
+  const pendingUsageMessages = useMemo(
+    () =>
+      thread.isLoading
+        ? getMessagesAfterBaseline(
+            renderMessages,
+            pendingUsageBaselineMessageIdsRef.current,
+          )
+        : [],
+    [renderMessages, thread.isLoading],
+  );
+
+  // TEMP-PERF-TRACE
+  if (typeof window !== "undefined" && (window as unknown as { __PERF_TRACE__?: boolean }).__PERF_TRACE__) {
+    // eslint-disable-next-line no-console
+    console.log(
+      "[trace] render",
+      "threadMsgs=", thread.messages.length,
+      "isLoading=", thread.isLoading,
+      "history=", history.length,
+      "optimistic=", optimisticMessages.length,
+      "merged=", mergedMessages.length,
+      "err=", thread.error ? String(thread.error).slice(0, 120) : "none",
+      "ids=", JSON.stringify(thread.messages.slice(-3).map((m) => [m.type, m.id])),
+    );
   }
-  const pendingUsageMessages = thread.isLoading
-    ? getMessagesAfterBaseline(
-        thread.messages,
-        pendingUsageBaselineMessageIdsRef.current,
-      )
-    : [];
 
   const stop = useCallback(async () => {
     // Set before awaiting stop so the isLoading→false rejoin effect cannot

@@ -19,6 +19,7 @@ from deerflow.config.guardrails_config import GuardrailsConfig, load_guardrails_
 from deerflow.config.loop_detection_config import LoopDetectionConfig
 from deerflow.config.memory_config import MemoryConfig, load_memory_config_from_dict
 from deerflow.config.model_config import ModelConfig
+from deerflow.config.public_api_config import PublicApiConfig
 from deerflow.config.publishing_config import PublishingConfig
 from deerflow.config.referenced_files_config import ReferencedFilesConfig
 from deerflow.config.request_budget_config import RequestBudgetConfig
@@ -153,6 +154,7 @@ class AppConfig(BaseModel):
     stream_bridge: StreamBridgeConfig | None = Field(default=None, description="Stream bridge configuration")
     connectors: ConnectorsConfig = Field(default_factory=ConnectorsConfig, description="Connector platform configuration")
     publishing: PublishingConfig = Field(default_factory=PublishingConfig, description="Published Agent runtime configuration")
+    public_api: PublicApiConfig = Field(default_factory=PublicApiConfig, description="Credential-scoped public Agent API attachment budgets")
 
     @classmethod
     def resolve_config_path(cls, config_path: str | None = None) -> Path:

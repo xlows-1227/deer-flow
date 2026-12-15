@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.runtime.user_context import get_effective_user_id
-from deerflow.sandbox.exceptions import SandboxCapacityError, SandboxQuotaExceededError
+from deerflow.sandbox.exceptions import SandboxCapacityError, SandboxQuotaExceededError, SandboxRestartCircuitOpenError
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxAcquisition, SandboxProvider
 
@@ -71,6 +71,15 @@ AIO_INSTANCE_HEARTBEAT_TTL_SECONDS = AIO_SANDBOX_HEARTBEAT_INTERVAL_SECONDS * 3
 AIO_RUN_LEASE_STALE_CLEANUP_SECONDS = 3600.0
 AIO_CLEANUP_PENDING_ALERT_SECONDS = 600.0
 IDLE_CHECK_INTERVAL = 60  # Check every 60 seconds
+# Crash circuit breaker defaults. A sandbox that keeps failing to rebuild or
+# probe is destroyed and locked out for a cooldown instead of being rebuilt
+# forever.
+DEFAULT_RESTART_FAILURE_THRESHOLD = 5
+DEFAULT_RESTART_FAILURE_WINDOW_SECONDS = 600
+DEFAULT_RESTART_COOLDOWN_SECONDS = 300
+# Browser metrics files grow without bound inside the container; removing them
+# once per cold start is best-effort and never blocks startup.
+BROWSER_METRICS_CLEANUP_COMMAND = "rm -f ~/.config/browser/BrowserMetrics 2>/dev/null || true"
 # Successful container probes are cached for this long. The tool fast path pays
 # at most one `docker inspect` + one HTTP probe per sandbox per window.
 AIO_SANDBOX_PROBE_TTL_SECONDS = 15.0
@@ -274,6 +283,10 @@ class AioSandboxProvider(SandboxProvider):
         self._probe_locks: dict[str, threading.Lock] = {}
         # Run leases: sandbox_id -> in-flight acquisition reference count.
         self._run_leases: dict[str, _SandboxRunLease] = {}
+        # Crash circuit breaker: rebuild/probe failure timestamps per sandbox,
+        # plus the cooldown deadline once the breaker trips.
+        self._restart_failures: dict[str, list[float]] = {}
+        self._restart_cooldown_until: dict[str, float] = {}
         # sandbox_id -> owner user_id, used for per-user quotas.
         self._sandbox_owners: dict[str, str] = {}
         # Sandboxes owned by another live provider instance, refreshed by
@@ -351,6 +364,7 @@ class AioSandboxProvider(SandboxProvider):
             environment=self._config["environment"],
             memory_limit=self._config.get("container_memory_limit"),
             cpu_limit=self._config.get("container_cpu_limit"),
+            tmpfs_mounts=self._config.get("tmpfs_mounts") or None,
         )
 
     def _provider_instance_id(self) -> str:
@@ -391,6 +405,14 @@ class AioSandboxProvider(SandboxProvider):
             ),
             "mounts": sandbox_config.mounts or [],
             "environment": self._resolve_env_vars(sandbox_config.environment or {}),
+            # Disk governance is opt-in: both thresholds default to 0 so a
+            # deployment cannot kill sandboxes by accident.
+            "disk_usage_warn_bytes": int(getattr(sandbox_config, "disk_usage_warn_bytes", 0) or 0),
+            "disk_usage_hard_limit_bytes": int(getattr(sandbox_config, "disk_usage_hard_limit_bytes", 0) or 0),
+            "restart_failure_threshold": int(getattr(sandbox_config, "restart_failure_threshold", DEFAULT_RESTART_FAILURE_THRESHOLD) or 0),
+            "restart_failure_window_seconds": int(getattr(sandbox_config, "restart_failure_window_seconds", DEFAULT_RESTART_FAILURE_WINDOW_SECONDS) or DEFAULT_RESTART_FAILURE_WINDOW_SECONDS),
+            "restart_cooldown_seconds": int(getattr(sandbox_config, "restart_cooldown_seconds", DEFAULT_RESTART_COOLDOWN_SECONDS) or DEFAULT_RESTART_COOLDOWN_SECONDS),
+            "tmpfs_mounts": list(getattr(sandbox_config, "tmpfs_mounts", []) or []),
             # provisioner URL for dynamic pod management (e.g. http://provisioner:8002)
             "provisioner_url": getattr(sandbox_config, "provisioner_url", None) or "",
         }
@@ -628,6 +650,13 @@ class AioSandboxProvider(SandboxProvider):
 
     def _rebuild_sandbox_handle(self, sandbox_id: str, *, reason: str) -> Sandbox | None:
         """Rebuild a stale handle once, single-flighted per ``sandbox_id``."""
+        cooldown_remaining = self._restart_circuit_open(sandbox_id)
+        if cooldown_remaining > 0:
+            raise SandboxRestartCircuitOpenError(
+                f"Sandbox {sandbox_id} is cooling down after repeated failures ({cooldown_remaining:.0f}s left)",
+                sandbox_id,
+                cooldown_seconds=int(cooldown_remaining),
+            )
         rebuild_lock = self._get_probe_lock(sandbox_id)
         if not rebuild_lock.acquire(timeout=AIO_SANDBOX_REBUILD_LOCK_TIMEOUT_SECONDS):
             logger.error(
@@ -678,12 +707,20 @@ class AioSandboxProvider(SandboxProvider):
                     owner_user_id=owner_user_id,
                 )
                 if adopted_id is not None:
+                    self._clear_restart_failures(sandbox_id)
                     return self._sandboxes.get(adopted_id)
                 self._forget_thread_mapping(sandbox_id)
                 logger.error(
                     "Sandbox rebuild failed",
                     extra={"sandbox_id": sandbox_id, "thread_id": thread_id, "reason": str(exc)},
                 )
+                if self._record_restart_failure(sandbox_id):
+                    self._trip_restart_circuit(sandbox_id, reason="rebuild_failed")
+                    raise SandboxRestartCircuitOpenError(
+                        f"Sandbox {sandbox_id} failed to rebuild repeatedly and is cooling down",
+                        sandbox_id,
+                        cooldown_seconds=self._restart_cooldown_seconds(),
+                    ) from exc
                 return None
             if rebuilt_id != sandbox_id:
                 self._forget_thread_mapping(sandbox_id)
@@ -695,7 +732,9 @@ class AioSandboxProvider(SandboxProvider):
                         "reason": f"rebuilt_as:{rebuilt_id}",
                     },
                 )
+                self._record_restart_failure(sandbox_id)
                 return None
+            self._clear_restart_failures(sandbox_id)
             with self._lock:
                 return self._sandboxes.get(rebuilt_id)
         finally:
@@ -705,14 +744,32 @@ class AioSandboxProvider(SandboxProvider):
         """Rebuild a sandbox after a connection-level tool failure.
 
         Never raises: a failed rebuild yields ``None`` so callers can report a
-        structured "sandbox unavailable" error.
+        structured "sandbox unavailable" error. A tripped restart circuit is
+        reported the same way, which stops the rebuild storm.
         """
+        cooldown_remaining = self._restart_circuit_open(sandbox_id)
+        if cooldown_remaining > 0:
+            logger.warning(
+                "Sandbox recovery skipped: restart circuit is open",
+                extra={
+                    "sandbox_id": sandbox_id,
+                    "cooldown_seconds": int(cooldown_remaining),
+                    "error_code": "sandbox_restart_circuit_open",
+                },
+            )
+            return None
         with self._lock:
             known = sandbox_id in self._sandboxes or sandbox_id in self._sandbox_infos
         if not known:
             return None
         try:
             return self._rebuild_sandbox_handle(sandbox_id, reason="tool_connection_error")
+        except SandboxRestartCircuitOpenError as exc:
+            logger.warning(
+                "Sandbox rebuild refused by the restart circuit",
+                extra={"sandbox_id": sandbox_id, "reason": str(exc)},
+            )
+            return None
         except Exception as exc:
             logger.error(
                 "Unhandled error while rebuilding sandbox",
@@ -731,6 +788,7 @@ class AioSandboxProvider(SandboxProvider):
             if self._probe_sandbox_handle(sandbox_id, info):
                 with self._lock:
                     self._mark_probe_ok_locked(sandbox_id)
+                self._clear_restart_failures(sandbox_id)
                 continue
             thread_id = self._thread_id_for_sandbox(sandbox_id)
             with self._lock:
@@ -739,10 +797,164 @@ class AioSandboxProvider(SandboxProvider):
                 "Periodic probe found an unusable sandbox handle",
                 extra={"sandbox_id": sandbox_id, "thread_id": thread_id, "reason": "periodic_probe_failed"},
             )
+            if self._record_restart_failure(sandbox_id):
+                # Repeated probe failures: destroy once and cool down instead
+                # of rebuilding on every tick.
+                self._trip_restart_circuit(sandbox_id, reason="periodic_probe_failed")
+                continue
             if pinned and thread_id is not None:
-                self._rebuild_sandbox_handle(sandbox_id, reason="periodic_probe_failed")
+                try:
+                    self._rebuild_sandbox_handle(sandbox_id, reason="periodic_probe_failed")
+                except SandboxRestartCircuitOpenError:
+                    logger.warning(
+                        "Periodic sandbox rebuild skipped: restart circuit is open",
+                        extra={"sandbox_id": sandbox_id},
+                    )
             else:
                 self._invalidate_sandbox_handle(sandbox_id, reason="periodic_probe_failed")
+
+    # ── Disk governance ──────────────────────────────────────────────────
+
+    def _sample_sandbox_disk_usage(self) -> None:
+        """Warn / reclaim sandboxes whose writable layer grows without bound.
+
+        Both thresholds default to 0 (disabled). A container is only destroyed
+        when it exceeds the hard limit *and* holds no run lease, so an active
+        run is never interrupted.
+        """
+        warn_bytes = int(self._config.get("disk_usage_warn_bytes") or 0)
+        hard_bytes = int(self._config.get("disk_usage_hard_limit_bytes") or 0)
+        if warn_bytes <= 0 and hard_bytes <= 0:
+            return
+        try:
+            usage = self._backend.writable_layer_bytes()
+        except Exception as exc:
+            logger.debug("Sandbox writable layer sampling failed: %s", exc)
+            return
+        if not usage:
+            return
+
+        prefix = f"{self._config.get('container_prefix', DEFAULT_CONTAINER_PREFIX)}-"
+        now = time.time()
+        for container_name, size in usage.items():
+            if not container_name.startswith(prefix):
+                continue
+            sandbox_id = container_name[len(prefix) :]
+            if warn_bytes > 0 and size >= warn_bytes:
+                logger.warning(
+                    "Sandbox writable layer is large",
+                    extra={
+                        "sandbox_id": sandbox_id,
+                        "container_name": container_name,
+                        "size_bytes": size,
+                        "warn_bytes": warn_bytes,
+                        "hard_limit_bytes": hard_bytes,
+                    },
+                )
+            if hard_bytes <= 0 or size < hard_bytes:
+                continue
+            with self._lock:
+                pinned = self._is_run_lease_active_locked(sandbox_id, now)
+            durable_pinned = False
+            if not pinned:
+                try:
+                    durable_pinned = self._is_run_lease_live(sandbox_id, now)
+                except Exception:
+                    durable_pinned = False
+            if pinned or durable_pinned:
+                logger.warning(
+                    "Sandbox writable layer exceeds the hard limit but the sandbox has an active run lease; not reclaiming",
+                    extra={
+                        "sandbox_id": sandbox_id,
+                        "size_bytes": size,
+                        "hard_limit_bytes": hard_bytes,
+                    },
+                )
+                continue
+            logger.error(
+                "Reclaiming sandbox whose writable layer exceeds the hard limit",
+                extra={
+                    "sandbox_id": sandbox_id,
+                    "container_name": container_name,
+                    "size_bytes": size,
+                    "hard_limit_bytes": hard_bytes,
+                },
+            )
+            try:
+                self.destroy(sandbox_id)
+            except Exception:
+                logger.exception("Failed to reclaim oversized sandbox %s", sandbox_id)
+
+    @staticmethod
+    def _cleanup_browser_metrics_best_effort(sandbox: Sandbox | None) -> None:
+        """Delete the container's browser metrics file; never fail a cold start."""
+        if sandbox is None:
+            return
+        try:
+            sandbox.execute_command(BROWSER_METRICS_CLEANUP_COMMAND)
+            logger.info("Cleaned browser metrics after sandbox cold start", extra={"sandbox_id": getattr(sandbox, "id", None)})
+        except Exception:
+            logger.debug("Browser metrics cleanup failed after cold start", exc_info=True)
+
+    # ── Crash circuit breaker ────────────────────────────────────────────
+
+    def _restart_failure_window(self) -> float:
+        return float(self._config.get("restart_failure_window_seconds") or DEFAULT_RESTART_FAILURE_WINDOW_SECONDS)
+
+    def _restart_cooldown_seconds(self) -> int:
+        return int(self._config.get("restart_cooldown_seconds") or DEFAULT_RESTART_COOLDOWN_SECONDS)
+
+    def _restart_circuit_open(self, sandbox_id: str, now: float | None = None) -> float:
+        """Return remaining cooldown seconds, or 0 when rebuilds are allowed."""
+        now = time.time() if now is None else now
+        with self._lock:
+            until = self._restart_cooldown_until.get(sandbox_id)
+            if until is None:
+                return 0.0
+            if now >= until:
+                self._restart_cooldown_until.pop(sandbox_id, None)
+                self._restart_failures.pop(sandbox_id, None)
+                return 0.0
+            return until - now
+
+    def _record_restart_failure(self, sandbox_id: str) -> bool:
+        """Record one failure; return True when the breaker just tripped."""
+        threshold = int(self._config.get("restart_failure_threshold") or 0)
+        if threshold <= 0:
+            return False
+        now = time.time()
+        window = self._restart_failure_window()
+        with self._lock:
+            failures = [stamp for stamp in self._restart_failures.get(sandbox_id, []) if now - stamp <= window]
+            failures.append(now)
+            if len(failures) < threshold:
+                self._restart_failures[sandbox_id] = failures
+                return False
+            self._restart_failures[sandbox_id] = []
+            self._restart_cooldown_until[sandbox_id] = now + self._restart_cooldown_seconds()
+        return True
+
+    def _clear_restart_failures(self, sandbox_id: str) -> None:
+        with self._lock:
+            self._restart_failures.pop(sandbox_id, None)
+            self._restart_cooldown_until.pop(sandbox_id, None)
+
+    def _trip_restart_circuit(self, sandbox_id: str, *, reason: str) -> None:
+        """Destroy a sandbox that keeps failing and start its cooldown."""
+        cooldown = self._restart_cooldown_seconds()
+        logger.error(
+            "Sandbox restart circuit open: destroying sandbox and refusing rebuilds during cooldown",
+            extra={
+                "sandbox_id": sandbox_id,
+                "reason": reason,
+                "cooldown_seconds": cooldown,
+                "error_code": "sandbox_restart_circuit_open",
+            },
+        )
+        try:
+            self.destroy(sandbox_id)
+        except Exception:
+            logger.exception("Failed to destroy sandbox %s while tripping its restart circuit", sandbox_id)
 
     # ── Capacity: per-user quota + global protection line ────────────────
 
@@ -1228,6 +1440,9 @@ class AioSandboxProvider(SandboxProvider):
                 # Independent scavenger: reconcile against the host container
                 # list so leaked dictionaries cannot hold capacity forever.
                 self._scavenge_untracked_containers()
+                # Disk governance runs on the same tick: sampling is cheap
+                # (one docker ps -s) and both thresholds are opt-in.
+                self._sample_sandbox_disk_usage()
             except Exception as e:
                 logger.error(f"Error in idle checker loop: {e}")
 
@@ -2213,6 +2428,7 @@ class AioSandboxProvider(SandboxProvider):
             raise
         self._mark_durable_sandbox_active(operation)
         self._finish_backend_create_operation(operation, remove_lifecycle_state=False)
+        self._cleanup_browser_metrics_best_effort(self._sandboxes.get(registered_id))
         return registered_id
 
     async def _create_sandbox_async(
@@ -2305,6 +2521,7 @@ class AioSandboxProvider(SandboxProvider):
             raise
         self._mark_durable_sandbox_active(operation)
         self._finish_backend_create_operation(operation, remove_lifecycle_state=False)
+        await asyncio.to_thread(self._cleanup_browser_metrics_best_effort, self._sandboxes.get(registered_id))
         return registered_id
 
     def _begin_backend_create_operation(

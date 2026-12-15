@@ -7,7 +7,14 @@ from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.reflection import resolve_variable
 from deerflow.sandbox.security import is_host_bash_allowed
-from deerflow.tools.builtins import ask_clarification_tool, generate_image_tool, present_file_tool, task_tool, view_image_tool
+from deerflow.tools.builtins import (
+    ask_clarification_tool,
+    generate_image_tool,
+    get_conversation_attributes_tool,
+    present_file_tool,
+    task_tool,
+    view_image_tool,
+)
 from deerflow.tools.builtins.tool_search import get_deferred_registry
 from deerflow.tools.image_generation import has_enabled_image_generation_provider
 from deerflow.tools.sync import make_sync_tool_wrapper
@@ -34,6 +41,7 @@ PUBLISHED_DENIED_TOOL_NAMES = frozenset(
 BUILTIN_TOOLS = [
     present_file_tool,
     ask_clarification_tool,
+    get_conversation_attributes_tool,
 ]
 
 SUBAGENT_TOOLS = [

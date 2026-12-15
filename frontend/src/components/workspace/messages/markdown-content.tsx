@@ -42,11 +42,15 @@ export function MarkdownContent({
   components: componentsFromProps,
 }: MarkdownContentProps) {
   const processedContent = useMemo(() => {
+    // 流式期间下面会直接渲染原始文本，预处理结果会被丢弃。全文正则
+    // （collapseRepeatedPatterns 等）随 content 增长是 O(len)，每个 chunk
+    // 跑一遍纯属浪费，故在 loading 时直接跳过。
+    if (isLoading) return content;
     const text = preprocessMarkdown(content);
     if (text.length <= MAX_RENDERABLE_CONTENT_LENGTH) return text;
     const truncated = text.slice(0, MAX_RENDERABLE_CONTENT_LENGTH);
     return `${truncated}\n\n> ⚠️ 内容过长（${text.length} 字符），已截断显示。`;
-  }, [content]);
+  }, [content, isLoading]);
 
   const components = useMemo(() => {
     return {

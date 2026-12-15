@@ -221,3 +221,12 @@ class SandboxBackend(ABC):
             The number of sandboxes a removal was attempted for.
         """
         return 0
+
+    def writable_layer_bytes(self) -> dict[str, int]:
+        """Return ``container_name -> writable layer bytes`` for sandboxes.
+
+        Used by the disk-governance sampler. Backends that cannot measure the
+        writable layer (remote/provisioned sandboxes) return an empty mapping,
+        which disables sampling instead of reporting bogus zeros.
+        """
+        return {}

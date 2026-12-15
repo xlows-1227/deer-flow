@@ -248,6 +248,87 @@ def write_upload_file_no_symlink(base_dir: Path, filename: str, data: bytes) -> 
     return dest
 
 
+def resolve_upload_file_no_symlink(base_dir: Path, filename: str) -> Path:
+    """Validate that *filename* is a regular, non-symlinked file inside *base_dir*.
+
+    Read-side counterpart of :func:`open_upload_file_no_symlink`. Rejects
+    traversal, symlinked destinations and non-regular files so a caller that
+    only has a name can never read bytes outside the thread uploads directory.
+
+    Raises:
+        ValueError: *filename* is unsafe (empty, traversal, or path-shaped).
+        UnsafeUploadPathError: the destination exists but is not a regular file
+            (e.g. a symlink planted by a sandbox process).
+        FileNotFoundError: the destination does not exist.
+    """
+    safe_name = normalize_filename(filename)
+    dest = base_dir / safe_name
+    validate_path_traversal(dest, base_dir)
+
+    st = os.lstat(dest)
+    if not stat.S_ISREG(st.st_mode):
+        raise UnsafeUploadPathError(f"Upload path is not a regular file: {safe_name}")
+    if st.st_nlink > 1:
+        raise UnsafeUploadPathError(f"Upload path has multiple links: {safe_name}")
+
+    # A symlinked *parent* would still resolve inside a different tree; compare
+    # the real parent against the real base directory.
+    if os.path.realpath(dest.parent) != os.path.realpath(base_dir):
+        raise UnsafeUploadPathError(f"Upload path escapes the uploads directory: {safe_name}")
+    return dest
+
+
+def read_upload_file_no_symlink(
+    base_dir: Path,
+    filename: str,
+    *,
+    max_bytes: int | None = None,
+    read_bytes: int | None = None,
+) -> bytes:
+    """Read an uploaded file without following symlinks.
+
+    Uses ``O_NOFOLLOW`` where available and re-validates the opened descriptor
+    so a swap between validation and open cannot redirect the read.
+
+    Args:
+        base_dir: Thread uploads directory (trusted root).
+        filename: Bare filename inside *base_dir*.
+        max_bytes: Reject the file when its size exceeds this limit.
+        read_bytes: Return at most this many bytes (head probe).
+
+    Raises:
+        ValueError: unsafe filename.
+        UnsafeUploadPathError: destination is not a regular file.
+        FileNotFoundError: the file does not exist.
+        OSError: the file exceeds *max_bytes* (``errno.EFBIG``) or cannot be read.
+    """
+    dest = resolve_upload_file_no_symlink(base_dir, filename)
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    try:
+        fd = os.open(dest, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafeUploadPathError(f"Upload path is a symlink: {filename}") from exc
+        raise
+
+    try:
+        opened_stat = os.fstat(fd)
+        if not stat.S_ISREG(opened_stat.st_mode):
+            raise UnsafeUploadPathError(f"Upload path is not a regular file: {filename}")
+        if max_bytes is not None and opened_stat.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"File exceeds the {max_bytes}-byte limit", str(dest))
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read() if read_bytes is None else fh.read(read_bytes)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def list_files_in_dir(directory: Path) -> dict:
     """List files (not directories) in *directory*.
 

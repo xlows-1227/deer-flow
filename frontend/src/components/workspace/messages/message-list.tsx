@@ -1,7 +1,7 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import type { BaseStream } from "@langchain/langgraph-sdk/react";
 import { ChevronUpIcon, Loader2Icon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, memo } from "react";
 
 import {
   Conversation,
@@ -167,7 +167,7 @@ function LoadMoreHistoryIndicator({
   );
 }
 
-export function MessageList({
+export function MessageList_({
   className,
   threadId,
   thread,
@@ -192,7 +192,12 @@ export function MessageList({
   const rehypePlugins = useRehypeSplitWordsIntoSpans(thread.isLoading);
   const updateSubtask = useUpdateSubtask();
   const messages = thread.messages;
-  const groupedMessages = getMessageGroups(messages);
+  // 分组是 O(n) 且依赖全文；仅在 messages 引用变化时重算。流式期间
+  // messages 会被节流快照替换（见 useThreadStream），因此不会每 token 跑。
+  const groupedMessages = useMemo(
+    () => getMessageGroups(messages),
+    [messages],
+  );
   const lastGroup = groupedMessages[groupedMessages.length - 1];
   const parsedChoicesByGroupId = useMemo(() => {
     const parsed = new Map<string, ParsedMessageChoiceOptions>();
@@ -240,11 +245,17 @@ export function MessageList({
     parsedChoicesByGroupId,
     thread.isLoading,
   ]);
-  const turnUsageMessagesByGroupIndex =
-    getAssistantTurnUsageMessages(groupedMessages);
+  const turnUsageMessagesByGroupIndex = useMemo(
+    () => getAssistantTurnUsageMessages(groupedMessages),
+    [groupedMessages],
+  );
+  // 仅在 “step_debug” 模式下需要；默认 off 时避免每帧遍历消息构建步骤。
   const tokenDebugSteps = useMemo(
-    () => buildTokenDebugSteps(messages, t),
-    [messages, t],
+    () =>
+      tokenUsageInlineMode === "step_debug"
+        ? buildTokenDebugSteps(messages, t)
+        : [],
+    [messages, t, tokenUsageInlineMode],
   );
 
   const renderAssistantCopyButton = useCallback(
@@ -273,7 +284,15 @@ export function MessageList({
   // which caused timestamps to change on EVERY page refresh (because useState
   // resets to empty Map, then useEffect re-fills with "now").  Showing a blank
   // is vastly preferable to showing a constantly-changing fake time.
+  const timestampScanKeyRef = useRef("");
   useEffect(() => {
+    // 流式期间 groupedMessages 每次快照都会变，但 AI 分组 id 基本不变；
+    // 先用轻量签名短路，避免每个快照都全量扫描分组。
+    const scanKey = groupedMessages
+      .map((group) => (group.type === "assistant" ? group.id ?? "" : ""))
+      .join("|");
+    if (scanKey === timestampScanKeyRef.current) return;
+    timestampScanKeyRef.current = scanKey;
     setTimestampMap((prev) => {
       let changed = false;
       const next = new Map(prev);
@@ -296,6 +315,7 @@ export function MessageList({
 
   // Sync subagent task states from the rendered message groups.  Keeping this
   // in an effect avoids calling setState while rendering.
+  const subtaskSyncKeyRef = useRef("");
   useEffect(() => {
     const tasksToUpdate: Subtask[] = [];
     for (const group of groupedMessages) {
@@ -323,6 +343,12 @@ export function MessageList({
         }
       }
     }
+    // 同上：签名不变就不要每帧写 context（会连锁触发大量订阅者重渲染）。
+    const syncKey = tasksToUpdate
+      .map((task) => `${task.id}:${task.status}:${task.description ?? ""}`)
+      .join("|");
+    if (syncKey === subtaskSyncKeyRef.current) return;
+    subtaskSyncKeyRef.current = syncKey;
     for (const task of tasksToUpdate) {
       updateSubtask(task);
     }
@@ -743,3 +769,11 @@ export function MessageList({
     </Conversation>
   );
 }
+
+/**
+ * 页面级重渲染（每个 token 一次）不应连带重渲染整条消息列表：
+ * `thread` 由 useThreadStream 以节流快照的形式返回，引用稳定时直接跳过。
+ * 默认 props 比较即可 —— 所有回调都由父级 useCallback 保持稳定。
+ */
+export const MessageList = memo(MessageList_);
+MessageList.displayName = "MessageList";

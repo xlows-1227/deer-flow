@@ -27,6 +27,10 @@ def build_server_params(server_name: str, config: McpServerConfig) -> dict[str, 
     transport_type = config.type or "stdio"
     params: dict[str, Any] = {"transport": transport_type}
 
+    # Forwarded to langchain-mcp-adapters' connection TypedDict so one slow
+    # server cannot hold up tool discovery for every other server.
+    params["timeout"] = float(config.timeout)
+
     if transport_type == "stdio":
         if not config.command:
             raise ValueError(f"MCP server '{server_name}' with stdio transport requires 'command' field")

@@ -198,3 +198,30 @@ class SandboxCapacityError(SandboxRuntimeError):
         super().__init__(message, details)
         self.active = active
         self.limit = limit
+
+
+class SandboxRestartCircuitOpenError(SandboxUnavailableError):
+    """Raised when a sandbox tripped its rebuild circuit breaker.
+
+    The container was destroyed and rebuilds are refused for
+    ``cooldown_seconds``; this is a structured, terminal answer instead of an
+    endless rebuild storm.
+    """
+
+    def __init__(
+        self,
+        message: str = "Sandbox is cooling down after repeated rebuild failures",
+        sandbox_id: str | None = None,
+        *,
+        failures: int | None = None,
+        cooldown_seconds: int | None = None,
+    ):
+        details = {}
+        if failures is not None:
+            details["failures"] = failures
+        if cooldown_seconds is not None:
+            details["cooldown_seconds"] = cooldown_seconds
+        super().__init__(message, sandbox_id=sandbox_id, reason="restart_circuit_open")
+        self.details.update(details)
+        self.failures = failures
+        self.cooldown_seconds = cooldown_seconds

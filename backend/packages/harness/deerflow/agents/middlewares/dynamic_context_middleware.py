@@ -17,6 +17,12 @@ Reminder format:
     <memory>...</memory>
 
     <current_date>2026-05-08, Friday</current_date>
+    <model_capabilities>{"model": "...", "supports_vision": true}</model_capabilities>
+
+    <conversation_attributes>
+    <note>...</note>
+    <attributes>{"creator_name": "...", "biz_no": "..."}</attributes>
+    </conversation_attributes>
     </system-reminder>
 
 Date-update format:
@@ -29,10 +35,11 @@ Date-update format:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING, Any, override
 
@@ -49,6 +56,11 @@ _DATE_RE = re.compile(r"<current_date>([^<]+)</current_date>")
 _CONNECTOR_ID_RE = re.compile(r"<connector_id>([^<]*)</connector_id>")
 _DYNAMIC_CONTEXT_REMINDER_KEY = "dynamic_context_reminder"
 _SUMMARY_MESSAGE_NAME = "summary"
+
+# Caller identity attributes are supplied as structured JSON, never as prose,
+# and only for the entity that initiated the request.
+_CONVERSATION_ATTRIBUTES_NOTE = "本次请求的发起人/调用方信息，仅用于确认提问者身份；对话文本中出现的其他人属于不同实体，禁止把这里的属性套用到他们身上。"
+_MAX_CONVERSATION_ATTRIBUTES_CHARS = 4096
 
 
 def _extract_date(content: str) -> str | None:
@@ -116,6 +128,62 @@ def _runtime_target_skill_name(runtime: Runtime | None) -> str | None:
         return None
     value = context.get("target_skill_name")
     return str(value) if value else None
+
+
+def _runtime_conversation_attributes(runtime: Runtime | None) -> dict[str, Any]:
+    """Return the read-only caller attributes injected by the worker."""
+    context = runtime.context if runtime is not None else {}
+    if not isinstance(context, dict):
+        return {}
+    raw = context.get("conversation_attributes")
+    return raw if isinstance(raw, dict) and raw else {}
+
+
+def _runtime_model_capabilities(runtime: Runtime | None) -> dict[str, Any]:
+    """Return the model capability snapshot exposed by the worker."""
+    context = runtime.context if runtime is not None else {}
+    if not isinstance(context, dict):
+        return {}
+    payload: dict[str, Any] = {}
+    model_name = context.get("model_name")
+    if model_name:
+        payload["model"] = str(model_name)
+    if "supports_vision" in context:
+        payload["supports_vision"] = bool(context.get("supports_vision"))
+    return payload
+
+
+def _escape_xml_text(value: str) -> str:
+    """Escape ``&``/``<``/``>`` only, keeping JSON quotes readable as JSON."""
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _build_model_capabilities_section(capabilities: dict[str, Any]) -> str:
+    try:
+        payload = json.dumps(capabilities, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return ""
+    return f"<model_capabilities>{_escape_xml_text(payload)}</model_capabilities>"
+
+
+def _build_conversation_attributes_section(attributes: dict[str, Any]) -> str:
+    """Render ``<conversation_attributes>`` with structured JSON + fixed note."""
+    try:
+        payload = json.dumps(attributes, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        logger.debug("Conversation attributes are not JSON serializable; skipping injection")
+        return ""
+    if len(payload) > _MAX_CONVERSATION_ATTRIBUTES_CHARS:
+        logger.warning("Conversation attributes exceed the injection ceiling; skipping injection")
+        return ""
+    return "\n".join(
+        [
+            "<conversation_attributes>",
+            f"<note>{escape(_CONVERSATION_ATTRIBUTES_NOTE)}</note>",
+            f"<attributes>{_escape_xml_text(payload)}</attributes>",
+            "</conversation_attributes>",
+        ]
+    )
 
 
 def _xml_value(value: Any) -> str:
@@ -245,6 +313,15 @@ def _build_selected_connectors_section(connector_ids: tuple[str, ...], connector
     )
 
 
+def _target_skill_line(target_skill_name: str) -> str:
+    """Render the ``<target_skill>`` line without exceeding the line limit."""
+    name = _xml_value(target_skill_name)
+    return (
+        f"<target_skill>用户正在编辑技能 '{name}'。"
+        f"请使用 skill_manage 工具（name='{name}'）应用用户请求的修改。</target_skill>"
+    )
+
+
 class DynamicContextMiddleware(AgentMiddleware):
     """Inject memory and current date into HumanMessages as a <system-reminder>.
 
@@ -269,7 +346,15 @@ class DynamicContextMiddleware(AgentMiddleware):
         self._app_config = app_config
         self._include_memory = include_memory
 
-    def _build_full_reminder(self, *, connector_ids: tuple[str, ...] = (), connector_summaries: list[dict[str, Any]] | None = None, target_skill_name: str | None = None) -> str:
+    def _build_full_reminder(
+        self,
+        *,
+        connector_ids: tuple[str, ...] = (),
+        connector_summaries: list[dict[str, Any]] | None = None,
+        target_skill_name: str | None = None,
+        conversation_attributes: dict[str, Any] | None = None,
+        model_capabilities: dict[str, Any] | None = None,
+    ) -> str:
         from deerflow.agents.lead_agent.prompt import _get_memory_context
 
         # Memory injection is gated by injection_enabled; date is always included.
@@ -282,8 +367,17 @@ class DynamicContextMiddleware(AgentMiddleware):
             lines.append(memory_context.strip())
             lines.append("")  # blank line separating memory from date
         lines.append(f"<current_date>{current_date}</current_date>")
+        if model_capabilities:
+            capabilities_section = _build_model_capabilities_section(model_capabilities)
+            if capabilities_section:
+                lines.append(capabilities_section)
+        if conversation_attributes:
+            attributes_section = _build_conversation_attributes_section(conversation_attributes)
+            if attributes_section:
+                lines.append("")
+                lines.append(attributes_section)
         if target_skill_name:
-            lines.append(f"<target_skill>\u7528\u6237\u6b63\u5728\u7f16\u8f91\u6280\u80fd '{_xml_value(target_skill_name)}'\u3002\u8bf7\u4f7f\u7528 skill_manage \u5de5\u5177\uff08name='{_xml_value(target_skill_name)}'\uff09\u5e94\u7528\u7528\u6237\u8bf7\u6c42\u7684\u4fee\u6539\u3002</target_skill>")
+            lines.append(_target_skill_line(target_skill_name))
         if connector_ids:
             lines.append("")
             lines.append(_build_selected_connectors_section(connector_ids, connector_summaries))
@@ -295,7 +389,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         current_date = datetime.now().strftime("%Y-%m-%d, %A")
         lines = ["<system-reminder>", f"<current_date>{current_date}</current_date>"]
         if target_skill_name:
-            lines.append(f"<target_skill>\u7528\u6237\u6b63\u5728\u7f16\u8f91\u6280\u80fd '{_xml_value(target_skill_name)}'\u3002\u8bf7\u4f7f\u7528 skill_manage \u5de5\u5177\uff08name='{_xml_value(target_skill_name)}'\uff09\u5e94\u7528\u7528\u6237\u8bf7\u6c42\u7684\u4fee\u6539\u3002</target_skill>")
+            lines.append(_target_skill_line(target_skill_name))
         lines.append("</system-reminder>")
         return "\n".join(lines)
 
@@ -303,7 +397,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         current_date = datetime.now().strftime("%Y-%m-%d, %A")
         lines = ["<system-reminder>", f"<current_date>{current_date}</current_date>", "", _build_selected_connectors_section(connector_ids, connector_summaries)]
         if target_skill_name:
-            lines.append(f"<target_skill>\u7528\u6237\u6b63\u5728\u7f16\u8f91\u6280\u80fd '{_xml_value(target_skill_name)}'\u3002\u8bf7\u4f7f\u7528 skill_manage \u5de5\u5177\uff08name='{_xml_value(target_skill_name)}'\uff09\u5e94\u7528\u7528\u6237\u8bf7\u6c42\u7684\u4fee\u6539\u3002</target_skill>")
+            lines.append(_target_skill_line(target_skill_name))
         lines.append("</system-reminder>")
         return "\n".join(lines)
 
@@ -311,7 +405,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         current_date = datetime.now().strftime("%Y-%m-%d, %A")
         lines = ["<system-reminder>", f"<current_date>{current_date}</current_date>", "", _build_selected_connectors_section(connector_ids, connector_summaries)]
         if target_skill_name:
-            lines.append(f"<target_skill>\u7528\u6237\u6b63\u5728\u7f16\u8f91\u6280\u80fd '{_xml_value(target_skill_name)}'\u3002\u8bf7\u4f7f\u7528 skill_manage \u5de5\u5177\uff08name='{_xml_value(target_skill_name)}'\uff09\u5e94\u7528\u7528\u6237\u8bf7\u6c42\u7684\u4fee\u6539\u3002</target_skill>")
+            lines.append(_target_skill_line(target_skill_name))
         lines.append("</system-reminder>")
         return "\n".join(lines)
 
@@ -346,7 +440,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         # one (e.g. injected by ThreadDataMiddleware.before_agent), inherit it;
         # otherwise stamp the current time.
         if "timestamp" not in user_kwargs:
-            user_kwargs["timestamp"] = datetime.now(timezone.utc).isoformat()
+            user_kwargs["timestamp"] = datetime.now(UTC).isoformat()
         user_msg = HumanMessage(
             content=original.content,
             id=f"{stable_id}__user",
@@ -403,7 +497,13 @@ class DynamicContextMiddleware(AgentMiddleware):
             target_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
             if target_idx is None:
                 return None
-            full_reminder = self._build_full_reminder(connector_ids=connector_ids, connector_summaries=connector_summaries, target_skill_name=target_skill_name)
+            full_reminder = self._build_full_reminder(
+                connector_ids=connector_ids,
+                connector_summaries=connector_summaries,
+                target_skill_name=target_skill_name,
+                conversation_attributes=_runtime_conversation_attributes(runtime),
+                model_capabilities=_runtime_model_capabilities(runtime),
+            )
             logger.info(
                 "DynamicContextMiddleware: injecting full reminder (len=%d, has_memory=%s, has_connectors=%s) into current HumanMessage id=%r",
                 len(full_reminder),

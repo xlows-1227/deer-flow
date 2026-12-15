@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
+import json
 import logging
 import os
 import re
@@ -3601,6 +3602,84 @@ def _log_cleanup_exception(task: asyncio.Task, run_id: str, logger: logging.Logg
 # Valid stream_mode values for LangGraph's graph.astream()
 _VALID_LG_MODES = {"values", "updates", "checkpoints", "tasks", "debug", "messages", "custom"}
 
+# Hard bounds for caller-supplied conversation attributes. The authoritative
+# copy lives in thread metadata (``client_metadata``, written when the
+# conversation is created); it is exposed to the run as a read-only,
+# whitelist-filtered snapshot so a request body can never widen or forge it.
+_CONVERSATION_ATTRIBUTES_KEY = "conversation_attributes"
+_MAX_CONVERSATION_ATTRIBUTES = 32
+_MAX_ATTR_KEY_CHARS = 64
+_MAX_ATTR_STRING_CHARS = 512
+_MAX_ATTR_DEPTH = 2
+_MAX_ATTR_ITEMS = 16
+_MAX_ATTR_TOTAL_CHARS = 4096
+
+
+def _bound_attribute_value(value: Any, depth: int) -> Any:
+    """Return a size-bounded, JSON-safe copy of *value*, or ``None`` if unusable."""
+    if depth > _MAX_ATTR_DEPTH:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:_MAX_ATTR_STRING_CHARS]
+    if isinstance(value, dict):
+        bounded: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or not key or len(key) > _MAX_ATTR_KEY_CHARS:
+                continue
+            bounded_item = _bound_attribute_value(item, depth + 1)
+            if bounded_item is not None:
+                bounded[key] = bounded_item
+            if len(bounded) >= _MAX_ATTR_ITEMS:
+                break
+        return bounded or None
+    if isinstance(value, (list, tuple)):
+        bounded_list = []
+        for item in value[:_MAX_ATTR_ITEMS]:
+            bounded_item = _bound_attribute_value(item, depth + 1)
+            if bounded_item is not None:
+                bounded_list.append(bounded_item)
+        return bounded_list or None
+    return None
+
+
+def _sanitize_conversation_attributes(raw: Any) -> dict[str, Any]:
+    """Whitelist-filter conversation attributes read from thread metadata.
+
+    Enforces key count, key/value length, nesting depth and a serialized size
+    ceiling so an oversized ``client_metadata`` blob cannot inflate every
+    prompt. Anything outside the whitelist is dropped silently — the reminder
+    is best-effort caller identity, never business data.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    bounded: dict[str, Any] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key or len(key) > _MAX_ATTR_KEY_CHARS:
+            continue
+        bounded_value = _bound_attribute_value(value, 0)
+        if bounded_value is None:
+            continue
+        bounded[key] = bounded_value
+        if len(bounded) >= _MAX_CONVERSATION_ATTRIBUTES:
+            break
+    if not bounded:
+        return {}
+    try:
+        encoded = json.dumps(bounded, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return {}
+    if len(encoded) > _MAX_ATTR_TOTAL_CHARS:
+        logger.warning(
+            "Conversation attributes exceed the %d-char ceiling; dropping them",
+            _MAX_ATTR_TOTAL_CHARS,
+        )
+        return {}
+    return bounded
+
 
 def _build_runtime_context(
     thread_id: str,
@@ -3629,6 +3708,34 @@ def _build_runtime_context(
     return runtime_ctx
 
 
+def _resolve_vision_capability(
+    runtime_ctx: dict[str, Any],
+    app_config: AppConfig | None,
+    record: RunRecord,
+) -> tuple[str | None, bool]:
+    """Resolve the effective model and its ``supports_vision`` flag.
+
+    Published runs use the frozen Release model, which arrives through the
+    published context; every other run falls back to the request/thread model
+    or the run record. Exposed on the runtime context so prompts, skills and
+    middlewares can read the capability without a second model lookup.
+    """
+    candidates = (
+        runtime_ctx.get("model_name"),
+        getattr(runtime_ctx.get("published_agent_context"), "model_name", None),
+        record.model_name,
+    )
+    model_name = next((str(value) for value in candidates if value), None)
+    supports_vision = False
+    if app_config is not None and model_name:
+        try:
+            model_config = app_config.get_model_config(model_name)
+        except Exception:  # noqa: BLE001 - capability lookup must not break the run
+            model_config = None
+        supports_vision = bool(getattr(model_config, "supports_vision", False))
+    return model_name, supports_vision
+
+
 @dataclass(frozen=True)
 class RunContext:
     """Infrastructure dependencies for a single agent run.
@@ -3651,6 +3758,13 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
     if isinstance(existing_context, dict):
         existing_context.setdefault("thread_id", runtime_context["thread_id"])
         existing_context.setdefault("run_id", runtime_context["run_id"])
+        # Conversation attributes are authoritative server-side state: always
+        # overwrite so a request body can never inject or replace them.
+        existing_context[_CONVERSATION_ATTRIBUTES_KEY] = runtime_context.get(_CONVERSATION_ATTRIBUTES_KEY) or {}
+        if "supports_vision" in runtime_context:
+            existing_context["supports_vision"] = runtime_context["supports_vision"]
+        if runtime_context.get("model_name"):
+            existing_context["model_name"] = runtime_context["model_name"]
         if "app_config" in runtime_context:
             existing_context["app_config"] = runtime_context["app_config"]
         return
@@ -5000,6 +5114,7 @@ async def run_agent(
         # mismatch); `mode` / `reasoning_effort` still follow the thread when
         # present. `runs.model_name` is persisted afterwards as the
         # effective-model reconciliation source.
+        conversation_attributes: dict[str, Any] = {}
         if thread_store is not None:
             try:
                 thread_record = await thread_store.get(thread_id)
@@ -5008,6 +5123,11 @@ async def run_agent(
                 logger.warning("Failed to load thread metadata for %s", thread_id, exc_info=True)
             thread_metadata = (thread_record or {}).get("metadata") or {}
             if isinstance(thread_metadata, dict):
+                # The authoritative copy of caller identity attributes lives in
+                # thread metadata (written when the conversation was created).
+                # Filter it here, never from the run body: the idempotency hash
+                # covers the whole body, so attributes there would 409 on change.
+                conversation_attributes = _sanitize_conversation_attributes(thread_metadata.get("client_metadata"))
                 selected = {
                     key: thread_metadata[key]
                     for key in ("model_name", "mode", "reasoning_effort")
@@ -5046,6 +5166,13 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         runtime_ctx = _build_runtime_context(thread_id, run_id, config.get("context"), ctx.app_config)
+        # Read-only caller identity snapshot; set after the caller-context merge
+        # (and re-applied by ``_install_runtime_context``) so a request body can
+        # never override it.
+        runtime_ctx[_CONVERSATION_ATTRIBUTES_KEY] = conversation_attributes
+        model_name_for_run, supports_vision = _resolve_vision_capability(runtime_ctx, ctx.app_config, record)
+        runtime_ctx["model_name"] = model_name_for_run
+        runtime_ctx["supports_vision"] = supports_vision
         # Expose the run-scoped journal under a sentinel key so middleware can
         # write audit events (e.g. SafetyFinishReasonMiddleware recording
         # suppressed tool calls). Double-underscore prefix marks it as a

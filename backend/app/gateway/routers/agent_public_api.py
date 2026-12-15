@@ -10,7 +10,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Request, UploadFile
@@ -36,10 +36,18 @@ from app.gateway.external.agent_serialization import (
     serialize_agent_metadata,
     serialize_agent_run,
 )
+from app.gateway.external.attachments import (
+    AttachmentBudgetError,
+    AttachmentRejectedError,
+    count_image_parts,
+    prepare_message_content,
+)
 from app.gateway.external.service import ExternalConversationService
 from app.gateway.routers.thread_runs import RunCreateRequest
 from app.gateway.services import format_sse, start_run
 from deerflow.config.app_config import AppConfig
+from deerflow.config.paths import get_paths
+from deerflow.config.public_api_config import PublicApiConfig
 from deerflow.persistence.external_conversation import (
     ExternalConversationExistsError,
     ExternalConversationRepository,
@@ -139,7 +147,7 @@ class FilePathContentPart(BaseModel):
 
 
 ContentPart = Annotated[
-    Union[TextContentPart, ImageUrlContentPart, FilePathContentPart],
+    TextContentPart | ImageUrlContentPart | FilePathContentPart,
     Field(discriminator="type"),
 ]
 
@@ -188,7 +196,7 @@ class AgentRunCreateRequest(_PublicModel):
         }
     """
 
-    message: Union[str, list[ContentPart]] = Field(
+    message: str | list[ContentPart] = Field(
         min_length=1,
         description="Plain text, or an ordered list of multimodal content parts.",
     )
@@ -444,6 +452,7 @@ def _internal_run_request(
     context: PublishedAgentContext,
     conversation_id: str,
     reservation_id: str,
+    message_content: Any | None = None,
 ) -> RunCreateRequest:
     metadata = {
         "published_agent": True,
@@ -460,7 +469,7 @@ def _internal_run_request(
     }
     return RunCreateRequest(
         assistant_id="lead_agent",
-        input={"messages": [{"role": "user", "content": body.message_as_graph_input()}]},
+        input={"messages": [{"role": "user", "content": body.message_as_graph_input() if message_content is None else message_content}]},
         metadata=metadata,
         stream_mode=["values", "messages-tuple", "custom"],
         on_disconnect="continue",
@@ -857,6 +866,96 @@ def _schedule_quota_settlement(
     task.add_done_callback(tasks.discard)
 
 
+async def _prepare_attachments(
+    body: AgentRunCreateRequest,
+    *,
+    conversation: Any,
+    owner_user_id: str,
+    app_config: AppConfig | None,
+) -> Any:
+    """Resolve ``file_path`` parts and enforce the four attachment budgets.
+
+    Runs before the idempotency claim so a rejected reference never burns a
+    caller's ``Idempotency-Key``. Image parts are validated here and
+    materialised to ``data:`` URIs only at the model boundary, so the persisted
+    history keeps a reference instead of base64.
+    """
+    thread_id = conversation["thread_id"] if isinstance(conversation, dict) else getattr(conversation, "thread_id", None)
+    uploads_dir = get_paths().sandbox_uploads_dir(str(thread_id), user_id=owner_user_id) if thread_id else None
+    budget = getattr(app_config, "public_api", None) or PublicApiConfig()
+    try:
+        return await prepare_message_content(
+            body.message_as_graph_input(),
+            uploads_dir=uploads_dir,
+            budget=budget,
+        )
+    except AttachmentBudgetError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "attachment_budget_exceeded", "which": exc.which, "message": str(exc)},
+        ) from exc
+    except AttachmentRejectedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+
+
+def _vision_unsupported_error(*, model_name: str, image_parts: int) -> HTTPException:
+    """Structured "capability unsupported" error (never "file not found")."""
+    return HTTPException(
+        status_code=422,
+        detail={
+            "code": "vision_not_supported",
+            "message": (
+                f"当前模型 '{model_name}' 不支持图片识别（supports_vision=false），"
+                f"本次请求包含 {image_parts} 张图片。请改用支持视觉的模型，或先把图片转成文字描述后再提问。"
+            ),
+            "model": model_name,
+            "supports_vision": False,
+            "image_parts": image_parts,
+        },
+    )
+
+
+def _ensure_model_supports_images(
+    message_content: Any,
+    *,
+    model_name: str,
+    app_config: AppConfig | None,
+) -> None:
+    """Reject image input for a non-vision model instead of silently dropping it."""
+    image_parts = count_image_parts(message_content)
+    if image_parts <= 0:
+        return
+    get_model_config = getattr(app_config, "get_model_config", None)
+    if get_model_config is None:
+        # No model registry on this config object (lightweight test doubles);
+        # nothing to validate against.
+        return
+    model_config = get_model_config(model_name)
+    supports_vision = bool(getattr(model_config, "supports_vision", False))
+    logger.info(
+        "public API run attachment capabilities",
+        extra={
+            "model": model_name,
+            "supports_vision": supports_vision,
+            "image_parts": image_parts,
+        },
+    )
+    if not supports_vision:
+        logger.warning(
+            "public API run rejected: model lacks vision but images were attached",
+            extra={
+                "model": model_name,
+                "supports_vision": False,
+                "image_parts": image_parts,
+                "error_code": "vision_not_supported",
+            },
+        )
+        raise _vision_unsupported_error(model_name=model_name, image_parts=image_parts)
+
+
 async def _start_public_run(
     *,
     agent_id: str,
@@ -869,6 +968,7 @@ async def _start_public_run(
     idempotency: ExternalIdempotencyRepository,
     resolver: PublishedAgentResolver,
     quota_ledger: QuotaLedger,
+    app_config: AppConfig | None = None,
 ) -> tuple[Any, bool]:
     scope = _request_scope(request, agent_id=agent_id, conversation_id=conversation_id)
     conversation = await _conversation_or_404(
@@ -878,12 +978,24 @@ async def _start_public_run(
     if conversation["status"] != "active":
         raise HTTPException(status_code=409, detail={"code": "conversation_closed"})
 
+    message_content = await _prepare_attachments(
+        body,
+        conversation=conversation,
+        owner_user_id=scope.owner_user_id,
+        app_config=app_config,
+    )
+
     context = await _resolve_context(
         resolver=resolver,
         agent_id=agent_id,
         request=request,
         conversation_scope=conversation_id,
         idempotency_key=idempotency_key,
+    )
+    _ensure_model_supports_images(
+        message_content,
+        model_name=context.model_name,
+        app_config=app_config,
     )
     # Resolve all lifecycle/Release authority before claiming the key. A
     # missing, suspended, or invalid Agent must remain immediately retryable.
@@ -931,6 +1043,7 @@ async def _start_public_run(
         context=context,
         conversation_id=conversation_id,
         reservation_id=reservation.id,
+        message_content=message_content,
     )
     try:
         record = await start_run(
@@ -1222,6 +1335,7 @@ async def create_agent_run(
     idempotency: ExternalIdempotencyRepository = Depends(get_external_idempotency_repo),
     resolver: PublishedAgentResolver = Depends(get_published_agent_resolver),
     quota_ledger: QuotaLedger = Depends(get_quota_ledger),
+    config: AppConfig = Depends(get_config),
 ) -> dict[str, Any]:
     """Start an asynchronous published-Agent run."""
     idempotency_key = _validate_idempotency_key(idempotency_key)
@@ -1236,6 +1350,7 @@ async def create_agent_run(
         idempotency=idempotency,
         resolver=resolver,
         quota_ledger=quota_ledger,
+        app_config=config,
     )
     return serialize_agent_run(record, conversation_id=conversation_id)
 
@@ -1251,6 +1366,7 @@ async def wait_agent_run(
     idempotency: ExternalIdempotencyRepository = Depends(get_external_idempotency_repo),
     resolver: PublishedAgentResolver = Depends(get_published_agent_resolver),
     quota_ledger: QuotaLedger = Depends(get_quota_ledger),
+    config: AppConfig = Depends(get_config),
 ) -> dict[str, Any]:
     """Start a run and wait for its terminal public representation."""
     idempotency_key = _validate_idempotency_key(idempotency_key)
@@ -1265,6 +1381,7 @@ async def wait_agent_run(
         idempotency=idempotency,
         resolver=resolver,
         quota_ledger=quota_ledger,
+        app_config=config,
     )
     if record.task is not None:
         try:
@@ -1285,6 +1402,7 @@ async def stream_agent_run(
     idempotency: ExternalIdempotencyRepository = Depends(get_external_idempotency_repo),
     resolver: PublishedAgentResolver = Depends(get_published_agent_resolver),
     quota_ledger: QuotaLedger = Depends(get_quota_ledger),
+    config: AppConfig = Depends(get_config),
 ) -> StreamingResponse:
     """Start a run and expose its sanitized event stream as SSE."""
     idempotency_key = _validate_idempotency_key(idempotency_key)
@@ -1299,6 +1417,7 @@ async def stream_agent_run(
         idempotency=idempotency,
         resolver=resolver,
         quota_ledger=quota_ledger,
+        app_config=config,
     )
     return StreamingResponse(
         _public_sse_consumer(
