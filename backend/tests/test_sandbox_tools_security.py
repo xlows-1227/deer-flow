@@ -1339,3 +1339,70 @@ def test_file_operation_lock_memory_cleanup() -> None:
 
     # 检查特定 key 是否被清理（而不是检查总长度）
     assert lock_key not in _FILE_OPERATION_LOCKS
+
+
+def test_bash_tool_rebuilds_sandbox_once_after_connection_error(monkeypatch) -> None:
+    from deerflow.sandbox.exceptions import SandboxUnavailableError
+
+    attempts: list[str] = []
+
+    class DeadSandbox:
+        id = "sandbox-dead"
+
+        def execute_command(self, command: str) -> str:
+            attempts.append("dead")
+            raise SandboxUnavailableError("connection refused", sandbox_id=self.id)
+
+    class RebuiltSandbox:
+        id = "sandbox-dead"
+
+        def execute_command(self, command: str) -> str:
+            attempts.append("rebuilt")
+            return "recovered-output"
+
+    runtime = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": "sandbox-dead"}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: DeadSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr(
+        "deerflow.sandbox.tools.get_sandbox_provider",
+        lambda: SimpleNamespace(recover=lambda sandbox_id: RebuiltSandbox()),
+    )
+
+    result = bash_tool.func(runtime=runtime, description="run", command="echo hi")
+
+    assert result == "recovered-output"
+    assert attempts == ["dead", "rebuilt"]
+
+
+def test_bash_tool_reports_unavailable_when_rebuild_fails(monkeypatch) -> None:
+    from deerflow.sandbox.exceptions import SandboxUnavailableError
+
+    class DeadSandbox:
+        id = "sandbox-dead"
+
+        def execute_command(self, command: str) -> str:
+            raise SandboxUnavailableError("connection refused", sandbox_id=self.id)
+
+    runtime = SimpleNamespace(
+        state={"sandbox": {"sandbox_id": "sandbox-dead"}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: DeadSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr(
+        "deerflow.sandbox.tools.get_sandbox_provider",
+        lambda: SimpleNamespace(recover=lambda sandbox_id: None),
+    )
+
+    result = bash_tool.func(runtime=runtime, description="run", command="echo hi")
+
+    assert result.startswith("Error: ")
+    assert "unavailable" in result.lower()
+    assert "could not be rebuilt" in result

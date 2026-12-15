@@ -84,6 +84,25 @@ def wait_for_sandbox_ready(sandbox_url: str, timeout: int = 30) -> bool:
     return False
 
 
+def check_sandbox_api_ready(sandbox_url: str, timeout: float = 2.0) -> bool:
+    """Cheap single-shot liveness probe against ``/v1/sandbox``.
+
+    Unlike :func:`wait_for_sandbox_ready` this never retries, so it can run on
+    the tool fast path. Callers must cache successful results (see
+    ``AioSandboxProvider``) to keep the per-call overhead negligible.
+    """
+    if not sandbox_url:
+        return False
+    for candidate_url in _sandbox_ready_urls(sandbox_url):
+        try:
+            response = requests.get(f"{candidate_url}/v1/sandbox", timeout=timeout)
+            if response.status_code == 200:
+                return True
+        except requests.exceptions.RequestException:
+            continue
+    return False
+
+
 async def wait_for_sandbox_ready_async(sandbox_url: str, timeout: int = 30, poll_interval: float = 1.0) -> bool:
     """Async variant of sandbox readiness polling.
 

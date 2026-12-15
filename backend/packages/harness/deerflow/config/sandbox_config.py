@@ -23,6 +23,9 @@ class SandboxConfig(BaseModel):
         replicas: Maximum number of concurrent sandbox containers (default: 3). When the limit is reached the least-recently-used sandbox is evicted to make room.
         container_prefix: Prefix for container names (default: deer-flow-sandbox)
         idle_timeout: Idle timeout in seconds before sandbox is released (default: 600 = 10 minutes). Set to 0 to disable.
+        max_sandboxes_per_user: Per-user concurrent sandbox quota (default: 3).
+        max_containers: Global container protection line (default: max(2 * replicas, 8)).
+        container_memory_limit / container_cpu_limit: Docker resource ceilings per sandbox (defaults: 4g / 2).
         mounts: List of volume mounts to share directories with the container
         environment: Environment variables to inject into the container (values starting with $ are resolved from host env)
     """
@@ -54,6 +57,31 @@ class SandboxConfig(BaseModel):
     idle_timeout: int | None = Field(
         default=None,
         description="Idle timeout in seconds before sandbox is released (default: 600 = 10 minutes). Set to 0 to disable.",
+    )
+    max_sandboxes_per_user: int | None = Field(
+        default=None,
+        description=(
+            "Maximum sandboxes one user may occupy at the same time (default: 3). "
+            "When reached, that user's oldest idle sandboxes are reclaimed first; "
+            "only that user's new sandbox is rejected. Other users are unaffected."
+        ),
+    )
+    max_containers: int | None = Field(
+        default=None,
+        description=(
+            "Global protection line for tracked sandbox containers "
+            "(default: max(2 * replicas, 8)). Reaching it triggers forced reconciliation "
+            "against the host container list, then idle LRU reclamation, and only then "
+            "rejects new sandbox creation. Running runs are never interrupted."
+        ),
+    )
+    container_memory_limit: str | None = Field(
+        default=None,
+        description="Docker memory ceiling per sandbox container (default: 4g; empty string disables the limit).",
+    )
+    container_cpu_limit: str | None = Field(
+        default=None,
+        description="Docker CPU ceiling per sandbox container (default: 2; empty string disables the limit).",
     )
     mounts: list[VolumeMountConfig] = Field(
         default_factory=list,
