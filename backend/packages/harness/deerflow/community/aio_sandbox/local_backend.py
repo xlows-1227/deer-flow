@@ -20,6 +20,12 @@ from .sandbox_info import SandboxInfo
 
 logger = logging.getLogger(__name__)
 
+# The browser writes one .pma metrics file per page (~4MB each) into this
+# directory.  It sits inside the browser profile, so only this subdirectory may
+# ever be tmpfs-mounted: mounting the parent profile on tmpfs would move the
+# whole browser profile into memory.
+BROWSER_METRICS_CONTAINER_DIR = "/home/gem/.config/browser/BrowserMetrics"
+
 
 def _parse_docker_timestamp(raw: str) -> float:
     """Parse Docker's ISO 8601 timestamp into a Unix epoch float.
@@ -131,6 +137,42 @@ def _normalize_sandbox_host(host: str) -> str:
     return host.strip().lower()
 
 
+_SIZE_UNITS = {
+    "b": 1,
+    "kb": 1000,
+    "mb": 1000**2,
+    "gb": 1000**3,
+    "tb": 1000**4,
+    "kib": 1024,
+    "mib": 1024**2,
+    "gib": 1024**3,
+    "tib": 1024**4,
+}
+
+
+def _parse_docker_size(raw: str) -> int | None:
+    """Parse a ``docker ps -s`` size token (``12.3MB``) into bytes."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    digits = ""
+    unit = ""
+    for index, char in enumerate(text):
+        if char.isdigit() or char == ".":
+            digits += char
+            continue
+        unit = text[index:].strip().lower()
+        break
+    if not digits:
+        return None
+    try:
+        value = float(digits)
+    except ValueError:
+        return None
+    multiplier = _SIZE_UNITS.get(unit, 1)
+    return int(value * multiplier)
+
+
 def _is_ipv6_loopback_sandbox_host(host: str) -> bool:
     return _normalize_sandbox_host(host) in {"::1", "[::1]"}
 
@@ -192,6 +234,9 @@ class LocalContainerBackend(SandboxBackend):
         environment: dict[str, str],
         memory_limit: str | None = None,
         cpu_limit: str | None = None,
+        tmpfs_mounts: list[str] | None = None,
+        shm_size: str | None = None,
+        browser_metrics_tmpfs: str | None = None,
     ):
         """Initialize the local container backend.
 
@@ -204,6 +249,12 @@ class LocalContainerBackend(SandboxBackend):
             memory_limit: Optional Docker memory ceiling (e.g. ``4g``). ``None``
                 keeps the current default of no explicit limit.
             cpu_limit: Optional Docker CPU ceiling (e.g. ``2``).
+            tmpfs_mounts: Optional ``docker --tmpfs`` specs; empty disables them.
+            shm_size: Optional Docker ``--shm-size`` (e.g. ``2g``). Empty or
+                ``"0"`` omits the flag.
+            browser_metrics_tmpfs: Optional tmpfs size cap (e.g. ``64m``) for the
+                container's BrowserMetrics directory. Empty or ``"0"`` disables
+                the mount.
         """
         self._image = image
         self._base_port = base_port
@@ -212,6 +263,9 @@ class LocalContainerBackend(SandboxBackend):
         self._environment = environment
         self._memory_limit = memory_limit
         self._cpu_limit = cpu_limit
+        self._tmpfs_mounts = list(tmpfs_mounts or [])
+        self._shm_size = (shm_size or "").strip()
+        self._browser_metrics_tmpfs = (browser_metrics_tmpfs or "").strip()
         self._runtime = self._detect_runtime()
 
     @property
@@ -527,6 +581,16 @@ class LocalContainerBackend(SandboxBackend):
                 cmd.extend(["--memory", self._memory_limit, "--memory-swap", self._memory_limit])
             if self._cpu_limit:
                 cmd.extend(["--cpus", self._cpu_limit])
+            # Chromium crashes almost immediately with Docker's default 64m
+            # /dev/shm, which took the whole sandbox down. Config may opt out
+            # with "0" or "" to keep the previous behavior.
+            if self._shm_size and self._shm_size != "0":
+                cmd.extend(["--shm-size", self._shm_size])
+            logger.info(
+                "Sandbox container startup options: shm_size=%s browser_metrics_tmpfs=%s",
+                self._shm_size or "disabled",
+                self._browser_metrics_tmpfs or "disabled",
+            )
 
         if self._runtime == "docker":
             port_mapping = f"{_resolve_docker_bind_host()}:{port}:8080"
@@ -547,6 +611,18 @@ class LocalContainerBackend(SandboxBackend):
         # Environment variables
         for key, value in self._environment.items():
             cmd.extend(["-e", f"{key}={value}"])
+
+        # Optional tmpfs mounts (config-gated, disabled by default). Operators
+        # must confirm the in-image paths before enabling them.
+        if self._runtime == "docker":
+            # Hard cap for the browser metrics files (~4MB each, thousands of
+            # them filled the writable layer). Only this subdirectory is
+            # mounted; the rest of the browser profile stays on disk.
+            if self._browser_metrics_tmpfs and self._browser_metrics_tmpfs != "0":
+                cmd.extend(["--tmpfs", f"{BROWSER_METRICS_CONTAINER_DIR}:size={self._browser_metrics_tmpfs}"])
+            for spec in self._tmpfs_mounts:
+                if spec:
+                    cmd.extend(["--tmpfs", spec])
 
         # Config-level volume mounts
         for mount in self._config_mounts:
@@ -683,6 +759,53 @@ class LocalContainerBackend(SandboxBackend):
         if names:
             logger.info(f"Pruned {len(names)} dead sandbox container(s)")
         return len(names)
+
+    def writable_layer_bytes(self) -> dict[str, int]:
+        """Return ``container_name -> writable layer bytes`` for sandbox containers.
+
+        Uses a single ``docker ps -s`` call. The size column looks like
+        ``12.3MB (virtual 1.2GB)``; only the writable part (before the
+        ``virtual`` marker) is meaningful for disk-leak detection.
+        """
+        if self._runtime != "docker":
+            return {}
+        try:
+            result = subprocess.run(
+                [
+                    self._runtime,
+                    "ps",
+                    "--filter",
+                    f"name={self._container_prefix}-",
+                    "--format",
+                    "{{.Names}}\t{{.Size}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            logger.warning(f"Failed to sample sandbox writable layer sizes: {e}")
+            return {}
+        if result.returncode != 0:
+            logger.warning(
+                "Failed to sample sandbox writable layer sizes (stderr=%s)",
+                (result.stderr or "").strip() or "<empty>",
+            )
+            return {}
+
+        usage: dict[str, int] = {}
+        for line in (result.stdout or "").splitlines():
+            if not line.strip():
+                continue
+            name, _, size_column = line.partition("\t")
+            name = name.strip()
+            if not name.startswith(self._container_prefix + "-"):
+                continue
+            writable_token = size_column.split("(virtual", 1)[0].strip()
+            parsed = _parse_docker_size(writable_token)
+            if parsed is not None:
+                usage[name] = parsed
+        return usage
 
     def _is_container_running(self, container_name: str) -> bool:
         """Check if a named container is currently running.

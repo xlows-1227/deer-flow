@@ -2,7 +2,7 @@ import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 
@@ -125,6 +125,69 @@ function getStreamErrorMessage(error: unknown): string {
     }
   }
   return "Request failed.";
+}
+
+/**
+ * 消息“结构签名”（数量 + 类型 + id）。流式期间只有最后一条消息的 content
+ * 在增长，签名不变，可据此跳过 merge / overlap 之类的重计算。
+ */
+function messagesShapeKey(messages: Message[]): string {
+  let key = String(messages.length);
+  for (const message of messages) {
+    key += `|${message.type}:${message.id ?? ""}`;
+  }
+  return key;
+}
+
+const STREAM_RENDER_THROTTLE_MS = 50;
+
+/**
+ * 把“用于渲染”的消息快照限制到约 20fps。
+ *
+ * SDK 的 useStream 每个 SSE 事件都会 setState，一条 5k 字的回复会带来数百次
+ * 全应用重渲染；渲染侧并不需要那么高的频率。流式结束时（isLoading → false）
+ * 会立即 flush，因此最后一次更新不会丢。
+ */
+function useThrottledRenderMessages(
+  messages: Message[],
+  isLoading: boolean,
+): Message[] {
+  const [snapshot, setSnapshot] = useState<Message[]>(messages);
+  const latestRef = useRef(messages);
+  latestRef.current = messages;
+  const lastFlushRef = useRef(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!isLoading) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastFlushRef.current = Date.now();
+      setSnapshot((prev) =>
+        prev === latestRef.current ? prev : latestRef.current,
+      );
+      return;
+    }
+    if (timerRef.current !== null) return;
+    const elapsed = Date.now() - lastFlushRef.current;
+    const delay = Math.max(0, STREAM_RENDER_THROTTLE_MS - elapsed);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      lastFlushRef.current = Date.now();
+      setSnapshot(latestRef.current);
+    }, delay);
+  }, [messages, isLoading]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  return snapshot;
 }
 
 export function useThreadStream({
@@ -655,10 +718,26 @@ export function useThreadStream({
 
   summarizedRef.current ??= new Set<string>();
 
-  const serverMessagesWithoutOptimistic = mergeMessages(
-    history,
-    thread.messages,
-    [],
+  // 消息“结构签名”（id/类型/顺序）。流式期间只有最后一条的 content 在变，
+  // 签名保持稳定，据此把 merge / overlap 这类 O(n²) 计算挡在每 token 之外。
+  const threadShapeKey = useMemo(
+    () => messagesShapeKey(thread.messages),
+    [thread.messages],
+  );
+
+  // id → 最新消息对象，用于结构未变时把增长中的 content 同步到 merge 结果里。
+  const liveMessagesById = useMemo(() => {
+    const map = new Map<string, Message>();
+    for (const message of thread.messages) {
+      if (message.id) map.set(message.id, message);
+    }
+    return map;
+  }, [thread.messages]);
+
+  const serverMessagesWithoutOptimistic = useMemo(
+    () => mergeMessages(history, thread.messages, []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [history, threadShapeKey],
   );
 
   // Reset thread-local pending UI state when switching between threads so
@@ -986,19 +1065,45 @@ export function useThreadStream({
     }
   }, [thread.messages]);
 
-  const visibleOptimisticMessages =
-    getVisibleOptimisticMessagesForServerMessages(
-      optimisticMessages,
-      optimisticBaselineHumanKeysRef.current,
-      serverMessagesWithoutOptimistic,
-    );
-
-  let mergedMessages = mergeMessages(
-    history,
-    thread.messages,
-    visibleOptimisticMessages,
-    thread.isLoading,
+  const visibleOptimisticMessages = useMemo(
+    () =>
+      getVisibleOptimisticMessagesForServerMessages(
+        optimisticMessages,
+        optimisticBaselineHumanKeysRef.current,
+        serverMessagesWithoutOptimistic,
+      ),
+    [optimisticMessages, serverMessagesWithoutOptimistic],
   );
+
+  // 仅在 id/类型结构变化时才重算 merge（含 findHistoryThreadOverlap 的
+  // 全文比对）。流式期间变化的只是最后一条消息的 content，结构不变。
+  const mergedByShape = useMemo(
+    () =>
+      mergeMessages(
+        history,
+        thread.messages,
+        visibleOptimisticMessages,
+        thread.isLoading,
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [history, threadShapeKey, visibleOptimisticMessages, thread.isLoading],
+  );
+
+  // 结构未变时把最新对象换进去（content 增长），保持视图实时。
+  const mergedMessages = useMemo(() => {
+    if (mergedByShape.length === 0) return mergedByShape;
+    let changed = false;
+    const patched = mergedByShape.map((message) => {
+      if (!message.id) return message;
+      const live = liveMessagesById.get(message.id);
+      if (live && live !== message) {
+        changed = true;
+        return live;
+      }
+      return message;
+    });
+    return changed ? patched : mergedByShape;
+  }, [mergedByShape, liveMessagesById]);
 
   // Copy timestamps from optimistic human messages to server human messages
   // that lack a timestamp.  The optimistic bubbles are cleared once the
@@ -1006,8 +1111,9 @@ export function useThreadStream({
   // timestamp during streaming (only the history/backfill path adds one on
   // refresh).  We persist the optimistic timestamp in a ref so it survives
   // the clear and can be copied onto the server message across re-renders.
-  if (optimisticTimestampsRef.current.size > 0) {
-    mergedMessages = mergedMessages.map((m) => {
+  const timestampedMessages = useMemo(() => {
+    if (optimisticTimestampsRef.current.size === 0) return mergedMessages;
+    return mergedMessages.map((m) => {
       if (m.type !== "human") return m;
       if (getMessageTimestamp(m)) return m; // already has timestamp
       const text = normalizeHumanMessageText(m);
@@ -1022,13 +1128,24 @@ export function useThreadStream({
         },
       };
     });
-  }
-  const pendingUsageMessages = thread.isLoading
-    ? getMessagesAfterBaseline(
-        thread.messages,
-        pendingUsageBaselineMessageIdsRef.current,
-      )
-    : [];
+  }, [mergedMessages]);
+
+  // 仅用于渲染的节流快照：逻辑（merge / usage）仍然吃实时消息。
+  const renderMessages = useThrottledRenderMessages(
+    timestampedMessages,
+    thread.isLoading,
+  );
+
+  const pendingUsageMessages = useMemo(
+    () =>
+      thread.isLoading
+        ? getMessagesAfterBaseline(
+            renderMessages,
+            pendingUsageBaselineMessageIdsRef.current,
+          )
+        : [],
+    [renderMessages, thread.isLoading],
+  );
 
   const stop = useCallback(async () => {
     // Set before awaiting stop so the isLoading→false rejoin effect cannot
@@ -1053,11 +1170,31 @@ export function useThreadStream({
 
   // Merge history, live stream, and optimistic messages for display
   // History messages may overlap with thread.messages; thread.messages take precedence
-  const mergedThread = {
-    ...thread,
-    messages: mergedMessages,
-    stop,
-  } as typeof thread;
+  //
+  // 用节流后的快照构造“渲染用 thread”：引用在节流窗口内保持稳定，
+  // memo(MessageList) / ThreadContext 的消费者因此不会每个 token 重渲染。
+  const mergedThread = useMemo(
+    () =>
+      ({
+        ...thread,
+        messages: renderMessages,
+        values: { ...thread.values, messages: renderMessages },
+        stop,
+      }) as typeof thread,
+    // thread 对象的引用每个 token 都会变，故意不作为依赖；真正驱动视图的
+    // 字段（messages / isLoading / error / title / todos / artifacts）已列出。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      renderMessages,
+      thread.isLoading,
+      thread.isThreadLoading,
+      thread.error,
+      thread.values?.title,
+      thread.values?.todos,
+      thread.values?.artifacts,
+      stop,
+    ],
+  );
 
   return {
     thread: mergedThread,

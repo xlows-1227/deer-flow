@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from typing import Any
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -22,6 +24,41 @@ logger = logging.getLogger(__name__)
 # Final function names exposed to the model: letters/digits/underscore/hyphen,
 # must start with a letter, max 64 chars.
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+
+# A server that failed discovery is skipped for this long. Reconnecting every
+# turn would pay the full connect timeout on each request, and the model would
+# keep seeing a tool list that cannot work.
+MCP_SERVER_FAILURE_RETRY_SECONDS = 60.0
+# Extra slack on top of the configured per-server timeout for tool discovery.
+_SERVER_DISCOVERY_SLACK_SECONDS = 5.0
+
+_server_unavailable_until: dict[str, float] = {}
+
+
+class McpToolsUnavailableError(RuntimeError):
+    """Raised when every configured MCP server failed tool discovery.
+
+    Callers (the tools cache) use this to keep the previously cached tool set
+    instead of overwriting it with an empty list.
+    """
+
+
+def reset_mcp_server_availability() -> None:
+    """Clear per-server failure markers (tests / global reload)."""
+    _server_unavailable_until.clear()
+
+
+def _server_available(server_name: str, now: float) -> bool:
+    until = _server_unavailable_until.get(server_name)
+    return until is None or now >= until
+
+
+def _mark_server_unavailable(server_name: str, now: float) -> None:
+    _server_unavailable_until[server_name] = now + MCP_SERVER_FAILURE_RETRY_SECONDS
+
+
+def _mark_server_available(server_name: str) -> None:
+    _server_unavailable_until.pop(server_name, None)
 
 
 def _extract_thread_id(runtime: Runtime | None) -> str:
@@ -182,6 +219,84 @@ def _namespaced_server_name(user_id: str, server_name: str) -> str:
     return f"{user_id}::{server_name}"
 
 
+async def _discover_server_tools(
+    server_name: str,
+    params: dict[str, Any],
+    tool_interceptors: list[Any],
+) -> list[BaseTool]:
+    """Connect to exactly one MCP server and return its tools.
+
+    A dedicated client per server keeps failures isolated: one unreachable
+    server can no longer empty the whole tool list, and its configured
+    ``timeout`` bounds the wait.
+    """
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+
+    client = MultiServerMCPClient(
+        {server_name: params},
+        tool_interceptors=tool_interceptors,
+        tool_name_prefix=True,
+    )
+    timeout = float(params.get("timeout") or 30.0) + _SERVER_DISCOVERY_SLACK_SECONDS
+    return list(await asyncio.wait_for(client.get_tools(), timeout=timeout))
+
+
+async def _discover_tools_isolated(
+    servers_config: dict[str, dict[str, Any]],
+    tool_interceptors: list[Any],
+) -> tuple[list[BaseTool], dict[str, str]]:
+    """Discover tools per server; failures only drop that server's tools."""
+    now = time.time()
+    pending: list[tuple[str, dict[str, Any]]] = []
+    for server_name, params in servers_config.items():
+        if _server_available(server_name, now):
+            pending.append((server_name, params))
+            continue
+        remaining = max(0.0, _server_unavailable_until.get(server_name, now) - now)
+        logger.warning(
+            "MCP server %s 不可用（失败冷却中，%.0fs 后重试）：本轮不暴露它的任何工具",
+            server_name,
+            remaining,
+        )
+
+    if not pending:
+        raise McpToolsUnavailableError("all configured MCP servers are cooling down after failures")
+
+    results = await asyncio.gather(
+        *(_discover_server_tools(server_name, params, tool_interceptors) for server_name, params in pending),
+        return_exceptions=True,
+    )
+
+    tools: list[BaseTool] = []
+    failures: dict[str, str] = {}
+    for (server_name, _params), result in zip(pending, results, strict=True):
+        if isinstance(result, BaseException):
+            _mark_server_unavailable(server_name, now)
+            failures[server_name] = str(result)
+            logger.warning(
+                "MCP server %s 不可用：%s（该 server 的工具本轮全部丢弃，模型不应假设它们存在）",
+                server_name,
+                result,
+            )
+            continue
+        _mark_server_available(server_name)
+        tools.extend(result)
+
+    if failures:
+        logger.warning(
+            "MCP tool discovery failures: %d/%d server(s) unavailable (%s); %d tool(s) kept from healthy servers",
+            len(failures),
+            len(pending),
+            ", ".join(sorted(failures)),
+            len(tools),
+        )
+    if failures and not tools and len(failures) == len(pending):
+        raise McpToolsUnavailableError(
+            "MCP tool discovery failed for every configured server: " + ", ".join(sorted(failures))
+        )
+    return tools, failures
+
+
 async def get_mcp_tools(
     *,
     extensions_config: ExtensionsConfig | None = None,
@@ -196,7 +311,7 @@ async def get_mcp_tools(
         List of LangChain tools from all enabled MCP servers.
     """
     try:
-        from langchain_mcp_adapters.client import MultiServerMCPClient
+        import langchain_mcp_adapters.client  # noqa: F401 - availability probe
     except ImportError:
         logger.warning("langchain-mcp-adapters not installed. Install it to enable MCP tools: pip install langchain-mcp-adapters")
         return []
@@ -255,15 +370,10 @@ async def get_mcp_tools(
                     exc_info=True,
                 )
 
-        client = MultiServerMCPClient(
-            servers_config,
-            tool_interceptors=tool_interceptors,
-            tool_name_prefix=True,
-        )
-
-        # Get all tools from all servers (discovers tool definitions via
-        # temporary sessions – the persistent-session wrapping is applied below).
-        tools = await client.get_tools()
+        # Discover tool definitions per server (temporary sessions; the
+        # persistent-session wrapping is applied below). A failing server only
+        # loses its own tools and is skipped for a short retry window.
+        tools, _failures = await _discover_tools_isolated(servers_config, tool_interceptors)
         logger.info(f"Successfully loaded {len(tools)} tool(s) from MCP servers")
 
         # Drop tools whose final function name is invalid for the model
@@ -307,6 +417,10 @@ async def get_mcp_tools(
 
         return wrapped_tools
 
+    except McpToolsUnavailableError:
+        # Let the tools cache decide: it keeps the previous tool set alive
+        # instead of overwriting it with an empty list.
+        raise
     except Exception as e:
         logger.error(f"Failed to load MCP tools: {e}", exc_info=True)
         return []

@@ -649,6 +649,9 @@ sandbox:
   # not a secure isolation boundary for shell access. Enable only for fully
   # trusted, single-user local workflows.
   allow_host_bash: false
+  # Provider-specific knobs (image, replicas, container memory/CPU ceilings,
+  # tmpfs mounts, writable-layer thresholds, crash circuit breaker) only apply
+  # to the container providers and are documented under Option 2 below.
   # Optional: Mount additional host directories into the sandbox.
   # Each mount maps a host path to a virtual container path accessible by the agent.
   # mounts:
@@ -670,34 +673,105 @@ sandbox:
 # Executes commands in isolated containers (Docker or Apple Container)
 # On macOS: Automatically prefers Apple Container if available, falls back to Docker
 # On other platforms: Uses Docker
-# Uncomment to use:
+# Uncomment to use. Every number shown below is the documented default, so you
+# only need to uncomment the keys you actually want to change.
 # sandbox:
 #   use: deerflow.community.aio_sandbox:AioSandboxProvider
 #
-#   # Optional: Container image to use (works with both Docker and Apple Container)
+#   # --- Image and port ------------------------------------------------------
+#   # Container image to use (works with both Docker and Apple Container).
 #   # Default: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
 #   # Recommended: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest (works on both x86_64 and arm64)
 #   # image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
 #
-#   # Optional: Base port for sandbox containers (default: 8080)
+#   # Base port for sandbox containers (default: 8080)
 #   # port: 8080
-
-#   # Optional: Maximum number of concurrent sandbox containers (default: 3)
-#   # When the limit is reached the least-recently-used sandbox is evicted to
-#   # make room for new ones. Use a positive integer here; omit this field to use the default.
-#   # One thread always reuses one container (deer-flow-sandbox-<hash>); this
-#   # cap is across different threads, not extra replicas of the same session.
-#   # replicas: 3
 #
-#   # Optional: Idle timeout in seconds before an unused sandbox is destroyed
-#   # (default: 600). Set 0 to disable. Does not evict a sandbox that is still
-#   # receiving tool calls. Docker sandboxes also start with `--ulimit core=0`
-#   # so a crashing process cannot fill the host disk with core dumps.
-#   # idle_timeout: 600
-#
-#   # Optional: Prefix for container names (default: deer-flow-sandbox)
+#   # Prefix for container names (default: deer-flow-sandbox)
 #   # container_prefix: deer-flow-sandbox
 #
+#   # --- Capacity ------------------------------------------------------------
+#   # Maximum number of concurrent sandbox containers (default: 3). When the
+#   # limit is reached the least-recently-used sandbox is evicted to make room
+#   # for new ones. One thread always reuses one container
+#   # (deer-flow-sandbox-<hash>); this cap is across different threads, not
+#   # extra replicas of the same session.
+#   # replicas: 3
+#
+#   # Per-user concurrent sandbox quota (default: 3). Above it, that user's
+#   # oldest idle sandboxes are reclaimed first and only that user's new
+#   # sandbox is rejected; other users are unaffected.
+#   # max_sandboxes_per_user: 3
+#
+#   # Global protection line (default: max(2 * replicas, 8)). Reaching it first
+#   # forces reconciliation against the host container list (stale leases are
+#   # dropped), then reclaims idle sandboxes via LRU, and only then rejects new
+#   # sandboxes. Sandboxes holding a run lease (an in-flight run) are never
+#   # reclaimed.
+#   # max_containers: 8
+#
+#   # --- Per-container resource ceilings ------------------------------------
+#   # Docker memory / CPU ceiling per sandbox (defaults: 4g / 2 CPUs). Keep a
+#   # ceiling so one leaking container cannot drain the host. An empty string
+#   # disables the limit.
+#   # container_memory_limit: "4g"
+#   # container_cpu_limit: "2"
+#
+#   # Docker --shm-size for sandbox containers (default: 2g). Docker's 64m
+#   # default makes Chromium exit immediately; "0" or "" omits the flag and
+#   # restores the old behaviour (rollback path).
+#   # shm_size: "2g"
+#
+#   # --- Writable layer governance ------------------------------------------
+#   # Optional docker --tmpfs mounts, e.g. "/tmp:rw,size=512m" (default: none).
+#   # Before enabling, verify every path already exists in the image with the
+#   # expected ownership/mode: a tmpfs hides the contents of a populated
+#   # directory and can break the sandbox runtime.
+#   # tmpfs_mounts:
+#   #   - "/tmp:rw,size=512m"
+#
+#   # tmpfs size cap for the browser metrics directory only
+#   # (/home/gem/.config/browser/BrowserMetrics). Each .pma file there is ~4 MB
+#   # and has filled the writable layer in the past; only this subdirectory is
+#   # mounted, so the browser profile itself stays on disk. Disabled by default:
+#   # unset, "0" and "" all leave the mount off.
+#   # KEEP THIS DISABLED UNLESS YOU FIRST FIX THE IMAGE: the sandbox image
+#   # creates /home/gem at container start, so Docker pre-creates
+#   # /home/gem/.config as root and the entrypoint then fails with
+#   # "Permission denied" on mkdir (code-server/npm/jupyter config,
+#   # browser/Default). Pre-create /home/gem/.config/browser/BrowserMetrics in
+#   # the image and chown it to 1000:1000 before turning this on.
+#   # browser_metrics_tmpfs: "64m"   # e.g. "64m"; unset/""/"0" = disabled (default)
+#
+#   # Sample each container's writable layer (docker ps -s SIZE) on every idle
+#   # tick and log a warning above this many bytes (default: 0 = disabled).
+#   # disk_usage_warn_bytes: 0
+#   # Destroy a container whose writable layer exceeds this many bytes, but
+#   # ONLY when it holds no run lease — a sandbox with an in-flight run is never
+#   # destroyed; it is reclaimed on a later idle tick once the lease is
+#   # released. Default: 0 = disabled.
+#   # disk_usage_hard_limit_bytes: 0
+#
+#   # --- Lifecycle and crash circuit breaker --------------------------------
+#   # Idle timeout in seconds before an unused sandbox is destroyed (default:
+#   # 600). Set 0 to disable. Does not evict a sandbox that is still receiving
+#   # tool calls. Docker sandboxes also start with `--ulimit core=0` so a
+#   # crashing process cannot fill the host disk with core dumps.
+#   # idle_timeout: 600
+#
+#   # Circuit breaker: after this many rebuild/probe failures for the same
+#   # sandbox inside restart_failure_window_seconds, destroy it and refuse
+#   # rebuilds during restart_cooldown_seconds instead of retrying forever
+#   # (defaults: 5 / 600 / 300; threshold 0 disables the breaker).
+#   # restart_failure_threshold: 5
+#   # restart_failure_window_seconds: 600
+#   # restart_cooldown_seconds: 300
+#   #
+#   # Run leases and heartbeats are built in and not configurable: idle check
+#   # every 60s, heartbeat every 30s, run-lease TTL 90s, process lifecycle
+#   # lease 180s, single-run lease cap 6h.
+#
+#   # --- Mounts and environment ---------------------------------------------
 #   # Optional: Additional mount directories from host to container
 #   # NOTE: Skills directory is automatically mounted from skills.path to skills.container_path
 #   # mounts:
@@ -716,6 +790,14 @@ sandbox:
 #   #   DEBUG: "false"
 #   #   API_KEY: $MY_API_KEY        # Reads from host's MY_API_KEY env var
 #   #   DATABASE_URL: $DATABASE_URL  # Reads from host's DATABASE_URL env var
+#   #   # Chrome inside the container cannot create a zygote namespace
+#   #   # ("Operation not permitted") and exits FATAL, so DeerFlow injects
+#   #   # BROWSER_NO_SANDBOX=--no-sandbox by default; the image's gem.sh expands
+#   #   # it into BROWSER_EXTRA_ARGS. To run Chrome with its own sandbox back on,
+#   #   # uncomment the line below: an explicit empty string is passed through
+#   #   # and expands to "no extra flag" (= opt-out). Do not delete the whole
+#   #   # environment section to opt out — the empty value is the off switch.
+#   #   # BROWSER_NO_SANDBOX: ""
 
 # Option 3: Provisioner-managed AIO Sandbox (docker-compose-dev)
 # Each sandbox_id gets a dedicated Pod in k3s, managed by the provisioner.

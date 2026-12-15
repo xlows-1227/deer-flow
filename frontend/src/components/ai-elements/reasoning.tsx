@@ -169,18 +169,29 @@ export type ReasoningContentProps = ComponentProps<
 };
 
 export const ReasoningContent = memo(
-  ({ className, children, ...props }: ReasoningContentProps) => (
-    <CollapsibleContent
-      className={cn(
-        "mt-4 text-sm",
-        "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground data-[state=closed]:animate-out data-[state=open]:animate-in outline-none",
-        className,
-      )}
-      {...props}
-    >
-      <Streamdown {...reasoningPlugins}>{children}</Streamdown>
-    </CollapsibleContent>
-  ),
+  ({ className, children, ...props }: ReasoningContentProps) => {
+    // 思考内容同样是逐 token 增长的。流式期间如果走 Streamdown，每个 chunk
+    // 都会对全文重新做一遍 markdown parse；这里与主回复保持一致：流式期间
+    // 直接输出纯文本，结束后再解析一次。
+    const context = useContext(ReasoningContext);
+    const isStreaming = context?.isStreaming ?? false;
+    return (
+      <CollapsibleContent
+        className={cn(
+          "mt-4 text-sm",
+          "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground data-[state=closed]:animate-out data-[state=open]:animate-in outline-none",
+          className,
+        )}
+        {...props}
+      >
+        {isStreaming ? (
+          <div className="whitespace-pre-wrap break-words">{children}</div>
+        ) : (
+          <Streamdown {...reasoningPlugins}>{children}</Streamdown>
+        )}
+      </CollapsibleContent>
+    );
+  },
 );
 
 Reasoning.displayName = "Reasoning";

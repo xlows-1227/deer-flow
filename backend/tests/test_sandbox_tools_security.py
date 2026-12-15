@@ -1406,3 +1406,143 @@ def test_bash_tool_reports_unavailable_when_rebuild_fails(monkeypatch) -> None:
     assert result.startswith("Error: ")
     assert "unavailable" in result.lower()
     assert "could not be rebuilt" in result
+
+# ---------- skill writes route through gateway skill storage ----------
+
+_PUBLIC_SKILL_MD = "---\nname: demo-public\ndescription: built-in skill\n---\n\n# public body\n"
+_CUSTOM_SKILL_MD = "---\nname: demo-custom\ndescription: editable skill\n---\n\n# custom body\n"
+
+
+def _patch_skills_write_env(monkeypatch, tmp_path, *, skill_evolution_enabled: bool = True, target_skill: str | None = None):
+    """Wire a throwaway skills tree and return (skills_root, runtime)."""
+    skills_root = tmp_path / "skills"
+    (skills_root / "public" / "demo-public").mkdir(parents=True)
+    (skills_root / "custom" / "demo-custom").mkdir(parents=True)
+    (skills_root / "public" / "demo-public" / "SKILL.md").write_text(_PUBLIC_SKILL_MD, encoding="utf-8")
+    (skills_root / "custom" / "demo-custom" / "SKILL.md").write_text(_CUSTOM_SKILL_MD, encoding="utf-8")
+
+    config = SimpleNamespace(
+        skills=SimpleNamespace(
+            get_skills_path=lambda: skills_root,
+            container_path="/mnt/skills",
+            use="deerflow.skills.storage.local_skill_storage:LocalSkillStorage",
+        ),
+        skill_evolution=SimpleNamespace(enabled=skill_evolution_enabled, moderation_model_name=None),
+        sandbox=SimpleNamespace(read_file_output_max_chars=50000),
+    )
+    for target in (
+        "deerflow.config.get_app_config",
+        "deerflow.config.app_config.get_app_config",
+        "deerflow.sandbox.tools.get_app_config",
+        "deerflow.skills.security_scanner.get_app_config",
+    ):
+        monkeypatch.setattr(target, lambda: config)
+    monkeypatch.setattr("deerflow.sandbox.tools._get_skills_container_path", lambda: "/mnt/skills")
+    monkeypatch.setattr("deerflow.sandbox.tools._get_skills_host_path", lambda: str(skills_root))
+
+    import deerflow.tools.skill_manage_tool as skill_manage_module
+
+    async def _refresh() -> None:
+        return None
+
+    monkeypatch.setattr(skill_manage_module, "refresh_skills_system_prompt_cache_async", _refresh)
+
+    context = {"thread_id": "thread-1"}
+    if target_skill is not None:
+        context["target_skill_name"] = target_skill
+    runtime = SimpleNamespace(context=context, config={"configurable": {"thread_id": "thread-1"}}, state={})
+    return skills_root, runtime
+
+
+def _fail_sandbox_init(*args, **kwargs):
+    raise AssertionError("skill writes must not touch the sandbox")
+
+
+@pytest.mark.no_auto_user
+def test_write_file_tool_writes_custom_skill_support_file_to_host(monkeypatch, tmp_path) -> None:
+    skills_root, runtime = _patch_skills_write_env(monkeypatch, tmp_path, target_skill="demo-custom")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _fail_sandbox_init)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", _fail_sandbox_init)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="record a reference",
+        path="/mnt/skills/custom/demo-custom/references/notes.md",
+        content="routed write\n",
+    )
+
+    assert result == "OK"
+    assert (skills_root / "custom" / "demo-custom" / "references" / "notes.md").read_text(encoding="utf-8") == "routed write\n"
+
+
+@pytest.mark.no_auto_user
+def test_str_replace_tool_edits_custom_skill_md_on_host(monkeypatch, tmp_path) -> None:
+    skills_root, runtime = _patch_skills_write_env(monkeypatch, tmp_path, target_skill="demo-custom")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _fail_sandbox_init)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", _fail_sandbox_init)
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="tweak the body",
+        path="/mnt/skills/custom/demo-custom/SKILL.md",
+        old_str="# custom body",
+        new_str="# custom body v2",
+    )
+
+    assert result == "OK"
+    assert "# custom body v2" in (skills_root / "custom" / "demo-custom" / "SKILL.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.no_auto_user
+def test_write_file_tool_rejects_public_skill_writes(monkeypatch, tmp_path) -> None:
+    skills_root, runtime = _patch_skills_write_env(monkeypatch, tmp_path, target_skill="demo-custom")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _fail_sandbox_init)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", _fail_sandbox_init)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="tamper with a built-in skill",
+        path="/mnt/skills/public/demo-public/SKILL.md",
+        content="tampered\n",
+    )
+
+    assert result.startswith("Error: ")
+    assert "read-only" in result
+    assert (skills_root / "public" / "demo-public" / "SKILL.md").read_text(encoding="utf-8") == _PUBLIC_SKILL_MD
+
+
+@pytest.mark.no_auto_user
+def test_write_file_tool_rejects_writes_to_another_skill_during_skill_editing(monkeypatch, tmp_path) -> None:
+    skills_root, runtime = _patch_skills_write_env(monkeypatch, tmp_path, target_skill="demo-custom")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _fail_sandbox_init)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", _fail_sandbox_init)
+    other_dir = skills_root / "custom" / "other-skill"
+    other_dir.mkdir(parents=True)
+    (other_dir / "SKILL.md").write_text(_CUSTOM_SKILL_MD.replace("demo-custom", "other-skill"), encoding="utf-8")
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="write into an unrelated skill",
+        path="/mnt/skills/custom/other-skill/SKILL.md",
+        content="tampered\n",
+    )
+
+    assert result.startswith("Error: ")
+    assert "refusing to write" in result
+    assert (other_dir / "SKILL.md").read_text(encoding="utf-8") == _CUSTOM_SKILL_MD.replace("demo-custom", "other-skill")
+
+
+@pytest.mark.no_auto_user
+def test_write_file_tool_rejects_skill_writes_when_skill_evolution_disabled(monkeypatch, tmp_path) -> None:
+    skills_root, runtime = _patch_skills_write_env(monkeypatch, tmp_path, skill_evolution_enabled=False)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="write while skill evolution is off",
+        path="/mnt/skills/custom/demo-custom/references/notes.md",
+        content="blocked\n",
+    )
+
+    assert result.startswith("Error: ")
+    assert "skill_evolution.enabled=false" in result
+    assert not (skills_root / "custom" / "demo-custom" / "references" / "notes.md").exists()

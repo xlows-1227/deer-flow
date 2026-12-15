@@ -26,6 +26,15 @@ class SandboxConfig(BaseModel):
         max_sandboxes_per_user: Per-user concurrent sandbox quota (default: 3).
         max_containers: Global container protection line (default: max(2 * replicas, 8)).
         container_memory_limit / container_cpu_limit: Docker resource ceilings per sandbox (defaults: 4g / 2).
+        shm_size: Docker --shm-size for sandbox containers (default: 2g; "0" or "" disables it).
+        browser_metrics_tmpfs: Size cap for a tmpfs mounted only on the container's BrowserMetrics
+            directory (disabled by default: needs an image that pre-creates the directory;
+            "0" or "" keeps it disabled).
+        tmpfs_mounts: Optional docker --tmpfs mounts (disabled by default; verify in-image paths first).
+        disk_usage_warn_bytes / disk_usage_hard_limit_bytes: Writable-layer sampling thresholds
+            (both default 0 = disabled, so a misconfigured limit cannot kill sandboxes).
+        restart_failure_threshold / restart_failure_window_seconds / restart_cooldown_seconds:
+            Crash circuit breaker that stops endless rebuild storms.
         mounts: List of volume mounts to share directories with the container
         environment: Environment variables to inject into the container (values starting with $ are resolved from host env)
     """
@@ -82,6 +91,70 @@ class SandboxConfig(BaseModel):
     container_cpu_limit: str | None = Field(
         default=None,
         description="Docker CPU ceiling per sandbox container (default: 2; empty string disables the limit).",
+    )
+    shm_size: str | None = Field(
+        default=None,
+        description=(
+            "Docker --shm-size for sandbox containers (default: 2g). Chromium crashes when /dev/shm "
+            "is left at the Docker default of 64m. Set to \"0\" or an empty string to omit the flag "
+            "and keep the old behavior."
+        ),
+    )
+    browser_metrics_tmpfs: str | None = Field(
+        default=None,
+        description=(
+            "Size cap (e.g. \"64m\") for a tmpfs mounted on the container's "
+            "/home/gem/.config/browser/BrowserMetrics directory, so runaway .pma files cannot fill "
+            "the writable layer. Disabled by default: only that subdirectory is mounted (the "
+            "browser profile stays on disk), and the mount only works on an image that already "
+            "pre-creates /home/gem/.config/browser/BrowserMetrics with ownership 1000:1000 — "
+            "otherwise Docker pre-creates /home/gem/.config as root and the entrypoint fails with "
+            "\"Permission denied\". Set to \"0\" or an empty string to keep it disabled."
+        ),
+    )
+    tmpfs_mounts: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Optional docker --tmpfs mounts (e.g. '/tmp:rw,size=512m'). Disabled by default. "
+            "Before enabling, verify every path already exists inside the image with the expected "
+            "ownership/mode: mounting tmpfs over a populated directory hides its contents and can "
+            "break the sandbox runtime."
+        ),
+    )
+    disk_usage_warn_bytes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Sample each sandbox container's writable layer size every idle tick and warn above this "
+            "value. 0 (default) disables sampling entirely."
+        ),
+    )
+    disk_usage_hard_limit_bytes: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Destroy a sandbox container whose writable layer exceeds this value, but only when it "
+            "has no run lease (a live run is never interrupted). 0 (default) disables the hard kill."
+        ),
+    )
+    restart_failure_threshold: int = Field(
+        default=5,
+        ge=0,
+        description=(
+            "Circuit breaker: after this many rebuild/probe failures for the same sandbox inside "
+            "restart_failure_window_seconds, destroy it and refuse rebuilds during the cooldown "
+            "instead of retrying forever. 0 disables the breaker."
+        ),
+    )
+    restart_failure_window_seconds: int = Field(
+        default=600,
+        ge=1,
+        description="Sliding window for counting sandbox rebuild/probe failures.",
+    )
+    restart_cooldown_seconds: int = Field(
+        default=300,
+        ge=1,
+        description="How long a tripped sandbox circuit stays open before a rebuild is attempted again.",
     )
     mounts: list[VolumeMountConfig] = Field(
         default_factory=list,

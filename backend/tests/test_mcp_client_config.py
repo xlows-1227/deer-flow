@@ -21,6 +21,7 @@ def test_build_server_params_stdio_success():
         "command": "npx",
         "args": ["-y", "my-mcp-server"],
         "env": {"API_KEY": "secret"},
+        "timeout": 30.0,
     }
 
 
@@ -65,7 +66,14 @@ def test_build_server_params_http_like_success(transport: str):
         "transport": transport,
         "url": "https://example.com/mcp",
         "headers": {"Authorization": "Bearer token"},
+        "timeout": 30.0,
     }
+
+
+def test_build_server_params_forwards_configured_timeout():
+    config = McpServerConfig(type="http", url="https://example.com/mcp", timeout=7.5)
+
+    assert build_server_params("remote-server", config)["timeout"] == 7.5
 
 
 @pytest.mark.parametrize("transport", ["sse", "http"])

@@ -517,8 +517,20 @@ def _build_middlewares(
     # Add ViewImageMiddleware only if the current model supports vision.
     # Use the resolved runtime model_name from make_lead_agent to avoid stale config values.
     model_config = resolved_app_config.get_model_config(model_name) if model_name else None
-    if model_config is not None and getattr(model_config, "supports_vision", False):
+    supports_vision = bool(getattr(model_config, "supports_vision", False)) if model_config is not None else False
+    if supports_vision:
         middlewares.append(ViewImageMiddleware())
+        # Inline this turn's ``file_path`` image parts as data URIs for the
+        # model call only; history keeps the reference (see module docstring).
+        from deerflow.agents.middlewares.file_path_image_middleware import FilePathImageMiddleware
+
+        middlewares.append(FilePathImageMiddleware())
+
+    # Never let images silently reach a model without vision: either the model
+    # really sees them, or the request carries an explicit capability notice.
+    from deerflow.agents.middlewares.vision_capability_middleware import VisionCapabilityMiddleware
+
+    middlewares.append(VisionCapabilityMiddleware(model_name=model_name, supports_vision=supports_vision))
 
     # Add DeferredToolFilterMiddleware to hide deferred tool schemas from model binding
     if resolved_app_config.tool_search.enabled:

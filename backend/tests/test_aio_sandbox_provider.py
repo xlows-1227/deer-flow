@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from deerflow.config.paths import Paths, join_host_path
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 
 # ── ensure_thread_dirs ───────────────────────────────────────────────────────
@@ -1262,3 +1263,36 @@ def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
         "thread_id": "thread-42",
         "user_id": "user-7",
     }
+
+
+# ── container environment defaults (BROWSER_NO_SANDBOX) ──────────────────────
+
+
+def _load_sandbox_environment(aio_mod: Any, monkeypatch: pytest.MonkeyPatch, environment: dict[str, str]) -> dict[str, str]:
+    """Resolve the container environment exactly as the provider would at startup."""
+    sandbox_config = SandboxConfig(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        environment=environment,
+    )
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: SimpleNamespace(sandbox=sandbox_config))
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    return provider._load_config()["environment"]
+
+
+def test_load_config_defaults_browser_no_sandbox(monkeypatch):
+    """Chrome cannot create a zygote namespace in the sandbox, so --no-sandbox defaults on."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+
+    environment = _load_sandbox_environment(aio_mod, monkeypatch, {})
+
+    assert environment["BROWSER_NO_SANDBOX"] == "--no-sandbox"
+
+
+def test_load_config_keeps_explicit_empty_browser_no_sandbox(monkeypatch):
+    """An explicit empty string is the documented opt-out and must not be overwritten."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+
+    environment = _load_sandbox_environment(aio_mod, monkeypatch, {"BROWSER_NO_SANDBOX": "", "NODE_ENV": "production"})
+
+    assert environment["BROWSER_NO_SANDBOX"] == ""
+    assert environment["NODE_ENV"] == "production"

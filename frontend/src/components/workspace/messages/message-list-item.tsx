@@ -138,18 +138,7 @@ function FeedbackButtons({
   );
 }
 
-export function MessageListItem({
-  className,
-  message,
-  isLoading,
-  isStreaming,
-  feedback,
-  runId,
-  threadId,
-  showCopyButton = true,
-  precomputedToolNames,
-  showTimestamp = true,
-}: {
+export type MessageListItemProps = {
   className?: string;
   message: Message;
   isLoading?: boolean;
@@ -160,7 +149,20 @@ export function MessageListItem({
   showCopyButton?: boolean;
   precomputedToolNames?: string[][];
   showTimestamp?: boolean;
-}) {
+};
+
+export function MessageListItem_({
+  className,
+  message,
+  isLoading,
+  isStreaming,
+  feedback,
+  runId,
+  threadId,
+  showCopyButton = true,
+  precomputedToolNames,
+  showTimestamp = true,
+}: MessageListItemProps) {
   const isHuman = message.type === "human";
   const timestamp = formatMessageTime(getMessageTimestamp(message));
   return (
@@ -849,3 +851,47 @@ function ReferencedFileCard({ file }: { file: ReferencedFile }) {
 }
 
 const MessageContent = memo(MessageContent_);
+
+/**
+ * 流式回复时每个 token 都会触发一次父级重渲染；只有正在增长的那条消息
+ * 需要更新。`message` 引用来自 SDK（每个事件生成新对象），因此按引用比较
+ * 就足以让其余历史消息跳过整棵子树（Markdown / 工具卡片 / 复制按钮）。
+ */
+function areMessageListItemPropsEqual(
+  prev: MessageListItemProps,
+  next: MessageListItemProps,
+): boolean {
+  return (
+    prev.className === next.className &&
+    prev.message === next.message &&
+    prev.isLoading === next.isLoading &&
+    prev.isStreaming === next.isStreaming &&
+    prev.threadId === next.threadId &&
+    prev.feedback === next.feedback &&
+    prev.runId === next.runId &&
+    prev.showCopyButton === next.showCopyButton &&
+    prev.showTimestamp === next.showTimestamp &&
+    toolNamesEqual(prev.precomputedToolNames, next.precomputedToolNames)
+  );
+}
+
+function toolNamesEqual(prev?: string[][], next?: string[][]): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j += 1) {
+      if (a[j] !== b[j]) return false;
+    }
+  }
+  return true;
+}
+
+export const MessageListItem = memo(
+  MessageListItem_,
+  areMessageListItemPropsEqual,
+);
+MessageListItem.displayName = "MessageListItem";

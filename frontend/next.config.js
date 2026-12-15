@@ -38,8 +38,13 @@ const config = {
     defaultLocale: "en",
   },
   devIndicators: false,
-  // API rewrites proxy multipart uploads to Gateway; default proxy buffer is too small.
-  proxyClientMaxBodySize: "100mb",
+  experimental: {
+    // API rewrites proxy multipart uploads to Gateway. Next buffers proxied
+    // request bodies and silently truncates anything above this limit (10MB
+    // by default), so keep it high enough for real uploads. This key is only
+    // honored inside `experimental` — see the assertion below.
+    proxyClientMaxBodySize: "100mb",
+  },
   webpack: (config, { dev }) => {
     if (dev) {
       // Docker dev compiles routes on demand and can exceed the default
@@ -101,5 +106,27 @@ const config = {
     return rewrites;
   },
 };
+
+// Next silently ignores unknown top-level config keys. Mis-nesting
+// `proxyClientMaxBodySize` therefore re-caps every proxied upload at the 10MB
+// default and truncates the body instead of returning an error, so fail the
+// build when the option drifts. `tests/unit/next-config.test.ts` additionally
+// checks that this Next.js version still recognizes the key under
+// `experimental` (it is renamed across major releases).
+function assertProxyClientBodySize(nextConfig) {
+  if (nextConfig.proxyClientMaxBodySize !== undefined) {
+    throw new Error(
+      "next.config.js: `proxyClientMaxBodySize` must be nested under `experimental`, not at the top level.",
+    );
+  }
+
+  if (nextConfig.experimental?.proxyClientMaxBodySize === undefined) {
+    throw new Error(
+      "next.config.js: `experimental.proxyClientMaxBodySize` is missing; proxied uploads would be truncated at the 10MB default.",
+    );
+  }
+}
+
+assertProxyClientBodySize(config);
 
 export default withNextra(config);

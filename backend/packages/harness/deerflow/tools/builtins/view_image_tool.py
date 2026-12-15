@@ -27,13 +27,17 @@ _MIME_BY_EXTENSION = {
 # Derived from the shared constant so adding a format only has to happen once.
 # A missing MIME mapping fails loudly at import instead of drifting silently.
 _EXTENSION_TO_MIME = {extension: _MIME_BY_EXTENSION[extension] for extension in sorted(VIEWABLE_IMAGE_EXTENSIONS)}
+# Public alias so gateway-side attachment validation shares the exact same
+# extension table instead of re-deriving it.
+IMAGE_MIME_BY_EXTENSION = _MIME_BY_EXTENSION
 
 
 def _is_allowed_image_virtual_path(image_path: str) -> bool:
     return any(image_path == root or image_path.startswith(f"{root}/") for root in _ALLOWED_IMAGE_VIRTUAL_ROOTS)
 
 
-def _detect_image_mime(image_data: bytes) -> str | None:
+def detect_image_mime(image_data: bytes) -> str | None:
+    """Return the MIME type implied by *image_data* magic bytes, or ``None``."""
     if image_data.startswith(b"\xff\xd8\xff"):
         return "image/jpeg"
     if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -41,6 +45,10 @@ def _detect_image_mime(image_data: bytes) -> str | None:
     if len(image_data) >= 12 and image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+# Backwards-compatible private alias (older call sites and tests).
+_detect_image_mime = detect_image_mime
 
 
 def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None) -> str:

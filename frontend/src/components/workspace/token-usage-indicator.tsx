@@ -2,7 +2,7 @@
 
 import type { Message } from "@langchain/langgraph-sdk";
 import { ChevronDownIcon, CoinsIcon } from "lucide-react";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -39,7 +39,7 @@ interface TokenUsageIndicatorProps {
   className?: string;
 }
 
-export function TokenUsageIndicator({
+export function TokenUsageIndicator_({
   threadId,
   messages,
   pendingMessages,
@@ -164,3 +164,10 @@ function presetKeyToTranslationKey(preset: TokenUsageViewPreset) {
       return preset;
   }
 }
+
+/**
+ * 顶栏 token 统计会扫描整条消息列表（selectHeaderTokenUsage）。
+ * 流式期间 messages/pendingMessages 都来自节流快照，引用稳定时不应重算。
+ */
+export const TokenUsageIndicator = memo(TokenUsageIndicator_);
+TokenUsageIndicator.displayName = "TokenUsageIndicator";
