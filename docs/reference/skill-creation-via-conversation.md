@@ -124,7 +124,7 @@ skill_evolution:
 
 无需独立 skill-creator graph。通过 run `context` 白名单键 `skill_name` 强制只加载 public skill `skill-creator`，agent 使用 `skill_manage` 落盘。
 
-`/mnt/skills` 对 sandbox **只读**；禁止用 `write_file` 写 skill 目录。
+`/mnt/skills` 对 sandbox **只读挂载**；`write_file` / `str_replace` 命中 `/mnt/skills/custom/<name>/...` 时不在容器内落盘，而是改走网关的技能存储（与 `skill_manage`、`PUT /api/skills/custom/{name}/file` 同一条写入通道），`public/` 及其它路径一律拒绝写入。
 
 ### 5.3 REST API
 

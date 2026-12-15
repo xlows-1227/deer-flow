@@ -733,15 +733,15 @@ sandbox:
 #   # tmpfs size cap for the browser metrics directory only
 #   # (/home/gem/.config/browser/BrowserMetrics). Each .pma file there is ~4 MB
 #   # and has filled the writable layer in the past; only this subdirectory is
-#   # mounted, so the browser profile itself stays on disk. "0" or "" disables
-#   # the mount (the code default is "64m").
+#   # mounted, so the browser profile itself stays on disk. Disabled by default:
+#   # unset, "0" and "" all leave the mount off.
 #   # KEEP THIS DISABLED UNLESS YOU FIRST FIX THE IMAGE: the sandbox image
 #   # creates /home/gem at container start, so Docker pre-creates
 #   # /home/gem/.config as root and the entrypoint then fails with
 #   # "Permission denied" on mkdir (code-server/npm/jupyter config,
 #   # browser/Default). Pre-create /home/gem/.config/browser/BrowserMetrics in
 #   # the image and chown it to 1000:1000 before turning this on.
-#   browser_metrics_tmpfs: ""   # explicit "" = disabled; the code default is "64m"
+#   # browser_metrics_tmpfs: "64m"   # e.g. "64m"; unset/""/"0" = disabled (default)
 #
 #   # Sample each container's writable layer (docker ps -s SIZE) on every idle
 #   # tick and log a warning above this many bytes (default: 0 = disabled).

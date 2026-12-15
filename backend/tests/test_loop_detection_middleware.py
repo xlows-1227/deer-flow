@@ -14,7 +14,7 @@ from langchain_core.tools import tool as as_tool
 from pydantic import PrivateAttr
 
 from deerflow.agents.middlewares.loop_detection_middleware import (
-    _HARD_STOP_MSG,
+    _HARD_STOP_PREFIX,
     _MAX_PENDING_WARNINGS_PER_RUN,
     LoopDetectionMiddleware,
     _hash_tool_calls,
@@ -148,6 +148,26 @@ class TestHashToolCalls:
         }
 
         assert _hash_tool_calls([forward_call]) == _hash_tool_calls([reversed_call])
+
+    def test_read_file_different_ranges_hash_differently(self):
+        """Reading distinct line ranges of one file must not look like a repeat."""
+        first_range = {"name": "read_file", "args": {"path": "/tmp/demo.py", "start_line": 1, "end_line": 200}}
+        second_range = {"name": "read_file", "args": {"path": "/tmp/demo.py", "start_line": 201, "end_line": 400}}
+        whole_file = {"name": "read_file", "args": {"path": "/tmp/demo.py"}}
+
+        first_hash = _hash_tool_calls([first_range])
+        assert first_hash != _hash_tool_calls([second_range])
+        # A whole-file read used to collapse into the same bucket as a 1-200 read.
+        assert first_hash != _hash_tool_calls([whole_file])
+        assert _hash_tool_calls([second_range]) != _hash_tool_calls([whole_file])
+
+    def test_read_file_same_range_hashes_stably(self):
+        """Re-reading the exact same range stays detectable."""
+        call = {"name": "read_file", "args": {"path": "/tmp/demo.py", "start_line": 1, "end_line": 200}}
+        same_call = {"name": "read_file", "args": {"path": "/tmp/demo.py", "start_line": "1", "end_line": "200"}}
+
+        assert _hash_tool_calls([call]) == _hash_tool_calls([same_call])
+        assert _hash_tool_calls([call]) == _hash_tool_calls([call])
 
     def test_stringified_non_dict_args_do_not_crash(self):
         non_dict_json_call = {"name": "bash", "args": '"echo hello"'}
@@ -400,7 +420,12 @@ class TestLoopDetection:
         # Hard stop strips tool_calls
         assert isinstance(msgs[0], AIMessage)
         assert msgs[0].tool_calls == []
-        assert _HARD_STOP_MSG in msgs[0].content
+        assert _HARD_STOP_PREFIX in msgs[0].content
+        # The stop text must name the tool and the repeat count, and must not
+        # claim a final answer was produced.
+        assert "bash" in msgs[0].content
+        assert "4 次" in msgs[0].content
+        assert "Producing final answer" not in msgs[0].content
 
     def test_different_calls_dont_trigger(self):
         mw = LoopDetectionMiddleware(warn_threshold=2)
@@ -479,7 +504,7 @@ class TestLoopDetection:
         assert "LOOP DETECTED" in mw._pending_warnings[_pending_key("thread-B")][0]
 
     def test_lru_eviction(self):
-        """Old threads should be evicted when max_tracked_threads is exceeded."""
+        """Old run-scoped entries should be evicted when max_tracked_threads is exceeded."""
         mw = LoopDetectionMiddleware(warn_threshold=2, max_tracked_threads=3)
         call = [_bash_call("ls")]
 
@@ -492,14 +517,14 @@ class TestLoopDetection:
         runtime_new = _make_runtime("thread-new")
         mw._apply(_make_state(tool_calls=call), runtime_new)
 
-        assert "thread-0" not in mw._history
+        assert all(key[0] != "thread-0" for key in mw._history)
         assert all(key[0] != "thread-0" for key in mw._tool_freq)
         assert all(key[0] != "thread-0" for key in mw._tool_freq_warned)
-        assert "thread-new" in mw._history
+        assert _pending_key("thread-new") in mw._history
         assert len(mw._history) == 3
 
     def test_warned_hashes_are_pruned_to_sliding_window(self):
-        """A long-lived thread should not keep every historical warned hash."""
+        """A long-lived run should not keep every historical warned hash."""
         mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=100, window_size=4)
         runtime = _make_runtime()
 
@@ -508,9 +533,9 @@ class TestLoopDetection:
             mw._apply(_make_state(tool_calls=call), runtime)
             mw._apply(_make_state(tool_calls=call), runtime)
 
-        assert len(mw._history["test-thread"]) <= 4
-        assert set(mw._warned["test-thread"]).issubset(set(mw._history["test-thread"]))
-        assert len(mw._warned["test-thread"]) <= 4
+        assert len(mw._history[_pending_key()]) <= 4
+        assert set(mw._warned[_pending_key()]).issubset(set(mw._history[_pending_key()]))
+        assert len(mw._warned[_pending_key()]) <= 4
 
     def test_pending_warning_keys_are_capped(self):
         """Abnormal same-thread runs cannot grow pending-warning keys forever."""
@@ -562,7 +587,259 @@ class TestLoopDetection:
         call = [_bash_call("ls")]
 
         mw._apply(_make_state(tool_calls=call), runtime)
-        assert "default" in mw._history
+        assert ("default", "default") in mw._history
+
+
+_LOGGER_NAME = "deerflow.agents.middlewares.loop_detection_middleware"
+
+
+def _log_records(caplog):
+    """Return only the loop-detection middleware's log records."""
+    return [record for record in caplog.records if record.name == _LOGGER_NAME]
+
+
+def _read_call(path="/mnt/user-data/skills/demo/SKILL.md", start_line=None, end_line=None, call_id="call_read"):
+    args = {"path": path}
+    if start_line is not None:
+        args["start_line"] = start_line
+    if end_line is not None:
+        args["end_line"] = end_line
+    return {"name": "read_file", "id": call_id, "args": args}
+
+
+class TestRunScopedHashWindow:
+    """The hash window and warn set are scoped to (thread_id, run_id).
+
+    Regression: production saw one thread where six consecutive runs were each
+    force-stopped after a *single* identical ``read_file`` because the counter
+    carried over from the previous runs.
+    """
+
+    def test_same_run_same_hash_still_hits_hard_limit(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        runtime = _make_runtime(thread_id="t", run_id="run-1")
+        call = [_bash_call("ls")]
+
+        for _ in range(4):
+            assert mw._apply(_make_state(tool_calls=call), runtime) is None
+
+        result = mw._apply(_make_state(tool_calls=call), runtime)
+        assert result is not None
+        msg = result["messages"][0]
+        assert msg.tool_calls == []
+        assert "5 次" in msg.content
+
+    def test_previous_run_count_does_not_leak_into_new_run(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        run1 = _make_runtime(thread_id="same-thread", run_id="run-1")
+        run2 = _make_runtime(thread_id="same-thread", run_id="run-2")
+        call = [_bash_call("ls")]
+        call_hash = _hash_tool_calls(call)
+
+        # Run 1 accumulates 4 identical calls without stopping.
+        for _ in range(4):
+            assert mw._apply(_make_state(tool_calls=call), run1) is None
+        assert mw._history[("same-thread", "run-1")].count(call_hash) == 4
+
+        # Run 2 starts from zero: its very first call can never be a hard stop,
+        # even though the thread already saw 4 identical calls.
+        assert mw._apply(_make_state(tool_calls=call), run2) is None
+        assert mw._history[("same-thread", "run-2")] == [call_hash]
+
+    def test_cross_run_repetition_only_soft_hints(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        call = [_bash_call("ls")]
+        run1 = _make_runtime(thread_id="same-thread", run_id="run-1")
+        run2 = _make_runtime(thread_id="same-thread", run_id="run-2")
+
+        assert mw._apply(_make_state(tool_calls=call), run1) is None
+        mw.after_agent({"messages": []}, run1)
+        assert mw._history == OrderedDict()
+
+        # A new run repeating that exact call only gets a soft hint.
+        assert mw._apply(_make_state(tool_calls=call), run2) is None
+        queued = mw._pending_warnings[_pending_key("same-thread", "run-2")]
+        assert len(queued) == 1
+        assert "LOOP HINT" in queued[0]
+        assert "2 consecutive runs" in queued[0]
+
+        # The hint is per-run, not per-call, and the run keeps going.
+        assert mw._apply(_make_state(tool_calls=call), run2) is None
+        assert len(mw._pending_warnings[_pending_key("same-thread", "run-2")]) == 1
+
+    def test_warn_rearms_in_new_run(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=10)
+        run1 = _make_runtime(thread_id="t", run_id="run-1")
+        run2 = _make_runtime(thread_id="t", run_id="run-2")
+        call_1 = [_bash_call("ls")]
+        call_2 = [_bash_call("pwd")]
+
+        for _ in range(3):
+            mw._apply(_make_state(tool_calls=call_1), run1)
+        assert len(mw._pending_warnings[_pending_key("t", "run-1")]) == 1
+
+        mw.after_agent({"messages": []}, run1)
+
+        # Below the threshold again in the new run: no warning yet.
+        for _ in range(2):
+            assert mw._apply(_make_state(tool_calls=call_2), run2) is None
+        assert not mw._pending_warnings.get(_pending_key("t", "run-2"))
+
+        # The same hash now warns again in the new run.
+        assert mw._apply(_make_state(tool_calls=call_2), run2) is None
+        queued = mw._pending_warnings[_pending_key("t", "run-2")]
+        assert len(queued) == 1
+        assert "LOOP DETECTED" in queued[0]
+
+    def test_before_agent_restarts_hash_window(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3)
+        runtime = _make_runtime(thread_id="t", run_id="same-run")
+        call = [_bash_call("ls")]
+
+        for _ in range(2):
+            assert mw._apply(_make_state(tool_calls=call), runtime) is None
+
+        mw.before_agent({"messages": []}, runtime)
+        assert mw._history == OrderedDict()
+        assert mw._warned == {}
+
+        # Without the reset the 3rd total call would hard-stop.
+        for _ in range(2):
+            assert mw._apply(_make_state(tool_calls=call), runtime) is None
+
+    def test_run_end_clears_run_state(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=10)
+        runtime = _make_runtime(thread_id="t", run_id="run-1")
+        call = [_bash_call("ls")]
+
+        mw._apply(_make_state(tool_calls=call), runtime)
+        mw._apply(_make_state(tool_calls=call), runtime)
+        assert mw._history[_pending_key("t", "run-1")]
+        assert mw._pending_warnings[_pending_key("t", "run-1")]
+        assert _pending_key("t", "run-1") in mw._tool_freq
+
+        mw.after_agent({"messages": []}, runtime)
+
+        assert mw._history == OrderedDict()
+        assert mw._warned == {}
+        assert _pending_key("t", "run-1") not in mw._tool_freq
+        assert mw._pending_warnings == {}
+        assert mw._pending_warning_touch_order == OrderedDict()
+        # Only the trailing hash survives, for the cross-run soft hint.
+        assert mw._cross_run["t"] == (_hash_tool_calls(call), 1)
+
+    def test_cross_run_state_is_lru_bounded(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5, max_tracked_threads=2)
+        call = [_bash_call("ls")]
+
+        for i in range(5):
+            runtime = _make_runtime(thread_id=f"thread-{i}", run_id="run-1")
+            mw._apply(_make_state(tool_calls=call), runtime)
+            mw.after_agent({"messages": []}, runtime)
+
+        assert len(mw._cross_run) == mw.max_tracked_threads
+        assert "thread-4" in mw._cross_run
+        assert "thread-0" not in mw._cross_run
+
+    def test_read_file_different_ranges_do_not_trip_hard_stop(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=3, tool_freq_warn=100, tool_freq_hard_limit=200)
+        runtime = _make_runtime()
+
+        for start in (1, 21, 41, 61):
+            call = [_read_call(start_line=start, end_line=start + 19, call_id=f"c{start}")]
+            assert mw._apply(_make_state(tool_calls=call), runtime) is None
+
+    def test_read_file_same_range_still_trips_hard_stop(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3, tool_freq_warn=100, tool_freq_hard_limit=200)
+        runtime = _make_runtime()
+
+        for i in range(2):
+            assert mw._apply(_make_state(tool_calls=[_read_call(start_line=1, end_line=200, call_id=f"c{i}")]), runtime) is None
+
+        result = mw._apply(_make_state(tool_calls=[_read_call(start_line=1, end_line=200, call_id="c2")]), runtime)
+        assert result is not None
+        msg = result["messages"][0]
+        assert msg.tool_calls == []
+        assert "read_file" in msg.content
+
+
+class TestLoopDetectionLogging:
+    """Hard stops, warns and cross-run hints must be locatable from the log body."""
+
+    def test_hard_stop_log_has_hash_tools_and_keys(self, caplog):
+        import logging
+
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=2, tool_freq_warn=100, tool_freq_hard_limit=200)
+        runtime = _make_runtime(thread_id="thread-log", run_id="run-log")
+        call = [_read_call(call_id="c1")]
+
+        with caplog.at_level(logging.ERROR, logger=_LOGGER_NAME):
+            mw._apply(_make_state(tool_calls=call), runtime)
+            result = mw._apply(_make_state(tool_calls=call), runtime)
+
+        assert result is not None
+        record = _log_records(caplog)[-1]
+        message = record.getMessage()
+        assert "call_hash=" in message
+        assert "keys=" in message
+        assert "read_file:path=/mnt/user-data/skills/demo/SKILL.md:range=all" in message
+        assert "tools=['read_file']" in message
+        assert record.call_hash
+        assert record.keys == ["read_file:path=/mnt/user-data/skills/demo/SKILL.md:range=all"]
+
+    def test_warn_log_has_hash_tools_and_keys(self, caplog):
+        import logging
+
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=10, tool_freq_warn=100, tool_freq_hard_limit=200)
+        runtime = _make_runtime(thread_id="thread-log", run_id="run-log")
+        call = [_read_call(call_id="c1")]
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+            mw._apply(_make_state(tool_calls=call), runtime)
+            assert mw._apply(_make_state(tool_calls=call), runtime) is None
+
+        record = _log_records(caplog)[-1]
+        message = record.getMessage()
+        assert record.levelname == "WARNING"
+        assert "count=2" in message
+        assert "call_hash=" in message
+        assert "read_file:path=/mnt/user-data/skills/demo/SKILL.md:range=all" in message
+
+    def test_cross_run_hint_log_has_hash_and_streak(self, caplog):
+        import logging
+
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        call = [_bash_call("ls")]
+        run1 = _make_runtime(thread_id="thread-log", run_id="run-1")
+        run2 = _make_runtime(thread_id="thread-log", run_id="run-2")
+
+        mw._apply(_make_state(tool_calls=call), run1)
+        mw.after_agent({"messages": []}, run1)
+
+        with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+            mw._apply(_make_state(tool_calls=call), run2)
+
+        message = _log_records(caplog)[-1].getMessage()
+        assert "Cross-run repetition" in message
+        assert "call_hash=" in message
+        assert "consecutive_runs=2" in message
+
+    def test_large_tool_payload_is_truncated_in_logs(self, caplog):
+        import logging
+
+        big_content = "x" * 5000
+        call = [{"name": "write_file", "id": "w1", "args": {"path": "/tmp/big.py", "content": big_content}}]
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=2, tool_freq_warn=100, tool_freq_hard_limit=200)
+        runtime = _make_runtime(thread_id="thread-log", run_id="run-log")
+
+        with caplog.at_level(logging.ERROR, logger=_LOGGER_NAME):
+            mw._apply(_make_state(tool_calls=call), runtime)
+            mw._apply(_make_state(tool_calls=call), runtime)
+
+        message = _log_records(caplog)[-1].getMessage()
+        assert big_content not in message
+        assert "…" in message
+        assert len(message) < 600
 
 
 class TestLoopDetectionAgentGraphIntegration:
@@ -658,6 +935,75 @@ class TestLoopDetectionAgentGraphIntegration:
         assert mw._pending_warning_touch_order == OrderedDict()
 
 
+class TestProductionReplayAcrossRuns:
+    """Replay the production failure shape through the real agent graph.
+
+    One thread, five consecutive runs, each run issuing exactly one identical
+    ``read_file`` call — the shape that used to force-stop six runs in a row.
+    No run may be force-stopped, and tool calls must actually execute.
+    """
+
+    def test_five_runs_with_one_identical_read_file_are_never_hard_stopped(self):
+        @as_tool
+        def read_file(
+            description: str,
+            path: str,
+            start_line: int | None = None,
+            end_line: int | None = None,
+        ) -> str:
+            """Read a fake skill file."""
+            return "skill body"
+
+        run_tool_calls = [
+            [
+                {
+                    "name": "read_file",
+                    "id": f"call_read_{i}",
+                    "args": {"description": "read skill", "path": "/mnt/user-data/skills/demo/SKILL.md"},
+                }
+            ]
+            for i in range(5)
+        ]
+        responses = []
+        for i in range(5):
+            responses.append(AIMessage(content="", tool_calls=run_tool_calls[i]))
+            responses.append(AIMessage(content=f"run-{i + 1} answer"))
+
+        mw = LoopDetectionMiddleware(
+            warn_threshold=3,
+            hard_limit=5,
+            window_size=20,
+            tool_freq_warn=30,
+            tool_freq_hard_limit=50,
+        )
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        graph = create_agent(model=model, tools=[read_file], middleware=[mw])
+
+        for i in range(5):
+            result = graph.invoke(
+                {"messages": [("user", f"continue run {i + 1}")]},
+                context={"thread_id": "prod-thread", "run_id": f"prod-run-{i + 1}"},
+                config={"recursion_limit": 20},
+            )
+            messages = result["messages"]
+            assert messages[-1].content == f"run-{i + 1} answer"
+            assert not any(isinstance(m, AIMessage) and _HARD_STOP_PREFIX in str(m.content) for m in messages)
+            # The read actually ran: tool_calls were not stripped by a hard stop.
+            assert any(isinstance(m, ToolMessage) and m.name == "read_file" for m in messages)
+            # Run-scoped state does not leak across the run boundary.
+            assert mw._history == OrderedDict()
+
+        # Runs 2..5 were not stopped; each only received one soft cross-run hint.
+        assert len(model.seen_messages) == 10
+        for i in range(1, 5):
+            first_call = model.seen_messages[2 * i]
+            assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in first_call)
+            second_call = model.seen_messages[2 * i + 1]
+            hints = [m for m in second_call if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+            assert len(hints) == 1
+            assert "LOOP HINT" in hints[0].content
+
+
 class TestAppendText:
     """Unit tests for LoopDetectionMiddleware._append_text."""
 
@@ -734,7 +1080,7 @@ class TestHardStopWithListContent:
         assert isinstance(msg.content, list)
         assert len(msg.content) == 3
         assert msg.content[2]["type"] == "text"
-        assert _HARD_STOP_MSG in msg.content[2]["text"]
+        assert _HARD_STOP_PREFIX in msg.content[2]["text"]
 
     def test_hard_stop_with_none_content(self):
         """Hard stop on None content should produce a plain string."""
@@ -750,7 +1096,7 @@ class TestHardStopWithListContent:
         assert result is not None
         msg = result["messages"][0]
         assert isinstance(msg.content, str)
-        assert _HARD_STOP_MSG in msg.content
+        assert _HARD_STOP_PREFIX in msg.content
 
     def test_hard_stop_with_str_content(self):
         """Hard stop on str content should concatenate the stop message."""
@@ -766,7 +1112,7 @@ class TestHardStopWithListContent:
         msg = result["messages"][0]
         assert isinstance(msg.content, str)
         assert msg.content.startswith("thinking...")
-        assert _HARD_STOP_MSG in msg.content
+        assert _HARD_STOP_PREFIX in msg.content
 
     def test_hard_stop_clears_raw_tool_call_metadata(self):
         """Forced-stop messages must not retain provider-level raw tool-call payloads."""
@@ -1109,7 +1455,7 @@ class TestToolFrequencyDetection:
         assert result is not None
         msg = result["messages"][0]
         assert isinstance(msg, AIMessage)
-        assert _HARD_STOP_MSG in msg.content
+        assert _HARD_STOP_PREFIX in msg.content
 
 
 class TestFromConfig:

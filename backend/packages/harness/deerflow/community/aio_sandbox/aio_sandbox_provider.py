@@ -58,7 +58,12 @@ DEFAULT_CONTAINER_CPU_LIMIT = "2"
 # Docker's default 64m /dev/shm crashes Chromium inside the sandbox.
 DEFAULT_SHM_SIZE = "2g"
 # Cap the browser metrics directory so .pma files cannot fill the writable layer.
-DEFAULT_BROWSER_METRICS_TMPFS = "64m"
+# Disabled by default: the current sandbox image creates /home/gem at container
+# start, so Docker pre-creates /home/gem/.config as root and the entrypoint then
+# fails with "Permission denied". Set an explicit size (e.g. "64m") only after
+# the image pre-creates /home/gem/.config/browser/BrowserMetrics and chowns it
+# to 1000:1000.
+DEFAULT_BROWSER_METRICS_TMPFS = ""
 # Chrome cannot create a zygote namespace inside the sandbox and FATAL-aborts;
 # gem.sh expands this into BROWSER_EXTRA_ARGS (empty string = no extra flag).
 DEFAULT_BROWSER_NO_SANDBOX = "--no-sandbox"
@@ -85,8 +90,12 @@ DEFAULT_RESTART_FAILURE_THRESHOLD = 5
 DEFAULT_RESTART_FAILURE_WINDOW_SECONDS = 600
 DEFAULT_RESTART_COOLDOWN_SECONDS = 300
 # Browser metrics files grow without bound inside the container; removing them
-# once per cold start is best-effort and never blocks startup.
-BROWSER_METRICS_CLEANUP_COMMAND = "rm -f ~/.config/browser/BrowserMetrics 2>/dev/null || true"
+# once per cold start is best-effort and never blocks startup. The target is a
+# directory of ~4MB .pma files, so it needs -r. stderr is merged into stdout and
+# a marker is echoed only on success, so a failed cleanup is logged instead of
+# being swallowed.
+BROWSER_METRICS_CLEANUP_COMMAND = "rm -rf ~/.config/browser/BrowserMetrics 2>&1 && echo BROWSER_METRICS_CLEANED"
+BROWSER_METRICS_CLEANUP_MARKER = "BROWSER_METRICS_CLEANED"
 # Successful container probes are cached for this long. The tool fast path pays
 # at most one `docker inspect` + one HTTP probe per sandbox per window.
 AIO_SANDBOX_PROBE_TTL_SECONDS = 15.0
@@ -428,6 +437,7 @@ class AioSandboxProvider(SandboxProvider):
                 DEFAULT_SHM_SIZE,
             ),
             # tmpfs hard cap for BrowserMetrics only (never the whole profile).
+            # Disabled unless configured explicitly; see DEFAULT_BROWSER_METRICS_TMPFS.
             "browser_metrics_tmpfs": self._resolve_docker_option(
                 getattr(sandbox_config, "browser_metrics_tmpfs", None),
                 DEFAULT_BROWSER_METRICS_TMPFS,
@@ -930,14 +940,26 @@ class AioSandboxProvider(SandboxProvider):
 
     @staticmethod
     def _cleanup_browser_metrics_best_effort(sandbox: Sandbox | None) -> None:
-        """Delete the container's browser metrics file; never fail a cold start."""
+        """Delete the container's browser metrics directory; never fail a cold start."""
         if sandbox is None:
             return
+        sandbox_id = getattr(sandbox, "id", None)
         try:
-            sandbox.execute_command(BROWSER_METRICS_CLEANUP_COMMAND)
-            logger.info("Cleaned browser metrics after sandbox cold start", extra={"sandbox_id": getattr(sandbox, "id", None)})
+            output = sandbox.execute_command(BROWSER_METRICS_CLEANUP_COMMAND)
         except Exception:
-            logger.debug("Browser metrics cleanup failed after cold start", exc_info=True)
+            logger.warning(
+                "Browser metrics cleanup command failed after sandbox cold start",
+                extra={"sandbox_id": sandbox_id},
+                exc_info=True,
+            )
+            return
+        if BROWSER_METRICS_CLEANUP_MARKER not in (output or ""):
+            logger.warning(
+                "Browser metrics cleanup did not succeed after sandbox cold start",
+                extra={"sandbox_id": sandbox_id, "command_output": (output or "")[-500:]},
+            )
+            return
+        logger.info("Cleaned browser metrics after sandbox cold start", extra={"sandbox_id": sandbox_id})
 
     # ── Crash circuit breaker ────────────────────────────────────────────
 

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import os
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -113,11 +116,83 @@ def test_backend_sampling_errors_are_swallowed():
 def test_browser_metrics_cleanup_runs_the_expected_command():
     commands = []
 
+    def record(command: str) -> str:
+        commands.append(command)
+        return aio_mod.BROWSER_METRICS_CLEANUP_MARKER
+
     provider = _provider()
-    provider._cleanup_browser_metrics_best_effort(SimpleNamespace(execute_command=commands.append, id="sbx"))
+    provider._cleanup_browser_metrics_best_effort(SimpleNamespace(execute_command=record, id="sbx"))
 
     assert commands == [aio_mod.BROWSER_METRICS_CLEANUP_COMMAND]
     assert "~/.config/browser/BrowserMetrics" in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
+    # The target is a directory of .pma files, so a plain `rm -f` never removed it.
+    assert "-r" in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
+
+
+def _find_posix_shell() -> str | None:
+    for candidate in (shutil.which("sh"), r"C:\Program Files\Git\usr\bin\sh.exe", r"C:\Program Files\Git\bin\bash.exe"):
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _run_cleanup_locally(target: Path) -> subprocess.CompletedProcess[str]:
+    shell = _find_posix_shell()
+    # Git-for-Windows sh only finds rm when its own bin dir is on PATH.
+    env = {**os.environ, "PATH": f"{Path(shell).parent}{os.pathsep}{os.environ.get('PATH', '')}"}
+    return subprocess.run(
+        [shell, "-c", _local_cleanup_command(target)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+
+
+def _local_cleanup_command(target: Path) -> str:
+    """The shipping command with ``~/.config/browser/BrowserMetrics`` pointed at a temp dir."""
+    return aio_mod.BROWSER_METRICS_CLEANUP_COMMAND.replace(
+        "~/.config/browser/BrowserMetrics",
+        str(target).replace("\\", "/"),
+        1,
+    )
+
+
+def test_browser_metrics_cleanup_command_really_removes_the_directory(tmp_path: Path):
+    if _find_posix_shell() is None:
+        pytest.skip("no POSIX shell available to execute the cleanup command")
+
+    metrics_dir = tmp_path / ".config" / "browser" / "BrowserMetrics"
+    metrics_dir.mkdir(parents=True)
+    (metrics_dir / "chrome_debug.pma").write_text("metrics", encoding="utf-8")
+
+    result = _run_cleanup_locally(metrics_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert aio_mod.BROWSER_METRICS_CLEANUP_MARKER in result.stdout
+    assert not metrics_dir.exists()
+
+
+def test_browser_metrics_cleanup_command_tolerates_a_missing_path(tmp_path: Path):
+    if _find_posix_shell() is None:
+        pytest.skip("no POSIX shell available to execute the cleanup command")
+
+    missing = tmp_path / "does-not-exist" / "BrowserMetrics"
+
+    result = _run_cleanup_locally(missing)
+
+    assert result.returncode == 0, result.stderr
+    assert aio_mod.BROWSER_METRICS_CLEANUP_MARKER in result.stdout
+
+
+def test_browser_metrics_cleanup_logs_a_warning_when_it_fails(caplog):
+    output = "rm: cannot remove '/home/gem/.config/browser/BrowserMetrics': Permission denied"
+    provider = _provider()
+
+    with caplog.at_level("WARNING"):
+        provider._cleanup_browser_metrics_best_effort(SimpleNamespace(execute_command=lambda _command: output, id="sbx"))
+
+    assert any("did not succeed" in record.message for record in caplog.records if record.levelname == "WARNING")
 
 
 def test_browser_metrics_cleanup_never_breaks_startup():
@@ -191,6 +266,62 @@ def test_trip_destroys_the_sandbox():
 
 
 # ── tmpfs is opt-in ─────────────────────────────────────────────────────────
+
+
+def _resolved_browser_metrics_tmpfs(monkeypatch: pytest.MonkeyPatch, **sandbox_kwargs) -> str:
+    """Resolve the option through the provider's real config-loading path."""
+    sandbox_config = SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", **sandbox_kwargs)
+    monkeypatch.setattr(aio_mod, "get_app_config", lambda: SimpleNamespace(sandbox=sandbox_config))
+    provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+    return provider._load_config()["browser_metrics_tmpfs"]
+
+
+def _docker_run_command(browser_metrics_tmpfs: str | None) -> list[str]:
+    local_backend = importlib.import_module("deerflow.community.aio_sandbox.local_backend")
+    commands: list[list[str]] = []
+
+    class _Result:
+        returncode = 0
+        stdout = "container-id\n"
+        stderr = ""
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(list(cmd))
+        return _Result()
+
+    original_run = local_backend.subprocess.run
+    local_backend.subprocess.run = fake_run
+    try:
+        backend = local_backend.LocalContainerBackend(
+            image="all-in-one-sandbox:1.11.0",
+            base_port=18080,
+            container_prefix="deer-flow-sandbox",
+            config_mounts=[],
+            environment={},
+            browser_metrics_tmpfs=browser_metrics_tmpfs,
+        )
+        backend._runtime = "docker"
+        backend._start_container("deer-flow-sandbox-sbx-1", 18081)
+    finally:
+        local_backend.subprocess.run = original_run
+
+    return next(cmd for cmd in commands if "--name" in cmd)
+
+
+def test_browser_metrics_tmpfs_is_disabled_when_not_configured(monkeypatch):
+    resolved = _resolved_browser_metrics_tmpfs(monkeypatch)
+
+    assert resolved == ""
+    assert "--tmpfs" not in _docker_run_command(resolved)
+
+
+def test_browser_metrics_tmpfs_mounts_when_configured(monkeypatch):
+    resolved = _resolved_browser_metrics_tmpfs(monkeypatch, browser_metrics_tmpfs="64m")
+
+    assert resolved == "64m"
+    run_command = _docker_run_command(resolved)
+    assert "--tmpfs" in run_command
+    assert "/home/gem/.config/browser/BrowserMetrics:size=64m" in run_command
 
 
 def test_tmpfs_mounts_are_passed_to_docker_only_when_configured(tmp_path: Path):

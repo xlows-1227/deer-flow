@@ -266,6 +266,94 @@ def _list_skills_dir_from_host(requested_path: str) -> str:
     return _truncate_ls_output("\n".join(container_entries), max_chars)
 
 
+def _custom_skill_write_target(path: str) -> tuple[str, str]:
+    """Resolve a virtual skills path to a writable ``(skill_name, relative_path)``.
+
+    Only ``<skills-container>/custom/<skill-name>/<file>`` is writable. Public
+    (built-in) skills and every other path under the skills root stay read-only,
+    so a write can never leak into another skill by accident.
+    """
+    container = _get_skills_container_path().rstrip("/")
+    prefix = f"{container}/"
+    relative = path[len(prefix) :] if path.startswith(prefix) else ""
+    parts = [part for part in relative.replace("\\", "/").split("/") if part]
+    if len(parts) >= 3 and parts[0] == "custom":
+        return parts[1], "/".join(parts[2:])
+    raise PermissionError(
+        f"Skills are read-only at {path}. Only '{container}/custom/<skill-name>/<file>' accepts writes; "
+        "create or change a skill with the skill_manage tool."
+    )
+
+
+def _target_skill_name(runtime: Runtime | None) -> str | None:
+    """Return the skill opened in the skill editor, when the run declares one."""
+    context = getattr(runtime, "context", None)
+    if not isinstance(context, dict):
+        return None
+    value = context.get("target_skill_name")
+    return str(value) if value else None
+
+
+def _write_skills_file(runtime: Runtime | None, path: str, content: str, *, append: bool = False) -> None:
+    """Write a custom skill file through the gateway skill storage API.
+
+    ``/mnt/skills`` is mounted read-only in every sandbox, so a write issued
+    inside the container can only fail with ``OSError``. Skill files are owned
+    by the gateway, which already persists them through
+    ``PUT /api/skills/custom/{name}/file`` and the ``skill_manage`` tool. Reads
+    already bypass the sandbox (``_read_skills_file_from_host``); this is the
+    symmetric half for writes, so ``write_file`` / ``str_replace`` on a skill
+    path land in the host skills directory instead of dying on the ro mount.
+    """
+    skill_name, relative_path = _custom_skill_write_target(path)
+
+    try:
+        evolution_enabled = bool(get_app_config().skill_evolution.enabled)
+    except Exception:
+        evolution_enabled = False
+    if not evolution_enabled:
+        raise PermissionError(
+            f"Skill editing is disabled (skill_evolution.enabled=false), so {path} cannot be written. "
+            "Ask the user to enable it or to edit the skill in Skill management."
+        )
+
+    target_skill = _target_skill_name(runtime)
+    if target_skill and target_skill != skill_name:
+        raise PermissionError(
+            f"This conversation edits skill '{target_skill}'; refusing to write '{path}'. "
+            f"Use the skill_manage tool with name='{target_skill}'."
+        )
+
+    if append:
+        from deerflow.skills.storage import get_or_new_skill_storage
+
+        try:
+            existing = get_or_new_skill_storage().read_custom_skill_file(skill_name, relative_path)
+        except FileNotFoundError:
+            existing = ""
+        content = f"{existing}{content}"
+
+    from deerflow.tools.skill_manage_tool import skill_manage_tool
+
+    # Reuse skill_manage so validation, the content security scan, the history
+    # record, the "unscanned" marker and the prompt-cache refresh behave exactly
+    # as they do for the sanctioned skill-editing channel.
+    skill_manage_tool.func(runtime, "write_file", skill_name, content, relative_path)
+
+
+def _read_skills_file_for_rewrite(path: str) -> str:
+    """Read a custom skill file in full, bypassing sandbox read truncation."""
+    from deerflow.skills.storage import get_or_new_skill_storage
+
+    skill_name, relative_path = _custom_skill_write_target(path)
+    return get_or_new_skill_storage().read_custom_skill_file(skill_name, relative_path)
+
+
+def _format_skills_write_error(error: Exception) -> str:
+    """Surface skill write failures with their actionable message intact."""
+    return _truncate_write_file_error_detail(f"Error: {error}", _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS)
+
+
 def _is_acp_workspace_path(path: str) -> bool:
     """Check if a path is under the ACP workspace virtual path."""
     return path == _ACP_WORKSPACE_VIRTUAL_PATH or path.startswith(f"{_ACP_WORKSPACE_VIRTUAL_PATH}/")
@@ -1937,6 +2025,9 @@ def write_file_tool(
 ) -> str:
     """Write text content to a file. By default this overwrites the target file; set append to true to add content to the end without replacing existing content.
 
+    Files under the skills mount are written through the gateway skill storage: only
+    '<skills container>/custom/<skill-name>/<file>' accepts writes, public skills stay read-only.
+
     Args:
         description: Explain why you are writing to this file in short words. ALWAYS PROVIDE THIS PARAMETER FIRST.
         path: The **absolute** path to the file to write to. ALWAYS PROVIDE THIS PARAMETER SECOND.
@@ -1945,6 +2036,12 @@ def write_file_tool(
     """
     try:
         requested_path = path
+        if _is_skills_path(requested_path):
+            try:
+                _write_skills_file(runtime, requested_path, content, append=append)
+            except (PermissionError, FileNotFoundError, IsADirectoryError, ValueError) as e:
+                return _format_skills_write_error(e)
+            return "OK"
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
         if is_local_sandbox(runtime):
@@ -1981,6 +2078,8 @@ async def _write_file_tool_async(
     content: str,
     append: bool = False,
 ) -> str:
+    if _is_skills_path(path):
+        return await asyncio.to_thread(write_file_tool.func, runtime, description, path, content, append)
     return await _run_sync_tool_after_async_sandbox_init(write_file_tool.func, runtime, description, path, content, append)
 
 
@@ -1999,6 +2098,9 @@ def str_replace_tool(
     """Replace a substring in a file with another substring.
     If `replace_all` is False (default), the substring to replace must appear **exactly once** in the file.
 
+    Files under the skills mount are read and written through the gateway skill storage: only
+    '<skills container>/custom/<skill-name>/<file>' accepts writes, public skills stay read-only.
+
     Args:
         description: Explain why you are replacing the substring in short words. ALWAYS PROVIDE THIS PARAMETER FIRST.
         path: The **absolute** path to the file to replace the substring in. ALWAYS PROVIDE THIS PARAMETER SECOND.
@@ -2007,9 +2109,19 @@ def str_replace_tool(
         replace_all: Whether to replace all occurrences of the substring. If False, only the first occurrence will be replaced. Default is False.
     """
     try:
+        requested_path = path
+        if _is_skills_path(requested_path):
+            try:
+                content = _read_skills_file_for_rewrite(requested_path)
+                if old_str not in content:
+                    return f"Error: String to replace not found in file: {requested_path}"
+                content = content.replace(old_str, new_str) if replace_all else content.replace(old_str, new_str, 1)
+                _write_skills_file(runtime, requested_path, content)
+            except (PermissionError, FileNotFoundError, IsADirectoryError, ValueError) as e:
+                return _format_skills_write_error(e)
+            return "OK"
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
-        requested_path = path
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)
@@ -2046,6 +2158,8 @@ async def _str_replace_tool_async(
     new_str: str,
     replace_all: bool = False,
 ) -> str:
+    if _is_skills_path(path):
+        return await asyncio.to_thread(str_replace_tool.func, runtime, description, path, old_str, new_str, replace_all)
     return await _run_sync_tool_after_async_sandbox_init(
         str_replace_tool.func,
         runtime,
