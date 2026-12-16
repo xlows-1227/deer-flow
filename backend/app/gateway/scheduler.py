@@ -25,6 +25,7 @@ from app.gateway.services import (
     normalize_input,
     resolve_agent_factory,
 )
+from app.gateway.skill_access import load_shared_skill_grants
 from deerflow.config.app_config import get_app_config
 from deerflow.config.effective_config import build_effective_app_config, effective_app_config_scope
 from deerflow.runtime import DisconnectMode, RunContext, RunRecord, RunStatus, run_agent
@@ -542,6 +543,15 @@ class SchedulerService:
         config = build_run_config(thread_id, request_config, metadata, assistant_id="lead_agent")
         merge_run_context_overrides(config, context)
         config.setdefault("context", {}).update({"thread_id": thread_id, "user_id": user_id})
+        # Scheduled runs bypass the Gateway Run path, so resolve the owner's
+        # shared-skill grants here — recomputed per execution so a revoked
+        # share or a disabled skill takes effect on the next scheduled fire.
+        scheduled_grants = await load_shared_skill_grants(
+            config=get_app_config(),
+            user_id=user_id,
+            share_repo=getattr(self._app.state, "skill_share_repo", None),
+        )
+        config["context"]["skill_grants"] = [grant.to_context_payload() for grant in scheduled_grants]
         failure_tracker = _ScheduledTaskFailureTracker()
         config.setdefault("callbacks", []).append(failure_tracker)
 

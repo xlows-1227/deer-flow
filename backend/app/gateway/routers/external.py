@@ -36,6 +36,7 @@ from app.gateway.external.skill_policy import (
 )
 from app.gateway.routers.thread_runs import RunCreateRequest
 from app.gateway.services import start_run
+from app.gateway.skill_access import load_shared_skill_grants
 from deerflow.persistence.external_conversation import (
     ExternalConversationExistsError,
     ExternalConversationRepository,
@@ -56,6 +57,15 @@ def _require_scope(request: Request, scope: str) -> None:
 
 def _user_id(request: Request) -> str:
     return str(request.state.user.id)
+
+
+async def _caller_skill_grants(request: Request, config) -> list:
+    """Shared-skill grants for the API-key owner (server-side resolution only)."""
+    return await load_shared_skill_grants(
+        config=config,
+        user_id=_user_id(request),
+        share_repo=getattr(request.app.state, "skill_share_repo", None),
+    )
 
 
 def _validate_idempotency_key(value: str | None) -> str | None:
@@ -138,6 +148,7 @@ async def list_external_skills(request: Request, config=Depends(get_config)) -> 
     skills = available_external_skills(
         app_config=config,
         allowed_skills=getattr(request.state, "allowed_skills", []),
+        grants=await _caller_skill_grants(request, config),
     )
     return ExternalSkillsResponse(
         request_id=getattr(request.state, "request_id", None),
@@ -175,6 +186,7 @@ async def create_external_conversation(
                 allowed_skills=request.state.allowed_skills,
                 agent_id=body.agent,
                 skill_name=body.default_skill,
+                grants=await _caller_skill_grants(request, config),
             )
         except ExternalAPIError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.to_response()["error"]) from exc
@@ -301,6 +313,7 @@ async def create_external_run(
                 allowed_skills=request.state.allowed_skills,
                 agent_id=conversation["agent_id"],
                 skill_name=final_skill,
+                grants=await _caller_skill_grants(request, config),
             )
         except ExternalAPIError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.to_response()["error"]) from exc

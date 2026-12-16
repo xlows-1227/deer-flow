@@ -34,6 +34,7 @@ import {
   type ComponentProps,
   type ReactNode,
 } from "react";
+import { toast } from "sonner";
 
 import {
   PromptInput,
@@ -76,6 +77,7 @@ import { useAllUserFiles } from "@/core/files/hooks";
 import type { FileItem, ReferencedFile } from "@/core/files/type";
 import { useI18n } from "@/core/i18n/hooks";
 import { useModels } from "@/core/models/hooks";
+import { isSkillUsable } from "@/core/skills/availability";
 import { useSkills } from "@/core/skills/hooks";
 import { detectMention } from "@/core/skills/mention-picker";
 import {
@@ -212,7 +214,7 @@ export function InputBox({
   const [connectorMenuOpen, setConnectorMenuOpen] = useState(false);
   const [helpDialogOpen, setHelpDialogOpen] = useState(false);
   const { models } = useModels();
-  const { skills } = useSkills();
+  const { skills, isLoading: skillsLoading, error: skillsError } = useSkills();
   const { connectors, isLoading: connectorsLoading } = useConnectors();
   const { thread, isMock } = useThread();
   const { textInput } = usePromptInputController();
@@ -318,13 +320,23 @@ export function InputBox({
         : skills.filter((skill) => allowedSkillSet.has(skill.name)),
     [allowedSkillSet, skills],
   );
+  // Only skills that can actually be sent as a forced `skill_name`. Shared
+  // skills stay here even when `enabled` is false (see `isSkillUsable`).
+  const usableSkills = useMemo(
+    () => visibleSkills.filter(isSkillUsable),
+    [visibleSkills],
+  );
+  const usableSkillNameSet = useMemo(
+    () => new Set(usableSkills.map((skill) => skill.name)),
+    [usableSkills],
+  );
 
   const slashCommands = useMemo<SlashCommand[]>(() => {
     if (!slashActive) {
       return [];
     }
     const builtins = getBuiltinSlashCommands({
-      skills: visibleSkills,
+      skills: usableSkills,
       modeLabels: {
         flash: t.inputBox.flashMode,
         thinking: t.inputBox.reasoningMode,
@@ -345,13 +357,12 @@ export function InputBox({
         !builtins.some((builtin) => builtin.id === command.id) &&
         (command.kind !== "skill" ||
           !command.value ||
-          allowedSkillSet === null ||
-          allowedSkillSet.has(command.value)),
+          usableSkillNameSet.has(command.value)),
     );
     return [...builtins, ...custom];
     // We intentionally re-derive when the user types or when skills/i18n
     // change, so any of these in deps is correct.
-  }, [allowedSkillSet, slashActive, t.inputBox, visibleSkills]);
+  }, [slashActive, t.inputBox, usableSkillNameSet, usableSkills]);
   // Filtered view used by the picker rows.
   const slashCandidates = useMemo(
     () => filterSlashCommands(slashQuery, slashCommands),
@@ -489,17 +500,48 @@ export function InputBox({
     });
   }, [context, lockedSkillName, onContextChange]);
 
+  // Reconcile the persisted `skill_name` (restored from localStorage or the
+  // thread record) against the live skills list. A skill can disappear or be
+  // disabled between sessions, and sending it would fail the whole run with
+  // "Forced skill ... is not enabled". While the list is unknown (loading or
+  // failed) we keep the selection and let the backend validate it.
+  //
+  // Editing conversations pin `lockedSkillName` on purpose — their skill is
+  // resolved by the editing flow, not by this list — so skip them entirely.
+  useEffect(() => {
+    if (lockedSkillName) return;
+    if (skillsLoading || skillsError) return;
+    const skillName = context.skill_name;
+    if (!skillName) return;
+    if (isSkillUsable(skills.find((skill) => skill.name === skillName))) {
+      return;
+    }
+    toast.error(t.inputBox.skillUnavailable);
+    onContextChangeRef.current?.({
+      ...contextRef.current,
+      skill_name: undefined,
+    });
+  }, [
+    context.skill_name,
+    lockedSkillName,
+    skills,
+    skillsError,
+    skillsLoading,
+    t.inputBox.skillUnavailable,
+  ]);
+
   const handleSkillSelect = useCallback(
     (skillName: string | undefined) => {
       if (lockedSkillName) {
         if (skillName !== lockedSkillName) return;
-      }
-      if (
-        skillName &&
-        allowedSkillSet !== null &&
-        !allowedSkillSet.has(skillName)
-      ) {
-        return;
+      } else if (skillName) {
+        if (allowedSkillSet !== null && !allowedSkillSet.has(skillName)) {
+          return;
+        }
+        if (!isSkillUsable(skills.find((skill) => skill.name === skillName))) {
+          toast.error(t.inputBox.skillUnavailable);
+          return;
+        }
       }
       onContextChange?.({
         ...context,
@@ -514,7 +556,14 @@ export function InputBox({
         ta?.focus();
       }, 0);
     },
-    [allowedSkillSet, lockedSkillName, onContextChange, context],
+    [
+      allowedSkillSet,
+      lockedSkillName,
+      onContextChange,
+      context,
+      skills,
+      t.inputBox.skillUnavailable,
+    ],
   );
 
   const handleConnectorSelect = useCallback(
@@ -548,10 +597,10 @@ export function InputBox({
   }, [lockedSkillName, visibleSkills]);
 
   const filteredSkills = useMemo(() => {
-    const enabled = skills.filter((skill) => skill.enabled);
+    const usable = skills.filter(isSkillUsable);
     const needle = skillSearch.trim().toLowerCase();
-    if (!needle) return enabled;
-    return enabled.filter((skill) => {
+    if (!needle) return usable;
+    return usable.filter((skill) => {
       const haystack = [
         skill.name,
         skill.display_name ?? "",

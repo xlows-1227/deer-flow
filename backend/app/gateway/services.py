@@ -25,6 +25,7 @@ from app.gateway.draft_sandbox import (
     draft_sandbox_thread_metadata,
     resolve_draft_sandbox_context,
 )
+from app.gateway.skill_access import ensure_run_skill_available, load_shared_skill_grants
 from app.gateway.utils import sanitize_log_param
 from deerflow.config.agents_config import validate_agent_slug
 from deerflow.config.app_config import get_app_config
@@ -213,6 +214,48 @@ def inject_server_skill_context(config: dict[str, Any], request: Request) -> Non
         if key == "skill_grants" and not isinstance(value, list):
             continue
         runtime_context[key] = copy.deepcopy(value)
+
+
+async def _resolve_caller_skill_grants(request: Request, *, config: Any) -> list:
+    """Resolve the caller's shared-skill grants from trusted server state.
+
+    The snapshot always comes from ``skill_shares`` + the authenticated user,
+    never from ``RunCreateRequest.context``.  It is recomputed for every Run so
+    a revoked share or a disabled skill takes effect on the very next request.
+    """
+    user = getattr(request.state, "user", None)
+    user_id = getattr(user, "id", None)
+    if user_id is None:
+        return []
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    share_repo = getattr(app_state, "skill_share_repo", None)
+    return await load_shared_skill_grants(config=config, user_id=str(user_id), share_repo=share_repo)
+
+
+async def _inject_caller_skill_grants_and_validate(
+    body_context: Mapping[str, Any],
+    request: Request,
+) -> None:
+    """Stamp trusted grants on ``request.state`` and pre-validate a forced skill.
+
+    Runs before ``create_or_reject`` so an unusable ``skill_name`` fails with an
+    actionable 422 instead of creating a Run that dies inside the worker.
+    """
+    config = get_app_config()
+    grants = await _resolve_caller_skill_grants(request, config=config)
+    request.state.skill_grants = [grant.to_context_payload() for grant in grants]
+
+    forced_skill = body_context.get("skill_name")
+    if not isinstance(forced_skill, str) or not forced_skill.strip():
+        return
+    user = getattr(request.state, "user", None)
+    user_id = str(getattr(user, "id", "")) or None
+    await ensure_run_skill_available(
+        skill_name=forced_skill,
+        config=config,
+        user_id=user_id,
+        grants=grants,
+    )
 
 
 def inject_authenticated_user_context(config: dict[str, Any], request: Request) -> None:
@@ -496,6 +539,12 @@ async def _start_run_scoped(
                 status_code=400,
                 detail=f"Model {model_name!r} is not in the configured model allowlist",
             )
+
+    # Skill authorization snapshot + forced-skill pre-check must both happen
+    # before the Run is durable.  Published runs use their frozen Release
+    # skills instead of the caller's shared grants.
+    if published_context is None:
+        await _inject_caller_skill_grants_and_validate(body_context, request)
 
     try:
         record = await run_mgr.create_or_reject(

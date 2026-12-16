@@ -4207,6 +4207,7 @@ async def _run_flash_direct_model(
             cfg.get("skill_name"),
             app_config=app_config,
             external_allowed_skills=cfg.get("external_allowed_skills"),
+            skill_grants=cfg.get("skill_grants"),
         ),
         app_config=app_config,
         agent_instructions=agent_instructions,
@@ -4504,6 +4505,13 @@ def _friendly_error_message(exc: BaseException) -> str:
 
     if isinstance(exc, LLMCallFailedError):
         return exc.public_message
+
+    # 0.4) Skill authorization rejected at run time.  The Gateway pre-validates
+    #      forced skills with a 422, but scheduled tasks, IM channels and
+    #      resumed runs rebuild the agent without that check, so translate the
+    #      agent-side rejection into the same actionable sentence.
+    if "forced skill" in raw_text and " is not " in raw_text:
+        return "所选技能当前不可用：可能已被所有者停用、已撤销共享或已被删除。请刷新技能列表后重新选择，或联系技能所有者确认共享状态。"
 
     # 1) Concurrent / rate limits (Kimi: "concurrent request limit", generic: "too many requests")
     if "concurrent request limit" in raw_text or "access_terminated_error" in raw_text:

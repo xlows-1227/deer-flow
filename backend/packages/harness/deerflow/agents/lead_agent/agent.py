@@ -603,7 +603,18 @@ def _resolve_available_skill_names(
     *,
     app_config: AppConfig,
     external_allowed_skills: list[str] | None = None,
+    skill_grants: object = None,
 ) -> set[str] | None:
+    """Resolve the skill names this run may use.
+
+    The usable set is the caller's own enabled custom skills + enabled public
+    skills ∪ the custom skills shared *to* the caller (``skill_grants``).
+    ``skill_grants`` is a server-only snapshot injected by the Gateway; a
+    client can never supply it.
+    """
+    from deerflow.skills.grants import parse_skill_grants
+
+    grants = parse_skill_grants(skill_grants)
     available = _available_skill_names(agent_config, is_bootstrap)
     if external_allowed_skills is not None:
         external_allowed = set(external_allowed_skills)
@@ -612,17 +623,60 @@ def _resolve_available_skill_names(
         return available
     if available is not None and forced_skill not in available:
         raise ValueError(f"Forced skill {forced_skill!r} is not allowed by the selected agent")
-    enabled_names = {skill.name for skill in _load_enabled_skills_for_tool_policy(None, app_config=app_config)}
+    enabled_names = {skill.name for skill in _load_enabled_skills_for_tool_policy(None, app_config=app_config, skill_grants=grants)}
     if forced_skill not in enabled_names:
-        raise ValueError(f"Forced skill {forced_skill!r} is not enabled")
+        raise ValueError(_describe_unusable_forced_skill(forced_skill, app_config=app_config, grants=grants))
     return {forced_skill}
 
 
-def _load_enabled_skills_for_tool_policy(available_skills: set[str] | None, *, app_config: AppConfig) -> list[Skill]:
+def _describe_unusable_forced_skill(forced_skill: str, *, app_config: AppConfig, grants: tuple[object, ...] = ()) -> str:
+    """Explain why a forced skill is unusable (not found / no permission / disabled).
+
+    The message is actionable and keeps the ``Forced skill ...`` prefix so the
+    worker's friendly-error mapping (``_friendly_error_message``) can translate
+    it for every path that bypasses the Gateway's 422 pre-check (scheduled
+    tasks, IM channels, resumable runs).
+    """
+    from deerflow.runtime.user_context import get_effective_user_id
+    from deerflow.skills.grants import SkillGrant, parse_skill_grants
+    from deerflow.skills.storage import get_or_new_skill_storage
+    from deerflow.skills.types import SKILL_MD_FILE
+
+    granted_by_name = {grant.skill_name: grant for grant in parse_skill_grants(grants)}
+    try:
+        storage = get_or_new_skill_storage(app_config=app_config)
+        skill_dir = storage.get_custom_skill_dir(forced_skill)
+        if (skill_dir / SKILL_MD_FILE).exists():
+            owner_user_id: str | None = None
+            try:
+                owner_user_id = storage.get_custom_skill_owner(forced_skill)
+            except Exception:  # noqa: BLE001 - owner metadata is best effort
+                logger.warning("Failed to read owner metadata for skill %s", forced_skill, exc_info=True)
+            current_user_id = get_effective_user_id()
+            grant: SkillGrant | None = granted_by_name.get(forced_skill)
+            if owner_user_id and owner_user_id.lower() != current_user_id.lower() and grant is None:
+                return (
+                    f"Forced skill {forced_skill!r} is not available: it belongs to another user and has not been shared with you. "
+                    "Ask the owner to share it, then retry."
+                )
+            return f"Forced skill {forced_skill!r} is not enabled. Enable it on the Skills page, then retry."
+        elif storage.public_skill_exists(forced_skill):
+            return f"Forced skill {forced_skill!r} is not enabled. Ask an administrator to enable it, then retry."
+    except Exception:  # noqa: BLE001 - the diagnostic path must never mask the rejection
+        logger.warning("Failed to classify unusable forced skill %s", forced_skill, exc_info=True)
+    return f"Forced skill {forced_skill!r} is not available: it was not found. Check the name or create/install the skill, then retry."
+
+
+def _load_enabled_skills_for_tool_policy(
+    available_skills: set[str] | None,
+    *,
+    app_config: AppConfig,
+    skill_grants: object = None,
+) -> list[Skill]:
     try:
         from deerflow.agents.lead_agent.prompt import get_enabled_skills_for_config
 
-        skills = get_enabled_skills_for_config(app_config)
+        skills = get_enabled_skills_for_config(app_config, grants=skill_grants)
     except Exception:
         logger.exception("Failed to load skills for allowed-tools policy")
         raise
@@ -682,6 +736,12 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
         agent_config = load_agent_config(agent_name) if not is_bootstrap else None
     agent_instructions = published_context.instructions if published_context is not None else resolve_runtime_agent_instructions(cfg)
     forced_skill = cfg.get("skill_name")
+    from deerflow.agents.lead_agent.prompt import _enabled_skills_state_fingerprint
+    from deerflow.skills.grants import parse_skill_grants, skill_grants_signature
+
+    # Server-injected snapshot of custom skills shared to the caller.  It is
+    # part of the graph cache key because it changes the system prompt.
+    skill_grants = () if is_published else parse_skill_grants(cfg.get("skill_grants"))
     available_skills = (
         set()
         if is_published
@@ -691,6 +751,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
             forced_skill,
             app_config=resolved_app_config,
             external_allowed_skills=cfg.get("external_allowed_skills"),
+            skill_grants=skill_grants,
         )
     )
     # Custom agent model from agent config (if any), or None to let _resolve_model_name pick the default
@@ -758,7 +819,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
     # ``allowed-tools`` only restricts the skill explicitly selected for this
     # turn. Without a selected skill the whitelist must not affect the chat.
     skills_for_tool_policy = (
-        _load_enabled_skills_for_tool_policy(available_skills, app_config=resolved_app_config)
+        _load_enabled_skills_for_tool_policy(available_skills, app_config=resolved_app_config, skill_grants=skill_grants)
         if not is_published and forced_skill
         else []
     )
@@ -792,6 +853,8 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
         ("published", published_context.release_id, published_context.allowed_tool_names) if published_context is not None else None,
         tuple(agent_config.tool_groups or ()) if agent_config else None,
         tuple(sorted(available_skills)) if available_skills is not None else None,
+        skill_grants_signature(skill_grants),
+        _enabled_skills_state_fingerprint(),
         bool(getattr(model_config, "supports_vision", False)),
         skills_signature,
         runtime_cache_key,
@@ -866,6 +929,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
                 app_config=resolved_app_config,
                 agent_instructions=agent_instructions,
                 published=is_published,
+                skill_grants=skill_grants,
             ),
             state_schema=ThreadState,
         ),

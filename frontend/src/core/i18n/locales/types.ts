@@ -94,6 +94,7 @@ export interface Translations {
     skill: string;
     noSkill: string;
     noSkillDescription: string;
+    skillUnavailable: string;
     connector: string;
     noConnector: string;
     noConnectorDescription: string;
@@ -968,6 +969,7 @@ export interface Translations {
       emptyTitle: string;
       emptyDescription: string;
       emptyButton: string;
+      ownerManaged: string;
     };
     notification: {
       title: string;

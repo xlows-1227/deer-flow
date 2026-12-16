@@ -111,6 +111,7 @@ export const zhCN: Translations = {
     skill: "技能",
     noSkill: "自动",
     noSkillDescription: "由模型自动选择合适的技能",
+    skillUnavailable: "该技能未启用或无权限使用，请到技能管理确认后再试",
     connector: "连接器",
     noConnector: "无连接器",
     noConnectorDescription: "本次对话不限定数据库连接器",
@@ -1158,6 +1159,7 @@ export const zhCN: Translations = {
       emptyDescription:
         "将你的 Agent Skill 文件夹放在 DeerFlow 根目录下的 `/skills/custom` 文件夹中。",
       emptyButton: "创建你的第一个技能",
+      ownerManaged: "该技能由所有者管理，你只能查看和使用",
     },
     notification: {
       title: "通知",
