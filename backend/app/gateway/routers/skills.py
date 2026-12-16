@@ -13,8 +13,14 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
 from app.gateway.authz import AuthContext, authenticate, require_permission
-from app.gateway.deps import get_config, get_skill_share_repo
+from app.gateway.deps import get_config, get_optional_skill_share_repo, get_skill_share_repo
 from app.gateway.path_utils import resolve_thread_virtual_path
+from app.gateway.skill_access import (
+    is_shared_with_caller,
+    load_shared_skill_grants,
+    materialize_shared_skills,
+    skill_not_owned_error,
+)
 from deerflow.agents.lead_agent.prompt import refresh_skills_system_prompt_cache_async
 from deerflow.config.app_config import AppConfig
 from deerflow.config.extensions_config import ExtensionsConfig, SkillStateConfig, get_extensions_config, reload_extensions_config
@@ -24,7 +30,6 @@ from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills import Skill
 from deerflow.skills.content_rules import scan_content_rules
 from deerflow.skills.installer import SkillAlreadyExistsError, SkillSecurityScanError
-from deerflow.skills.parser import parse_skill_file
 from deerflow.skills.security_report import (
     STATUS_FAILED,
     STATUS_OVERRIDDEN,
@@ -672,37 +677,17 @@ async def _load_skills_share_aware(
     base_skills = storage.load_skills(enabled_only=False)
 
     # Next, augment base set with "shared with me" custom skills I don't own.
+    # The grant/visibility rules live in ``app.gateway.skill_access`` so the
+    # run-time usable set and this listing can never disagree.
     if user_id:
-        shared_grants = await share_repo.list_shares_for_shared_user(user_id)
-        # Grants whose owner is no longer an active user (soft-deleted
-        # account) are skipped entirely — deleted users must not surface
-        # anywhere in skill listings.
-        active_owner_index = await _build_user_email_index(
-            {g.owner_user_id for g in shared_grants if g.owner_user_id}
-        )
-        owned_names = {s.name for s in base_skills if s.category == SkillCategory.CUSTOM}
-        shared_to_add: list[Skill] = []
-        public_name_set = {s.name for s in base_skills if s.category == SkillCategory.PUBLIC}
-        for grant in shared_grants:
-            if grant.owner_user_id and grant.owner_user_id.lower() not in active_owner_index:
-                continue
-            if grant.skill_name in owned_names or grant.skill_name in public_name_set:
-                continue
-            skill_dir = storage.get_custom_skill_dir(grant.skill_name)
-            skill_md = skill_dir / SKILL_MD_FILE
-            if not skill_md.exists():
-                # DB state drifted — grant references a skill that no longer
-                # exists on disk.  Skip; cleanup is a separate admin concern.
-                continue
-            parsed = parse_skill_file(
-                skill_md,
-                SkillCategory.CUSTOM,
-                owner_user_id=grant.owner_user_id,
+        shared_grants = await load_shared_skill_grants(config=config, user_id=user_id, share_repo=share_repo)
+        base_skills.extend(
+            materialize_shared_skills(
+                shared_grants,
+                config=config,
+                existing_names={s.name for s in base_skills},
             )
-            if parsed is None:
-                continue
-            shared_to_add.append(parsed)
-        base_skills.extend(shared_to_add)
+        )
 
     # Merge enabled state the same way storage's native load_skills does.
     try:
@@ -2147,13 +2132,20 @@ async def update_skill(
     body: SkillUpdateRequest,
     http_request: Request,
     config: AppConfig = Depends(get_config),
+    share_repo: SkillShareRepository | None = Depends(get_optional_skill_share_repo),
 ) -> SkillResponse:
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
+        auth = await _resolve_auth(http_request)
+        caller_id = None if auth.user is None else str(getattr(auth.user, "id", None))
         skills = get_or_new_skill_storage(app_config=config).load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == skill_name), None)
 
         if skill is None:
+            # A skill shared *to* the caller exists but is read-only; answer 403
+            # (not the misleading 404 the owner-isolated storage would imply).
+            if await is_shared_with_caller(skill_name=skill_name, user_id=caller_id, share_repo=share_repo):
+                raise skill_not_owned_error(skill_name)
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 
         if skill.category == SkillCategory.PUBLIC:

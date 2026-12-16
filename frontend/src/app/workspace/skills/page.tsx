@@ -42,6 +42,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SkillDetailDialog } from "@/components/workspace/skills/skill-detail-dialog";
 import { SkillShareDialog } from "@/components/workspace/skills/skill-share-dialog";
+import { Tooltip } from "@/components/workspace/tooltip";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { isAdminUser } from "@/core/auth/types";
 import {
@@ -260,22 +261,24 @@ export default function WorkspaceSkillsPage() {
                     </CardDescription>
                     <CardAction>
                       <div onClick={(event) => event.stopPropagation()}>
-                        <Switch
-                          checked={skill.enabled}
-                          disabled={
-                            isPending ||
-                            (skill.category === "public" && !isAdmin) ||
-                            (skill.category === "custom" &&
-                              !(
-                                user &&
-                                skill.owner_user_id?.toLowerCase() ===
-                                  user.id.toLowerCase()
-                              ))
-                          }
-                          onCheckedChange={(enabled) =>
-                            enableSkill({ skillName: skill.name, enabled })
-                          }
-                        />
+                        {skill.can_edit === false ? (
+                          <Tooltip content="该技能由所有者管理，你只能查看和使用">
+                            <span className="inline-flex">
+                              <Switch checked={skill.enabled} disabled />
+                            </span>
+                          </Tooltip>
+                        ) : (
+                          <Switch
+                            checked={skill.enabled}
+                            disabled={
+                              isPending ||
+                              (skill.category === "public" && !isAdmin)
+                            }
+                            onCheckedChange={(enabled) =>
+                              enableSkill({ skillName: skill.name, enabled })
+                            }
+                          />
+                        )}
                       </div>
                     </CardAction>
                   </CardHeader>

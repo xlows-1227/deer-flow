@@ -23,6 +23,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SkillDetailDialog } from "@/components/workspace/skills/skill-detail-dialog";
+import { Tooltip } from "@/components/workspace/tooltip";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { isAdminUser } from "@/core/auth/types";
 import { useI18n } from "@/core/i18n/hooks";
@@ -97,41 +98,56 @@ function SkillSettingsList({
         <EmptySkill onCreateSkill={handleCreateSkill} />
       )}
       {filteredSkills.length > 0 &&
-        filteredSkills.map((skill) => (
-          <Item className="w-full" variant="outline" key={skill.name}>
-            <ItemContent>
-              <ItemTitle>
-                <div className="flex items-center gap-2">
-                  {skill.display_name ?? skill.name}
-                </div>
-              </ItemTitle>
-              <ItemDescription className="line-clamp-4">
-                {skill.description}
-              </ItemDescription>
-            </ItemContent>
-            <ItemActions className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 gap-1 text-xs text-gray-500 hover:text-gray-900"
-                onClick={() => setSelectedSkill(skill)}
-              >
-                <EyeIcon className="h-3.5 w-3.5" />
-                {t.common.view}
-              </Button>
-              <Switch
-                checked={skill.enabled}
-                disabled={
-                  env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
-                  (skill.category === "public" && !isAdmin)
-                }
-                onCheckedChange={(checked) =>
-                  enableSkill({ skillName: skill.name, enabled: checked })
-                }
-              />
-            </ItemActions>
-          </Item>
-        ))}
+        filteredSkills.map((skill) => {
+          // Shared (read-only) skills are managed by their owner; toggling
+          // them would hit a 404 on the backend.
+          const sharedReadOnly = skill.can_edit === false;
+          const enableSwitch = (
+            <Switch
+              checked={skill.enabled}
+              disabled={
+                env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
+                (skill.category === "public" && !isAdmin) ||
+                sharedReadOnly
+              }
+              onCheckedChange={(checked) =>
+                enableSkill({ skillName: skill.name, enabled: checked })
+              }
+            />
+          );
+          return (
+            <Item className="w-full" variant="outline" key={skill.name}>
+              <ItemContent>
+                <ItemTitle>
+                  <div className="flex items-center gap-2">
+                    {skill.display_name ?? skill.name}
+                  </div>
+                </ItemTitle>
+                <ItemDescription className="line-clamp-4">
+                  {skill.description}
+                </ItemDescription>
+              </ItemContent>
+              <ItemActions className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 text-xs text-gray-500 hover:text-gray-900"
+                  onClick={() => setSelectedSkill(skill)}
+                >
+                  <EyeIcon className="h-3.5 w-3.5" />
+                  {t.common.view}
+                </Button>
+                {sharedReadOnly ? (
+                  <Tooltip content={t.settings.skills.ownerManaged}>
+                    <span className="inline-flex">{enableSwitch}</span>
+                  </Tooltip>
+                ) : (
+                  enableSwitch
+                )}
+              </ItemActions>
+            </Item>
+          );
+        })}
 
       <SkillDetailDialog
         skill={selectedSkill}

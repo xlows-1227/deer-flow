@@ -369,6 +369,16 @@ get_invite_code_repo: Callable[[Request], InviteCodeRepository] = _require("invi
 get_skill_share_repo: Callable[[Request], SkillShareRepository] = _require("skill_share_repo", "Skill share grants")
 
 
+def get_optional_skill_share_repo(request: Request) -> SkillShareRepository | None:
+    """Return the skill share repository, or ``None`` when sharing is disabled.
+
+    Deployments without persistent shares (memory mode) must still serve the
+    Skills API, so "is this skill shared with me?" checks degrade to ``False``
+    instead of failing the endpoint with a 503.
+    """
+    return getattr(request.app.state, "skill_share_repo", None)
+
+
 def get_store(request: Request):
     """Return the global store (may be ``None`` if not configured)."""
     return getattr(request.app.state, "store", None)

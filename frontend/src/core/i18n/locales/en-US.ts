@@ -119,6 +119,8 @@ export const enUS: Translations = {
     noSkill: "Auto",
     noSkillDescription:
       "Let the model choose the appropriate skill automatically",
+    skillUnavailable:
+      "This skill is disabled or not available to you. Check Skills settings and try again.",
     connector: "Connector",
     noConnector: "No connector",
     noConnectorDescription: "Do not pin this chat to a database connector",
@@ -1217,6 +1219,8 @@ export const enUS: Translations = {
       emptyDescription:
         "Put your agent skill folders under the `/skills/custom` folder under the root folder of DeerFlow.",
       emptyButton: "Create Your First Skill",
+      ownerManaged:
+        "This skill is managed by its owner; you can only view and use it",
     },
     notification: {
       title: "Notification",

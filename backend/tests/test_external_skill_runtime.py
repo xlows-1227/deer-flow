@@ -19,7 +19,7 @@ def test_forced_skill_is_exclusive_in_prompt_and_metadata(monkeypatch):
     monkeypatch.setattr(
         lead_agent_module,
         "_load_enabled_skills_for_tool_policy",
-        lambda available_skills, *, app_config: [
+        lambda available_skills, *, app_config, skill_grants=None: [
             SimpleNamespace(
                 name="sales-report",
                 description="Sales report",

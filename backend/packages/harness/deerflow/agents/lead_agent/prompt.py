@@ -17,12 +17,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ENABLED_SKILLS_REFRESH_WAIT_TIMEOUT_SECONDS = 5.0
+_ENABLED_SKILLS_BY_CONFIG_CACHE_MAX_SIZE = 128
 _enabled_skills_lock = threading.Lock()
 _enabled_skills_cache: list[Skill] | None = None
-_enabled_skills_by_config_cache: dict[tuple[int, str], tuple[object, list[Skill]]] = {}
+_enabled_skills_by_config_cache: dict[tuple[object, ...], tuple[object, list[Skill]]] = {}
 _enabled_skills_refresh_active = False
 _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
+
+
+def _enabled_skills_state_fingerprint() -> tuple[tuple[str, bool], ...]:
+    """Fingerprint the live ``enabled`` map so caches honour toggles at once.
+
+    Skill enable/disable is written to ``extensions_config.json``; re-reading it
+    per call (small file, already re-read by ``load_skills``) lets the cached
+    skill lists and prompts notice a toggle — including one that revokes a
+    shared skill — on the very next run instead of after a restart.
+    """
+    try:
+        from deerflow.config.extensions_config import ExtensionsConfig
+
+        config = ExtensionsConfig.from_file()
+    except Exception:  # noqa: BLE001 - a broken config keeps the previous shape
+        logger.warning("Failed to read extensions config for skill cache key", exc_info=True)
+        return ()
+    return tuple(sorted((name, bool(state.enabled)) for name, state in config.skills.items()))
 
 
 def _load_enabled_skills_sync() -> list[Skill]:
@@ -127,20 +146,39 @@ def get_cached_enabled_skills() -> list[Skill]:
     return []
 
 
-def get_enabled_skills_for_config(app_config: AppConfig | None = None) -> list[Skill]:
+def get_enabled_skills_for_config(
+    app_config: AppConfig | None = None,
+    *,
+    grants: object = None,
+) -> list[Skill]:
     """Return enabled skills using the caller's config source.
 
     When a concrete ``app_config`` is supplied, cache the loaded skills by that
     config object's identity so request-scoped config injection still resolves
     skill paths from the matching config without rescanning storage on every
     agent factory call.
+
+    ``grants`` carries the runtime snapshot of custom skills shared *to* the
+    caller.  Granted skills are materialised from the owner directory and only
+    merged while the owner keeps them enabled, so the cache key must include
+    both the grants and the live enable map — otherwise two users with
+    identical configs would share one cached list, and an owner disabling a
+    shared skill would keep it alive in the recipient's prompt.
     """
-    if app_config is None:
+    from deerflow.skills.grants import parse_skill_grants, resolve_granted_skills, skill_grants_signature
+
+    parsed_grants = parse_skill_grants(grants)
+    if app_config is None and not parsed_grants:
         return _get_enabled_skills()
 
     from deerflow.runtime.user_context import get_effective_user_id
 
-    cache_key = (id(app_config), get_effective_user_id())
+    cache_key = (
+        id(app_config),
+        get_effective_user_id(),
+        skill_grants_signature(parsed_grants),
+        _enabled_skills_state_fingerprint(),
+    )
     with _enabled_skills_lock:
         cached = _enabled_skills_by_config_cache.get(cache_key)
         if cached is not None:
@@ -148,8 +186,22 @@ def get_enabled_skills_for_config(app_config: AppConfig | None = None) -> list[S
             if cached_config is app_config:
                 return list(cached_skills)
 
-    skills = list(get_or_new_skill_storage(app_config=app_config).load_skills(enabled_only=True))
+    storage = get_or_new_skill_storage(app_config=app_config) if app_config is not None else get_or_new_skill_storage()
+    skills = list(storage.load_skills(enabled_only=True))
+    if parsed_grants:
+        known_names = {skill.name for skill in skills}
+        skills.extend(
+            skill
+            for skill in resolve_granted_skills(parsed_grants, app_config=app_config)
+            if skill.enabled and skill.name not in known_names
+        )
+        skills.sort(key=lambda skill: skill.name)
     with _enabled_skills_lock:
+        if len(_enabled_skills_by_config_cache) >= _ENABLED_SKILLS_BY_CONFIG_CACHE_MAX_SIZE:
+            # Grant signatures + enable-state fingerprints make every distinct
+            # access state a key; cap the map so long-lived processes cannot
+            # grow it without bound.
+            _enabled_skills_by_config_cache.clear()
         _enabled_skills_by_config_cache[cache_key] = (app_config, skills)
     return list(skills)
 
@@ -611,9 +663,14 @@ def _exclude_failed_security_skills(skills: list[Skill]) -> list[Skill]:
     return visible
 
 
-def get_skills_prompt_section(available_skills: set[str] | None = None, *, app_config: AppConfig | None = None) -> str:
+def get_skills_prompt_section(
+    available_skills: set[str] | None = None,
+    *,
+    app_config: AppConfig | None = None,
+    skill_grants: object = None,
+) -> str:
     """Generate the skills prompt section with available skills list."""
-    skills = _exclude_failed_security_skills(get_enabled_skills_for_config(app_config))
+    skills = _exclude_failed_security_skills(get_enabled_skills_for_config(app_config, grants=skill_grants))
 
     if app_config is None:
         try:
@@ -773,6 +830,7 @@ def _apply_prompt_template_impl(
     agent_instructions: str | None = None,
     published: bool = False,
     flash_mode: bool = False,
+    skill_grants: tuple[object, ...] = (),
 ) -> str:
     """Internal prompt builder — not cached; callers should use ``apply_prompt_template``."""
     # Include subagent section only if enabled (from runtime parameter)
@@ -788,7 +846,7 @@ def _apply_prompt_template_impl(
     subagent_thinking = f"- **Decomposition check**: Can this split into 2+ parallel sub-tasks? If so and there are more than {n}, plan batches of <= {n} and launch only the first batch now.\n" if subagent_enabled else ""
 
     # Get skills section
-    skills_section = "" if published else get_skills_prompt_section(available_skills, app_config=app_config)
+    skills_section = "" if published else get_skills_prompt_section(available_skills, app_config=app_config, skill_grants=skill_grants)
 
     # Get deferred tools section (tool_search)
     deferred_tools_section = "" if published else get_deferred_tools_prompt_section(app_config=app_config)
@@ -860,12 +918,15 @@ def _cached_apply_prompt_template(
     agent_instructions: str | None,
     published: bool,
     flash_mode: bool,
+    skill_grants: tuple[object, ...] = (),
 ) -> str:
     """Cached variant that uses the global app_config singleton.
 
     ``app_config`` is omitted from the cache key because ``get_app_config()``
     returns a cached singleton in production.  Callers that inject a custom
     config (e.g. tests) bypass this cache via ``apply_prompt_template``.
+    ``skill_grants`` stays in the key so two users never share a prompt that
+    was rendered for the other's shared-skill snapshot.
     """
     return _apply_prompt_template_impl(
         subagent_enabled=subagent_enabled,
@@ -876,6 +937,7 @@ def _cached_apply_prompt_template(
         agent_instructions=agent_instructions,
         published=published,
         flash_mode=flash_mode,
+        skill_grants=skill_grants,
     )
 
 
@@ -890,6 +952,7 @@ def apply_prompt_template(
     agent_instructions: str | None = None,
     published: bool = False,
     flash_mode: bool = False,
+    skill_grants: object = None,
 ) -> str:
     """Build the system prompt, caching the result for identical parameters.
 
@@ -897,6 +960,9 @@ def apply_prompt_template(
     is memoised via ``lru_cache``.  Explicit custom configs bypass the cache
     so tests and config-reload paths stay correct.
     """
+    from deerflow.skills.grants import parse_skill_grants
+
+    parsed_grants = parse_skill_grants(skill_grants)
     if app_config is not None:
         return _apply_prompt_template_impl(
             subagent_enabled=subagent_enabled,
@@ -908,6 +974,7 @@ def apply_prompt_template(
             agent_instructions=agent_instructions,
             published=published,
             flash_mode=flash_mode,
+            skill_grants=parsed_grants,
         )
 
     return _cached_apply_prompt_template(
@@ -919,4 +986,5 @@ def apply_prompt_template(
         agent_instructions=agent_instructions,
         published=published,
         flash_mode=flash_mode,
+        skill_grants=parsed_grants,
     )

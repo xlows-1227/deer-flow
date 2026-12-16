@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.gateway.external.errors import ExternalAPIError
 from deerflow.config.agents_config import load_agent_config, validate_agent_name
+from deerflow.skills.grants import resolve_granted_skills
 from deerflow.skills.storage import get_or_new_skill_storage
 
 
@@ -20,9 +21,18 @@ def require_external_agent(agent_id: str):
         ) from exc
 
 
-def available_external_skills(*, app_config, allowed_skills: list[str], agent_id: str = "lead_agent"):
+def available_external_skills(*, app_config, allowed_skills: list[str], agent_id: str = "lead_agent", grants=None):
+    """Skills the API-key owner may use, intersected with the key + agent allowlists.
+
+    ``grants`` is the caller's shared-skill snapshot (``skill_shares``).  Only
+    grants that are globally enabled are added — sharing never overrides the
+    owner's enable toggle.
+    """
     storage = get_or_new_skill_storage(app_config=app_config)
     enabled = {skill.name: skill for skill in storage.load_skills(enabled_only=True)}
+    for skill in resolve_granted_skills(grants, app_config=app_config):
+        if skill.enabled:
+            enabled.setdefault(skill.name, skill)
     allowed = set(allowed_skills)
     if agent_id in {"lead_agent", "lead-agent"}:
         agent_allowed = None
@@ -35,7 +45,7 @@ def available_external_skills(*, app_config, allowed_skills: list[str], agent_id
     return [enabled[name] for name in sorted(names)]
 
 
-def require_external_skill(*, app_config, allowed_skills: list[str], agent_id: str, skill_name: str):
+def require_external_skill(*, app_config, allowed_skills: list[str], agent_id: str, skill_name: str, grants=None):
     match = next(
         (
             skill
@@ -43,6 +53,7 @@ def require_external_skill(*, app_config, allowed_skills: list[str], agent_id: s
                 app_config=app_config,
                 allowed_skills=allowed_skills,
                 agent_id=agent_id,
+                grants=grants,
             )
             if skill.name == skill_name
         ),
