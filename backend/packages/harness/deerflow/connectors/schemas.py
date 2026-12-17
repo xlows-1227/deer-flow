@@ -1,17 +1,75 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+CONNECTOR_LIST = "connector.list"
 DATABASE_QUERY = "database.query"
+DATABASE_QUERY_SYSTEM_CATALOG = "database.query.system_catalog"
 DATABASE_SCHEMA_INSPECT = "database.schema.inspect"
+DATABASE_EXPORT_RESULT = "database.export.result"
+DATABASE_CONNECT_TEST = "database.connect.test"
+
+# Legacy capability, kept only so old grants and published Release snapshots
+# that still name it keep working. It is no longer in ``CAPABILITY_CATALOG``:
+# ``sample_database_table`` is just ``SELECT * FROM schema.table LIMIT n``, so
+# it is authorized as ``database.query`` (see ``LEGACY_CAPABILITY_ALIASES``).
 DATABASE_TABLE_SAMPLE = "database.table.sample"
 
 ONEDATA_LIST_APIS = "onedata.list_apis"
 ONEDATA_GET_PARAMS = "onedata.get_params"
 ONEDATA_CALL_API = "onedata.call_api"
+
+CONNECTOR_ACTION_GENERIC = "connector.action.generic"
+
+# Retired capability name -> the capability that now covers it. Backward
+# compatibility layer: grants, drafts, and Release snapshots written before
+# the retirement are resolved through this map instead of being rejected.
+LEGACY_CAPABILITY_ALIASES: dict[str, str] = {
+    DATABASE_TABLE_SAMPLE: DATABASE_QUERY,
+}
+
+
+def canonical_capability(name: str) -> str:
+    """Map a retired capability name to the capability that replaced it."""
+    return LEGACY_CAPABILITY_ALIASES.get(name, name)
+
+
+def capability_matches(capability: str, candidates: Iterable[str]) -> bool:
+    """Return True when ``capability`` is covered by any of ``candidates``.
+
+    Both sides are canonicalized, so a legacy grant naming
+    ``database.table.sample`` authorizes ``database.query`` and vice versa.
+    """
+    target = canonical_capability(capability)
+    return any(canonical_capability(candidate) == target for candidate in candidates)
+
+
+class ConnectorCapabilityDefinition(BaseModel):
+    """Frontend-facing metadata for one connector capability.
+
+    The Studio renders capability checkboxes from ``capabilities`` today; once
+    it consumes ``capability_definitions`` it no longer needs a hardcoded label
+    map. ``default_granted=False`` means the capability is never implied by
+    ownership and must be granted explicitly.
+
+    ``display_name`` / ``description`` / ``category_label`` are locale maps so
+    the UI always has an English and a Chinese wording. The technical
+    ``name`` never changes.
+    """
+
+    name: str
+    display_name: dict[str, str]
+    description: dict[str, str]
+    category: str
+    # Localized display name for the ``category`` group. Keyed by locale so the
+    # frontend does not have to hardcode a category -> label map.
+    category_label: dict[str, str] = Field(default_factory=dict)
+    default_granted: bool = True
+    risk: Literal["low", "medium", "high"] = "low"
 
 
 class ConnectorTypeDefinition(BaseModel):
@@ -21,6 +79,13 @@ class ConnectorTypeDefinition(BaseModel):
     adapter: str
     auth_modes: list[str] = Field(default_factory=list)
     capabilities: list[str] = Field(default_factory=list)
+    capability_definitions: list[ConnectorCapabilityDefinition] = Field(default_factory=list)
+    # How this engine enforces read-only execution:
+    # - ``session_transaction``: SET SESSION TRANSACTION READ ONLY must succeed.
+    # - ``account_privileges``: engine has no usable read-only transaction; the
+    #   SQL guard is the primary control and account privileges can optionally be
+    #   enforced with ``require_read_only_account``.
+    read_only_enforcement: Literal["session_transaction", "account_privileges"] | None = None
     config_schema: dict[str, Any] = Field(default_factory=dict)
     credential_schema: dict[str, Any] = Field(default_factory=dict)
     default_policy: dict[str, Any] = Field(default_factory=dict)
@@ -49,7 +114,13 @@ class DatabasePolicy(BaseModel):
     statement_timeout_ms: int = Field(default=30000, ge=1)
     allow_multi_statement: bool = False
     require_limit: bool = True
-    pii_policy: str = "mask"
+    # Optional stricter gate. When true, a writable (or unparseable) database
+    # account is rejected even though the SQL guard already only allows SELECT.
+    # Default false: writable accounts may run SELECT; the test response reports
+    # the account's write access as a warning.
+    require_read_only_account: bool = False
+    # PII masking is NOT implemented. The old ``pii_policy`` field was removed
+    # instead of being kept as a switch that nothing reads.
 
 
 class ConnectorInstance(BaseModel):
@@ -106,6 +177,14 @@ class ConnectorTestResult(BaseModel):
     latency_ms: int | None = None
     message: str | None = None
     capabilities: list[str] = Field(default_factory=list)
+    # Environment-level enforcement mode, for operators: whether this connection
+    # has a transaction-level read-only guarantee or relies on the SQL guard only.
+    read_only_enforcement: Literal["session_transaction", "account_privileges"] | None = None
+    read_only_enforced: bool | None = None
+    # Best-effort account privilege report, e.g.
+    # ``{"write_access": "granted" | "read_only" | "unknown", "detail": "..."}``.
+    # It is advisory only and never blocks saving a connector.
+    account_privileges: dict[str, Any] = Field(default_factory=dict)
 
 
 class ConnectorMetadata(BaseModel):
@@ -127,8 +206,25 @@ class QueryResult(BaseModel):
     elapsed_ms: int | None = None
 
 
+class SqlAnalysis(BaseModel):
+    """Structural classification of one SQL statement.
+
+    Produced before policy is known (and therefore before table allow/deny
+    checks) so the service can decide which capabilities the statement needs.
+    """
+
+    sql: str
+    tables: list[str] = Field(default_factory=list)
+    business_tables: list[str] = Field(default_factory=list)
+    system_catalog_tables: list[str] = Field(default_factory=list)
+    has_limit: bool = False
+
+
 class SqlSafetyResult(BaseModel):
     sql: str
     tables: list[str] = Field(default_factory=list)
+    business_tables: list[str] = Field(default_factory=list)
+    system_catalog_tables: list[str] = Field(default_factory=list)
+    requires_system_catalog: bool = False
     sql_hash: str
     normalized_preview: str

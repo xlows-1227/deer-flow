@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -20,7 +21,31 @@ from deerflow.tools.types import Runtime
 
 logger = logging.getLogger(__name__)
 
-_skill_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+class _CrossLoopLock:
+    """Per-skill mutex usable from any event loop.
+
+    ``skill_manage`` is reached both from the run's event loop (the async tool
+    path) and from ``skill_manage_tool.func`` inside a worker thread, where the
+    sync wrapper calls ``asyncio.run()`` and therefore creates a fresh loop. A
+    bare ``asyncio.Lock`` binds to the first loop that has to wait, so every
+    later loop fails with "bound to a different event loop".
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    async def __aenter__(self) -> _CrossLoopLock:
+        while not self._lock.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._lock.release()
+
+
+_skill_locks: WeakValueDictionary[str, _CrossLoopLock] = WeakValueDictionary()
+_skill_locks_guard = threading.Lock()
 
 # Kept in one place so the tool description and the unsupported-action message
 # can never drift apart.
@@ -38,12 +63,13 @@ def _unsupported_action_message(action: str) -> str:
     )
 
 
-def _get_lock(name: str) -> asyncio.Lock:
-    lock = _skill_locks.get(name)
-    if lock is None:
-        lock = asyncio.Lock()
-        _skill_locks[name] = lock
-    return lock
+def _get_lock(name: str) -> _CrossLoopLock:
+    with _skill_locks_guard:
+        lock = _skill_locks.get(name)
+        if lock is None:
+            lock = _CrossLoopLock()
+            _skill_locks[name] = lock
+        return lock
 
 
 def _get_thread_id(runtime: Runtime | None) -> str | None:
@@ -231,20 +257,24 @@ async def _skill_manage_impl(
             path_parts = [part for part in path.replace("\\", "/").strip("/").split("/") if part]
             if ".." not in path_parts and path_parts and path_parts[-1].casefold() == SKILL_MD_FILE.casefold():
                 raise ValueError("SKILL.md is the skill body; use action='edit' or action='patch' (or path='SKILL.md').")
-            target = await _to_thread(skill_storage.ensure_safe_support_path, name, path)
+            # ``skills/<sub>/...`` is the canonical form; a bare ``<sub>/...`` is
+            # remapped onto the on-disk sub-skill so the write and the history
+            # record never point at a folder that does not exist.
+            canonical_path = await _to_thread(skill_storage.canonical_support_relative_path, name, path)
+            target = await _to_thread(skill_storage.ensure_safe_support_path, name, canonical_path)
             exists = await _to_thread(target.exists)
             prev_content = await _to_thread(target.read_text, encoding="utf-8") if exists else None
-            executable = "scripts/" in path or path.startswith("scripts/")
-            scan = _rules_or_raise(content, executable=executable, location=f"{name}/{path}")
-            await _to_thread(skill_storage.write_custom_skill, name, path, content)
+            executable = "scripts/" in canonical_path or canonical_path.startswith("scripts/")
+            scan = _rules_or_raise(content, executable=executable, location=f"{name}/{canonical_path}")
+            await _to_thread(skill_storage.write_custom_skill, name, canonical_path, content)
             await _to_thread(
                 skill_storage.append_history,
                 name,
-                _history_record(action="write_file", file_path=path, prev_content=prev_content, new_content=content, thread_id=thread_id, scanner=scan),
+                _history_record(action="write_file", file_path=canonical_path, prev_content=prev_content, new_content=content, thread_id=thread_id, scanner=scan),
             )
             await _to_thread(mark_skill_unscanned, skill_storage.get_custom_skill_dir(name))
             await refresh_skills_system_prompt_cache_async()
-            return f"Wrote '{path}' for custom skill '{name}'."
+            return f"Wrote '{canonical_path}' for custom skill '{name}'."
 
         if action == "remove_file":
             await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)

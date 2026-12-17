@@ -1,10 +1,18 @@
-"""Tests for ``logging_level_from_config`` and ``apply_logging_level`` (``config.yaml`` ``log_level`` mapping)."""
+"""Tests for ``logging_level_from_config`` / ``apply_logging_level`` (``config.yaml`` ``log_level`` mapping)
+and for the unified timestamped log formatter."""
 
 import logging
+import re
+import sys
+import time
+from datetime import datetime
 
 import pytest
 
 from deerflow.config.app_config import apply_logging_level, logging_level_from_config
+from deerflow.config.logging_config import LOG_FORMAT, PrefixedFormatter, TimestampedFormatter, format_timestamp
+
+_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
 
 
 @pytest.mark.parametrize(
@@ -89,3 +97,48 @@ class TestApplyLoggingLevel:
         apply_logging_level(None)
         assert logging.getLogger("deerflow").level == logging.INFO
         assert logging.getLogger("app").level == logging.INFO
+
+
+def _make_record(message: str = "hello", *, exc_info: tuple | None = None) -> logging.LogRecord:
+    return logging.LogRecord("deerflow.demo", logging.INFO, __file__, 1, message, None, exc_info)
+
+
+class TestTimestampedFormatter:
+    """The unified formatter must put an ISO 8601 timestamp at the line start."""
+
+    def test_output_matches_timestamp_regex(self) -> None:
+        line = TimestampedFormatter(LOG_FORMAT).format(_make_record())
+        assert _TIMESTAMP_RE.match(line), line
+
+    def test_timestamp_uses_real_local_utc_offset(self) -> None:
+        line = TimestampedFormatter(LOG_FORMAT).format(_make_record())
+        parsed = datetime.fromisoformat(line.split(" ", 1)[0])
+        assert parsed.utcoffset() == datetime.now().astimezone().utcoffset()
+        # Millisecond precision: the sub-millisecond remainder is always zero.
+        assert parsed.microsecond % 1000 == 0
+
+    def test_format_timestamp_is_iso_8601_with_offset(self) -> None:
+        timestamp = format_timestamp(time.time())
+        assert _TIMESTAMP_RE.match(timestamp)
+        assert re.search(r"[+-]\d{2}:\d{2}$", timestamp), timestamp
+
+    def test_existing_message_prefix_stays_after_timestamp(self) -> None:
+        line = TimestampedFormatter(LOG_FORMAT).format(_make_record('[SandboxAudit] {"verdict": "pass"}'))
+        assert "[SandboxAudit]" in line
+        assert not line.startswith("[SandboxAudit]")
+
+    def test_traceback_continuation_lines_are_not_prefixed(self) -> None:
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            record = _make_record("Run failed", exc_info=sys.exc_info())
+
+        lines = TimestampedFormatter(LOG_FORMAT).format(record).splitlines()
+        assert "Traceback (most recent call last):" in lines
+        assert _TIMESTAMP_RE.match(lines[0])
+        assert all(not _TIMESTAMP_RE.match(line) for line in lines[1:])
+
+    def test_prefixed_formatter_does_not_stack_timestamps(self) -> None:
+        inner = logging.Formatter("%(asctime)s INFO: %(message)s")
+        line = PrefixedFormatter(inner).format(_make_record("access"))
+        assert len(_TIMESTAMP_RE.findall(line)) == 1

@@ -12,12 +12,29 @@ export type ConnectorCredentialRef = {
   has_password?: boolean;
 };
 
+export type ConnectorCapabilityRisk = "low" | "medium" | "high";
+
+/** 后端返回的按 locale 分组的文案表，例如 `{ "zh-CN": "...", "en-US": "..." }`。 */
+export type LocalizedText = Record<string, string>;
+
+/** 后端 `capability_definitions` 的能力元数据。 */
+export type ConnectorCapabilityDefinition = {
+  name: string;
+  display_name: LocalizedText;
+  description: LocalizedText;
+  category: string;
+  category_label?: LocalizedText;
+  default_granted: boolean;
+  risk: ConnectorCapabilityRisk;
+};
+
 export type ConnectorTypeDefinition = {
   type: string;
   category: string;
   display_name: string;
   auth_modes: string[];
   capabilities: string[];
+  capability_definitions?: ConnectorCapabilityDefinition[];
   config_schema: Record<string, { type?: string; default?: unknown }>;
   credential_schema: Record<string, unknown>;
   default_policy: Record<string, unknown>;

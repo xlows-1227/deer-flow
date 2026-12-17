@@ -10,14 +10,28 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.connectors.audit import write_connector_audit
-from deerflow.connectors.errors import ConnectorDisabledError, ConnectorError, ConnectorNotFoundError, ConnectorValidationError
+from deerflow.connectors.errors import (
+    ConnectorCapabilityError,
+    ConnectorDisabledError,
+    ConnectorError,
+    ConnectorNotFoundError,
+    ConnectorValidationError,
+)
 from deerflow.connectors.policy import authorize_connector_action, merge_connector_policies, merge_database_policies
-from deerflow.connectors.registry import ConnectorRegistry, get_connector_registry
+from deerflow.connectors.registry import ConnectorRegistry, get_capability_definition, get_connector_registry
 from deerflow.connectors.resources import connector_safe_summary
 from deerflow.connectors.schemas import (
+    CONNECTOR_ACTION_GENERIC,
+    CONNECTOR_LIST,
+    DATABASE_CONNECT_TEST,
+    DATABASE_EXPORT_RESULT,
     DATABASE_QUERY,
+    DATABASE_QUERY_SYSTEM_CATALOG,
     DATABASE_SCHEMA_INSPECT,
     DATABASE_TABLE_SAMPLE,
+    ONEDATA_CALL_API,
+    ONEDATA_GET_PARAMS,
+    ONEDATA_LIST_APIS,
     ConnectorCredentialRef,
     ConnectorGrant,
     ConnectorInstance,
@@ -26,13 +40,42 @@ from deerflow.connectors.schemas import (
     ConnectorTestResult,
     DatabasePolicy,
     QueryResult,
+    capability_matches,
 )
 from deerflow.connectors.secrets import MultiSecretStore, SecretStore
-from deerflow.connectors.sql_safety import validate_read_only_sql
+from deerflow.connectors.sql_safety import analyze_read_only_sql, finalize_read_only_sql
 from deerflow.persistence.connector import ConnectorRepository
 from deerflow.persistence.engine import get_session_factory
 
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Capabilities that have a dedicated service path and therefore may be invoked
+# through ``call_connector_action``. Every other capability is routed to the
+# adapter, but only if the connector type declares it. ``database.table.sample``
+# is accepted only for legacy callers; it is no longer a catalog capability and
+# is authorized as ``database.query``.
+_DATABASE_ROUTES = {
+    DATABASE_QUERY: "query",
+    DATABASE_SCHEMA_INSPECT: "introspect",
+    DATABASE_TABLE_SAMPLE: "sample",
+}
+# Capabilities that are internal gates, not callable actions.
+_NON_CALLABLE_CAPABILITIES = frozenset(
+    {
+        CONNECTOR_LIST,
+        DATABASE_QUERY_SYSTEM_CATALOG,
+        DATABASE_EXPORT_RESULT,
+        DATABASE_CONNECT_TEST,
+    }
+)
+_ADAPTER_CAPABILITIES = frozenset(
+    {
+        ONEDATA_LIST_APIS,
+        ONEDATA_GET_PARAMS,
+        ONEDATA_CALL_API,
+        CONNECTOR_ACTION_GENERIC,
+    }
+)
 
 
 def _assert_safe_identifier(value: str) -> None:
@@ -166,9 +209,6 @@ class ConnectorService:
             return merge_database_policies(definition.default_policy, instance_policy).model_dump()
         return merge_connector_policies(definition.default_policy, instance_policy)
 
-    def _database_policy_from_decision(self, decision) -> DatabasePolicy:
-        return DatabasePolicy.model_validate(decision.effective_policy)
-
     def _policy_summary_for(self, category: str, policy: dict[str, Any]) -> dict[str, Any]:
         if category == "database":
             db_policy = DatabasePolicy.model_validate(policy)
@@ -176,6 +216,7 @@ class ConnectorService:
                 "mode": db_policy.mode,
                 "max_rows": db_policy.max_rows,
                 "allowed_schemas": db_policy.allowed_schemas,
+                "require_read_only_account": db_policy.require_read_only_account,
             }
         return {key: value for key, value in policy.items() if key.startswith(("allowed_", "max_")) or key in {"mode"}}
 
@@ -341,6 +382,9 @@ class ConnectorService:
         owner_id: str | None | object = ...,
     ) -> ConnectorTestResult:
         existing = await self.get_connector(connector_id, owner_id=owner_id)
+        definition = self.registry.get(existing.type)
+        if definition.category == "database":
+            await self.authorize_capability(connector_id, DATABASE_CONNECT_TEST, context=context)
         instance = self._transient_instance(
             type_name=existing.type,
             config=dict(values.get("config") or existing.config),
@@ -353,9 +397,23 @@ class ConnectorService:
 
     async def test_connector(self, connector_id: str, *, context: ConnectorRuntimeContext) -> ConnectorTestResult:
         start = time.perf_counter()
-        instance = await self.get_connector(connector_id, owner_id=...)
-        adapter = self._adapter_for(instance.type)
+        instance, grants = await self._load_instance_and_grants(connector_id)
+        definition = self.registry.get(instance.type)
         try:
+            # Testing a saved database connection is an explicit capability, not
+            # an implicit side effect of being able to see the connector.
+            if definition.category == "database":
+                authorize_connector_action(
+                    connector_id=connector_id,
+                    connector_policy=instance.default_policy,
+                    grants=grants,
+                    context=context,
+                    capability=DATABASE_CONNECT_TEST,
+                    system_policy=self._system_policy_for(definition.category),
+                    type_policy=definition.default_policy,
+                    owner_id=instance.owner_id,
+                )
+            adapter = self._adapter_for(instance.type)
             secrets = self._resolve_secret(instance.credential, context)
             result = await adapter.test(instance, secrets)
             await self.repository.update_instance(connector_id, {"health": result.model_dump(), "status": instance.status, "last_tested_at": datetime.now(UTC)}, owner_id=...)
@@ -364,7 +422,7 @@ class ConnectorService:
                 connector_id=connector_id,
                 connector_type=instance.type,
                 context=context,
-                capability=DATABASE_SCHEMA_INSPECT,
+                capability=DATABASE_CONNECT_TEST if definition.category == "database" else CONNECTOR_LIST,
                 operation="test",
                 decision="allow",
                 result_summary=result.model_dump(),
@@ -377,13 +435,42 @@ class ConnectorService:
                 connector_id=connector_id,
                 connector_type=instance.type,
                 context=context,
-                capability=DATABASE_SCHEMA_INSPECT,
+                capability=DATABASE_CONNECT_TEST if definition.category == "database" else CONNECTOR_LIST,
                 operation="test",
-                decision="error",
+                decision="deny" if exc.status_code in (400, 403) else "error",
                 error_code=exc.code,
                 error_message=exc.message,
             )
             raise
+
+    async def authorize_capability(
+        self,
+        connector_id: str,
+        capability: str,
+        *,
+        context: ConnectorRuntimeContext,
+    ):
+        """Authorize one capability on a connector using the full grant chain."""
+        instance, grants = await self._load_instance_and_grants(connector_id)
+        definition = self.registry.get(instance.type)
+        return authorize_connector_action(
+            connector_id=connector_id,
+            connector_policy=instance.default_policy,
+            grants=grants,
+            context=context,
+            capability=capability,
+            system_policy=self._system_policy_for(definition.category),
+            type_policy=definition.default_policy,
+            owner_id=instance.owner_id,
+        )
+
+    async def can_export_result(self, connector_id: str, *, context: ConnectorRuntimeContext) -> bool:
+        """Return True when oversized results may be spilled to the workspace."""
+        try:
+            await self.authorize_capability(connector_id, DATABASE_EXPORT_RESULT, context=context)
+        except ConnectorError:
+            return False
+        return True
 
     async def introspect_connector(self, connector_id: str, *, context: ConnectorRuntimeContext) -> ConnectorMetadata:
         instance, grants = await self._load_instance_and_grants(connector_id)
@@ -471,18 +558,40 @@ class ConnectorService:
         safety = None
         try:
             definition = self.registry.get(instance.type)
-            decision = authorize_connector_action(
-                connector_id=connector_id,
-                connector_policy=instance.default_policy,
-                grants=grants,
-                context=context,
-                capability=capability,
-                system_policy=self._system_policy_for(definition.category),
-                type_policy=definition.default_policy,
-                owner_id=instance.owner_id,
+            system_policy = self._system_policy_for(definition.category)
+
+            # Parse/classify first (no authorization needed) so we know whether
+            # the statement touches business tables, system catalogs, or both.
+            # The switches below are always false at merge time, but the guard
+            # still reads them so a future policy change cannot silently turn
+            # write/DDL execution on.
+            instance_policy = merge_database_policies(definition.default_policy, instance.default_policy)
+            analysis = analyze_read_only_sql(
+                sql,
+                dialect=instance.type,
+                default_schema=instance.config.get("database"),
+                allow_write=instance_policy.allow_write,
+                allow_ddl=instance_policy.allow_ddl,
             )
-            policy = self._database_policy_from_decision(decision)
-            safety = validate_read_only_sql(sql, policy=policy, dialect=instance.type, default_schema=instance.config.get("database"))
+            required_capabilities = self._required_query_capabilities(analysis, capability)
+
+            decisions = []
+            for required in required_capabilities:
+                decisions.append(
+                    authorize_connector_action(
+                        connector_id=connector_id,
+                        connector_policy=instance.default_policy,
+                        grants=grants,
+                        context=context,
+                        capability=required,
+                        system_policy=system_policy,
+                        type_policy=definition.default_policy,
+                        owner_id=instance.owner_id,
+                    )
+                )
+            policy = merge_database_policies(*[decision.effective_policy for decision in decisions])
+            safety = finalize_read_only_sql(analysis, policy=policy)
+
             secrets = self._resolve_secret(instance.credential, context)
             result = await self._adapter_for(instance.type).query(instance, safety.sql, policy, context, secrets=secrets)
             await self.repository.update_instance(connector_id, {"last_used_at": datetime.now(UTC)}, owner_id=...)
@@ -494,7 +603,14 @@ class ConnectorService:
                 capability=capability,
                 operation=operation,
                 decision="allow",
-                request_summary={"sql_hash": safety.sql_hash, "sql_preview": safety.normalized_preview, "tables": safety.tables, "reason": reason},
+                request_summary={
+                    "sql_hash": safety.sql_hash,
+                    "sql_preview": safety.normalized_preview,
+                    "tables": safety.tables,
+                    "system_catalog_tables": safety.system_catalog_tables,
+                    "required_capabilities": required_capabilities,
+                    "reason": reason,
+                },
                 result_summary={"row_count": result.row_count, "truncated": result.truncated},
                 elapsed_ms=int((time.perf_counter() - start) * 1000),
             )
@@ -514,6 +630,22 @@ class ConnectorService:
             )
             raise
 
+    @staticmethod
+    def _required_query_capabilities(analysis, requested_capability: str) -> list[str]:
+        """Map AST table references to the capabilities a query needs.
+
+        System-catalog references require ``database.query.system_catalog``;
+        business tables require the requested query capability. A query with no
+        table references (``SELECT 1``) keeps the requested capability as the
+        baseline gate.
+        """
+        required: list[str] = []
+        if analysis.system_catalog_tables:
+            required.append(DATABASE_QUERY_SYSTEM_CATALOG)
+        if analysis.business_tables or not analysis.tables:
+            required.append(requested_capability)
+        return list(dict.fromkeys(required))
+
     async def query_database(self, connector_id: str, sql: str, *, reason: str, context: ConnectorRuntimeContext) -> QueryResult:
         """Execute an explicitly authorized read-only database query."""
         return await self._execute_database_query(
@@ -529,12 +661,16 @@ class ConnectorService:
         _assert_safe_identifier(schema)
         _assert_safe_identifier(table)
         sql = f"SELECT * FROM `{schema}`.`{table}` LIMIT {max(1, min(limit, 100))}"
+        # Sampling is a plain ``SELECT * ... LIMIT n`` with safe identifiers, so
+        # it adds no restriction over ``database.query`` and is authorized as
+        # that capability. Legacy ``database.table.sample`` grants still work
+        # through ``capability_matches``.
         return await self._execute_database_query(
             connector_id,
             sql,
             reason=f"Sample table {schema}.{table}",
             context=context,
-            capability=DATABASE_TABLE_SAMPLE,
+            capability=DATABASE_QUERY,
             operation="sample",
         )
 
@@ -570,18 +706,29 @@ class ConnectorService:
         reason: str,
         context: ConnectorRuntimeContext,
     ) -> Any:
-        """Execute a connector capability through the generic adapter seam.
+        """Execute one connector capability through an explicit whitelist.
 
-        Database query/sample/inspect capabilities keep their specialized
-        safety paths. Other connector categories can implement ``execute`` on
-        their adapter without changing the service, API governance, grants, or
-        audit pipeline.
+        Callers can no longer name an arbitrary capability: it must be declared
+        by the connector type, and internal gates (list/export/connect/system
+        catalog) are not directly callable.
         """
-        if capability == DATABASE_QUERY:
+        instance, grants = await self._load_instance_and_grants(connector_id)
+        definition = self.registry.get(instance.type)
+        # ``capability_matches`` lets a legacy ``database.table.sample`` call
+        # through even though only ``database.query`` is declared now.
+        if not capability_matches(capability, definition.capabilities):
+            supported = ", ".join(definition.capabilities) or "(none)"
+            raise ConnectorCapabilityError(
+                f"连接器 {connector_id}（{instance.type}）不支持能力 {capability}。支持的能力：{supported}",
+                recoverable=True,
+            )
+
+        route = _DATABASE_ROUTES.get(capability)
+        if route == "query":
             return await self.query_database(connector_id, str(args.get("sql", "")), reason=reason, context=context)
-        if capability == DATABASE_SCHEMA_INSPECT:
+        if route == "introspect":
             return await self.introspect_connector(connector_id, context=context)
-        if capability == DATABASE_TABLE_SAMPLE:
+        if route == "sample":
             return await self.sample_database_table(
                 connector_id,
                 schema=str(args.get("schema") or args.get("schema_name") or ""),
@@ -589,11 +736,20 @@ class ConnectorService:
                 limit=int(args.get("limit") or 20),
                 context=context,
             )
+        if capability in _NON_CALLABLE_CAPABILITIES:
+            raise ConnectorCapabilityError(
+                f"能力 {capability} 不能通过 call_connector_action 直接调用，请使用对应的专用入口。",
+                recoverable=True,
+            )
+        if capability not in _ADAPTER_CAPABILITIES and get_capability_definition(capability) is not None:
+            # Built-in metadata marks this as a non-action capability.
+            raise ConnectorCapabilityError(
+                f"能力 {capability} 不是动作型能力，不能通过 call_connector_action 调用。",
+                recoverable=True,
+            )
 
-        instance, grants = await self._load_instance_and_grants(connector_id)
         start = time.perf_counter()
         try:
-            definition = self.registry.get(instance.type)
             decision = authorize_connector_action(
                 connector_id=connector_id,
                 connector_policy=instance.default_policy,
@@ -603,6 +759,9 @@ class ConnectorService:
                 system_policy=self._system_policy_for(definition.category),
                 type_policy=definition.default_policy,
                 owner_id=instance.owner_id,
+                # ``connector.action.generic`` is never implied by ownership; it
+                # needs an explicit grant or published-release grant.
+                allow_owner_bypass=capability != CONNECTOR_ACTION_GENERIC,
             )
             secrets = self._resolve_secret(instance.credential, context)
             result = await self._adapter_for(instance.type).execute(
@@ -658,22 +817,32 @@ class ConnectorService:
                 continue
             try:
                 allowed_capabilities = None if context.connector_capabilities is None else context.connector_capabilities.get(instance.id, [])
-                requested = capability or next((item for item in definition.capabilities if allowed_capabilities is None or item in allowed_capabilities), "")
-                if not requested:
-                    continue
-                decision = authorize_connector_action(
-                    connector_id=instance.id,
-                    connector_policy=instance.default_policy,
-                    grants=grants,
-                    context=context,
-                    capability=requested,
-                    system_policy=self._system_policy_for(definition.category),
-                    type_policy=definition.default_policy,
-                    owner_id=instance.owner_id,
-                )
+                requested = capability or CONNECTOR_LIST
+                decision = None
+                try:
+                    decision = self._authorize_for_summary(definition, instance, grants, context, requested)
+                except ConnectorError:
+                    if capability:
+                        raise
+                    # Backward compatibility: a grant naming any supported
+                    # capability still makes the connector discoverable, so
+                    # existing deployments do not need a ``connector.list``
+                    # grant before they can list anything.
+                    for candidate in definition.capabilities:
+                        if candidate in (CONNECTOR_LIST, CONNECTOR_ACTION_GENERIC):
+                            continue
+                        if allowed_capabilities is not None and not capability_matches(candidate, allowed_capabilities):
+                            continue
+                        try:
+                            decision = self._authorize_for_summary(definition, instance, grants, context, candidate)
+                            break
+                        except ConnectorError:
+                            continue
+                    if decision is None:
+                        continue
             except ConnectorError:
                 continue
-            visible_capabilities = definition.capabilities if allowed_capabilities is None else [item for item in definition.capabilities if item in allowed_capabilities]
+            visible_capabilities = self._visible_capabilities(definition, allowed_capabilities)
             summaries.append(
                 connector_safe_summary(
                     instance,
@@ -682,6 +851,31 @@ class ConnectorService:
                 )
             )
         return summaries
+
+    def _authorize_for_summary(self, definition, instance, grants, context, capability: str):
+        return authorize_connector_action(
+            connector_id=instance.id,
+            connector_policy=instance.default_policy,
+            grants=grants,
+            context=context,
+            capability=capability,
+            system_policy=self._system_policy_for(definition.category),
+            type_policy=definition.default_policy,
+            owner_id=instance.owner_id,
+        )
+
+    @staticmethod
+    def _visible_capabilities(definition, allowed_capabilities: list[str] | None) -> list[str]:
+        """Capabilities the model may see, never advertising non-default gates."""
+        visible: list[str] = []
+        for item in definition.capabilities:
+            if allowed_capabilities is not None:
+                if not capability_matches(item, allowed_capabilities):
+                    continue
+            elif item == CONNECTOR_ACTION_GENERIC:
+                continue
+            visible.append(item)
+        return visible
 
     async def list_audit(self, *, connector_id: str | None = None, user_id: str | None = None, owner_id: str | None | object = ..., limit: int = 100) -> list[dict[str, Any]]:
         if connector_id is not None:

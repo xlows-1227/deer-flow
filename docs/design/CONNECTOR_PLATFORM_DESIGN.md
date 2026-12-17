@@ -100,7 +100,6 @@ Connector 对外暴露的能力。agent/skill 不应该关心底层系统细节�
 
 - `database.query`
 - `database.schema.inspect`
-- `database.table.sample`
 - `document.search`
 - `document.read`
 - `document.write`
@@ -235,8 +234,7 @@ ConnectorType 可以由代码注册，也可以由插件注册。第一版建议
   "auth_modes": ["connection_url", "password"],
   "capabilities": [
     "database.query",
-    "database.schema.inspect",
-    "database.table.sample"
+    "database.schema.inspect"
   ],
   "config_schema": {
     "host": {"type": "string", "required": true},
@@ -274,8 +272,7 @@ ConnectorType 可以由代码注册，也可以由插件注册。第一版建议
     "allowed_schemas": ["mart", "public"],
     "blocked_tables": ["user_passwords", "payment_cards"],
     "max_rows": 10000,
-    "statement_timeout_ms": 30000,
-    "pii_policy": "mask"
+    "statement_timeout_ms": 30000
   },
   "created_at": "2026-06-03T10:00:00Z",
   "updated_at": "2026-06-03T10:00:00Z"
@@ -683,10 +680,11 @@ Policy 建议采用从宽到窄的合并方式：
   "max_rows": 10000,
   "statement_timeout_ms": 30000,
   "allow_multi_statement": false,
-  "require_limit": true,
-  "pii_policy": "mask"
+  "require_limit": true
 }
 ```
+
+> `pii_policy` 未实现，已从 `DatabasePolicy` 与对外配置中移除，避免误导。
 
 ### 12.2 SQL 安全校验
 

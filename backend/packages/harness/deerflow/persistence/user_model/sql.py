@@ -68,6 +68,7 @@ def _row_to_dict(row: UserModelRow) -> dict[str, Any]:
         "enabled": row.enabled,
         "supports_thinking": row.supports_thinking,
         "supports_reasoning_effort": row.supports_reasoning_effort,
+        "supports_vision": row.supports_vision,
         "supported_reasoning_efforts": _decode_supported_efforts(row.supported_reasoning_efforts),
         "thinking_protocol": row.thinking_protocol,
         "created_at": row.created_at,
@@ -107,6 +108,7 @@ class UserModelRepository:
             enabled=bool(values.get("enabled", True)),
             supports_thinking=bool(values.get("supports_thinking", False)),
             supports_reasoning_effort=bool(values.get("supports_reasoning_effort", False)),
+            supports_vision=bool(values.get("supports_vision", False)),
             supported_reasoning_efforts=_encode_supported_efforts(values.get("supported_reasoning_efforts")),
             thinking_protocol=str(values.get("thinking_protocol") or "none"),
         )
@@ -152,6 +154,7 @@ class UserModelRepository:
                 "enabled",
                 "supports_thinking",
                 "supports_reasoning_effort",
+                "supports_vision",
                 "thinking_protocol",
             ):
                 if field in values:

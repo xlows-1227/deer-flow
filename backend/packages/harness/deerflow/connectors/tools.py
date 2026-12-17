@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
+
 from langchain_core.tools import tool
 
 from deerflow.connectors.errors import ConnectorAuthorizationError, ConnectorError
 from deerflow.connectors.result_spill import maybe_spill_result
 from deerflow.connectors.schemas import (
     DATABASE_QUERY,
-    DATABASE_TABLE_SAMPLE,
     ONEDATA_CALL_API,
     ONEDATA_GET_PARAMS,
     ConnectorRuntimeContext,
@@ -62,6 +63,16 @@ async def _spill_if_needed(
     """Keep small results inline; persist oversized ones and return a summary."""
     if not isinstance(payload, dict):
         return payload
+    # Writing a result to the workspace is an explicit capability. Without it
+    # the caller keeps the inline payload instead of exporting data to disk.
+    if capability.startswith("database."):
+        export_guard = getattr(service, "can_export_result", None)
+        if export_guard is not None:
+            allowed = export_guard(connector_id, context=context)
+            if inspect.isawaitable(allowed):
+                allowed = await allowed
+            if not allowed:
+                return payload
     return await maybe_spill_result(
         payload,
         context=context,
@@ -145,6 +156,10 @@ async def query_database_tool(runtime: Runtime, connector_id: str, sql: str, rea
 async def sample_database_table_tool(runtime: Runtime, connector_id: str, schema_name: str, table: str, limit: int = 20) -> dict:
     """Sample rows from a database table through an authorized connector.
 
+    Sampling is a plain ``SELECT * ... LIMIT n``, so it is authorized by the
+    ``database.query`` capability (legacy ``database.table.sample`` grants are
+    still accepted).
+
     Args:
         connector_id: Connector id returned by list_connectors.
         schema_name: Database schema name.
@@ -162,7 +177,7 @@ async def sample_database_table_tool(runtime: Runtime, connector_id: str, schema
             service=service,
             connector_id=connector_id,
             tool_name="sample_database_table",
-            capability=DATABASE_TABLE_SAMPLE,
+            capability=DATABASE_QUERY,
             operation="sample",
             tables=[f"{schema_name}.{table}"],
             extra_meta={"schema": schema_name, "table": table, "limit": limit},

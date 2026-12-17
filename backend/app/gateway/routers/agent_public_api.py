@@ -761,6 +761,27 @@ def _quota_request_key(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _message_byte_cap(
+    *,
+    quota: Any,
+    app_config: AppConfig | None,
+    message_content: Any,
+) -> int:
+    """Size ceiling for one run message.
+
+    Text-only turns keep the Agent-level ``max_input_bytes`` quota. An inline
+    image turn is bounded by the same budget the attachment validator uses
+    (``public_api.total_bytes``) so the two limits cannot contradict each
+    other — otherwise a legal 1 MB image would be rejected as ``input_too_large``
+    even though ``image_bytes`` allows 4 MB.
+    """
+    text_cap = int(getattr(quota, "max_input_bytes", 0) or 0)
+    if count_image_parts(message_content) <= 0:
+        return text_cap
+    budget = getattr(app_config, "public_api", None) or PublicApiConfig()
+    return max(text_cap, int(getattr(budget, "total_bytes", 0)))
+
+
 async def _reserve_quota(
     *,
     ledger: QuotaLedger,
@@ -768,9 +789,15 @@ async def _reserve_quota(
     body: AgentRunCreateRequest,
     operation: str,
     run_id: str,
+    app_config: AppConfig | None = None,
+    message_content: Any = None,
 ) -> Reservation:
     quota = context.effective_quota
-    if body.message_utf8_bytes() > quota.max_input_bytes:
+    if body.message_utf8_bytes() > _message_byte_cap(
+        quota=quota,
+        app_config=app_config,
+        message_content=message_content,
+    ):
         raise HTTPException(status_code=413, detail={"code": "input_too_large"})
     try:
         return await ledger.reserve(
@@ -1030,6 +1057,8 @@ async def _start_public_run(
             body=body,
             operation=operation,
             run_id=run_id,
+            app_config=app_config,
+            message_content=message_content,
         )
     except Exception:
         if claimed and idempotency_key is not None:
@@ -1321,7 +1350,20 @@ async def upload_files_to_agent_conversation(
         effective_user_id=str(scope.owner_user_id),
         app_config=config,
     )
-    return await perform_upload_for_thread(ctx=ctx, files=files)
+    try:
+        return await perform_upload_for_thread(ctx=ctx, files=files)
+    except HTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        # Upload ceilings come from ``uploads.max_file_size`` / ``max_total_size``
+        # and must be distinguishable from the run-level attachment budget.
+        raise HTTPException(
+            status_code=413,
+            detail={
+                "code": "upload_too_large",
+                "message": str(exc.detail),
+            },
+        ) from exc
 
 
 @router.post("/conversations/{conversation_id}/runs", status_code=202)

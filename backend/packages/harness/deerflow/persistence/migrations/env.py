@@ -28,6 +28,13 @@ except ImportError:
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
+    # ``fileConfig`` replaces the root handler with alembic.ini's formatter,
+    # which has no timestamp. Startup migrations run inside the gateway, so
+    # restore DeerFlow's timestamped formatter (levels stay as configured by
+    # the ini) to keep every subsequent log line timestamped.
+    from deerflow.config.logging_config import apply_unified_formatter
+
+    apply_unified_formatter()
 
 target_metadata = Base.metadata
 

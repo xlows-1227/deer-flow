@@ -10,12 +10,52 @@ from urllib.parse import quote
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from deerflow.connectors.errors import ConnectorExecutionError, ConnectorValidationError
-from deerflow.connectors.schemas import ConnectorInstance, ConnectorMetadata, ConnectorRuntimeContext, ConnectorTestResult, DatabasePolicy, QueryColumn, QueryResult
+from deerflow.connectors.errors import (
+    ConnectorError,
+    ConnectorExecutionError,
+    ConnectorSqlReadOnlyAccountError,
+    ConnectorSqlReadOnlyPrivilegeParseError,
+    ConnectorSqlReadOnlySessionError,
+    ConnectorValidationError,
+)
+from deerflow.connectors.privileges import GrantAssessment, assess_grant_lines
+from deerflow.connectors.schemas import (
+    CONNECTOR_LIST,
+    DATABASE_CONNECT_TEST,
+    DATABASE_EXPORT_RESULT,
+    DATABASE_QUERY,
+    DATABASE_QUERY_SYSTEM_CATALOG,
+    DATABASE_SCHEMA_INSPECT,
+    ConnectorInstance,
+    ConnectorMetadata,
+    ConnectorRuntimeContext,
+    ConnectorTestResult,
+    DatabasePolicy,
+    QueryColumn,
+    QueryResult,
+)
 from deerflow.connectors.secrets import redact_secret_text
 
 EngineFactory = Callable[[str], AsyncEngine]
 logger = logging.getLogger(__name__)
+
+# Statements that turn the session's *default* transaction mode read-only.
+# MySQL applies this to subsequent transactions, so ``before_query`` commits the
+# autobegun transaction afterwards and the actual SELECT starts read-only.
+_READ_ONLY_SESSION_STATEMENTS: tuple[str, ...] = ("SET SESSION TRANSACTION READ ONLY",)
+
+# ``SHOW GRANTS`` output markers that indicate the account can write.
+_WRITE_GRANT_MARKERS = (
+    "ALL PRIVILEGES",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "GRANT OPTION",
+    "SUPER",
+)
 
 
 class BaseMySQLProtocolDatabaseAdapter:
@@ -25,6 +65,11 @@ class BaseMySQLProtocolDatabaseAdapter:
     default_port_key = "port"
     default_port = 3306
     dialect = "mysql"
+    # ``session_transaction``: enforce SET SESSION TRANSACTION READ ONLY.
+    # ``account_privileges``: the engine has no usable read-only transaction, so
+    # no session statement is executed; the SQL guard is the primary gate and the
+    # optional ``require_read_only_account`` policy adds an account-level check.
+    read_only_enforcement = "session_transaction"
 
     def __init__(self, *, engine_factory: EngineFactory | None = None) -> None:
         self._engine_factory = engine_factory or self._default_engine_factory
@@ -62,14 +107,108 @@ class BaseMySQLProtocolDatabaseAdapter:
     async def test(self, instance: ConnectorInstance, secrets: dict[str, Any]) -> ConnectorTestResult:
         start = time.perf_counter()
         engine = self._engine_factory(self.build_url(instance, self._secret_payload(secrets)))
+        require_read_only_account = bool((instance.default_policy or {}).get("require_read_only_account", False))
         try:
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
-            return ConnectorTestResult(status="ok", latency_ms=int((time.perf_counter() - start) * 1000), capabilities=["database.query", "database.schema.inspect", "database.table.sample"])
+                privileges = await self.probe_account_privileges(conn)
+                enforced, check_message = await self._probe_read_only_enforcement(conn, require_read_only_account)
+            messages = [item for item in (self._privilege_message(privileges, require_read_only_account), check_message) if item]
+            return ConnectorTestResult(
+                status="ok",
+                latency_ms=int((time.perf_counter() - start) * 1000),
+                message=" ".join(messages) or None,
+                capabilities=self.supported_capabilities(),
+                read_only_enforcement=self.read_only_enforcement,
+                read_only_enforced=enforced,
+                account_privileges=privileges,
+            )
         except Exception as exc:  # noqa: BLE001
             raise ConnectorExecutionError(redact_secret_text(str(exc)), recoverable=True) from exc
         finally:
             await engine.dispose()
+
+    async def _probe_read_only_enforcement(self, conn: Any, require_read_only_account: bool) -> tuple[bool | None, str | None]:
+        """Report whether this connection has a real read-only guarantee.
+
+        Never raises: a failed guarantee is reported in the test response so the
+        operator can decide, while queries still follow the configured mode.
+        """
+        if self.read_only_enforcement == "session_transaction":
+            try:
+                for statement in self.read_only_session_statements():
+                    await conn.execute(text(statement))
+            except Exception as exc:  # noqa: BLE001
+                return False, f"只读事务设置失败，查询将被拒绝：{redact_secret_text(str(exc))[:300]}"
+            if require_read_only_account:
+                try:
+                    await self.assert_read_only_account(conn)
+                except ConnectorError as exc:
+                    return False, exc.message
+            return True, None
+        # account_privileges: no transaction-level guarantee exists.
+        if require_read_only_account:
+            try:
+                await self.assert_read_only_account(conn)
+            except ConnectorError as exc:
+                return False, exc.message
+            return True, None
+        return None, None
+
+    def _privilege_message(self, privileges: dict[str, Any], require_read_only_account: bool) -> str | None:
+        write_access = privileges.get("write_access")
+        if write_access == "granted":
+            if require_read_only_account:
+                return (
+                    "该连接使用的是读写账号，且已开启 require_read_only_account："
+                    "查询会被拒绝，请改用只读账号。"
+                )
+            return (
+                "该连接使用的是读写账号，语句层已将操作限制为只读。"
+                "如需账号级强制只读，请开启 require_read_only_account。"
+            )
+        if write_access == "unknown":
+            return "无法确认数据库账号权限；语句层已将操作限制为只读。"
+        return None
+
+    def supported_capabilities(self) -> list[str]:
+        """Capabilities a database connector type supports, for test reports."""
+        return [
+            CONNECTOR_LIST,
+            DATABASE_QUERY,
+            DATABASE_QUERY_SYSTEM_CATALOG,
+            DATABASE_SCHEMA_INSPECT,
+            DATABASE_EXPORT_RESULT,
+            DATABASE_CONNECT_TEST,
+        ]
+
+    async def probe_account_privileges(self, conn: Any) -> dict[str, Any]:
+        """Best-effort ``SHOW GRANTS`` hint for the connection test.
+
+        The result is advisory: accounts with write privileges are allowed to
+        run SELECT by default, and this probe never blocks saving.
+        Set ``require_read_only_account`` to turn it into a query-time gate.
+        """
+        try:
+            result = await conn.execute(text("SHOW GRANTS"))
+            grants = " ".join(" ".join(str(value) for value in row) for row in result)
+        except Exception as exc:  # noqa: BLE001 - probe must not break the test
+            return {
+                "write_access": "unknown",
+                "detail": f"无法通过 SHOW GRANTS 判断账号权限：{redact_secret_text(str(exc))[:300]}",
+            }
+        upper = grants.upper()
+        markers = [marker for marker in _WRITE_GRANT_MARKERS if marker in upper]
+        if markers:
+            return {
+                "write_access": "granted",
+                "markers": markers,
+                "detail": f"SHOW GRANTS 显示账号具备写相关权限：{', '.join(markers)}",
+            }
+        return {
+            "write_access": "read_only",
+            "detail": "SHOW GRANTS 未发现 INSERT/UPDATE/DELETE/CREATE/DROP 等写权限。",
+        }
 
     async def introspect(self, instance: ConnectorInstance, secrets: dict[str, Any]) -> ConnectorMetadata:
         engine = self._engine_factory(self.build_url(instance, self._secret_payload(secrets)))
@@ -149,15 +288,92 @@ class BaseMySQLProtocolDatabaseAdapter:
                         break
                     rows.append([self._coerce_cell(value) for value in row])
                 return QueryResult(columns=columns, rows=rows, row_count=len(rows), truncated=truncated, elapsed_ms=int((time.perf_counter() - start) * 1000))
+        except ConnectorError:
+            # Preserve connector-level codes (notably the hard read-only
+            # session failure) instead of flattening them into a 502.
+            raise
         except Exception as exc:  # noqa: BLE001
             raise ConnectorExecutionError(redact_secret_text(str(exc)), recoverable=True) from exc
 
     async def before_query(self, conn: Any, policy: DatabasePolicy) -> None:
-        del policy
-        try:
-            await conn.execute(text("START TRANSACTION READ ONLY"))
-        except Exception:
-            logger.warning("Failed to set READ ONLY transaction; proceeding without explicit read-only guard")
+        """Apply the engine's read-only enforcement before running a SELECT.
+
+        - ``session_transaction``: the read-only session statement must succeed;
+          failure is rejected (hard guarantee).
+        - ``statement_only``: never execute the engine's unsupported statement;
+          the SQL guard remains the primary control.
+        - ``require_read_only_account`` (opt-in): additionally require the
+          account's ``SHOW GRANTS`` output to prove it has no write privileges.
+          Checked on every query; there is no cache, so a DBA revocation takes
+          effect on the next query.
+        """
+        if self.read_only_enforcement == "session_transaction":
+            for statement in self.read_only_session_statements():
+                try:
+                    await conn.execute(text(statement))
+                except Exception as exc:  # noqa: BLE001 - hard requirement, fail closed
+                    raise ConnectorSqlReadOnlySessionError(
+                        f"无法建立只读会话（`{statement}` 执行失败），已拒绝执行该 SQL。"
+                        "请确认数据库引擎与账号支持只读事务（MySQL 5.7+）。",
+                        recoverable=True,
+                    ) from exc
+            # ``SET SESSION TRANSACTION READ ONLY`` applies to subsequent
+            # transactions; end the autobegun one so the SELECT starts read-only.
+            commit = getattr(conn, "commit", None)
+            if commit is not None:
+                await commit()
+
+        if policy.require_read_only_account:
+            await self.assert_read_only_account(conn)
+
+    def read_only_session_statements(self) -> tuple[str, ...]:
+        """Session statements that must succeed before any SELECT runs."""
+        if self.read_only_enforcement != "session_transaction":
+            return ()
+        return _READ_ONLY_SESSION_STATEMENTS
+
+    async def fetch_grants(self, conn: Any) -> list[str]:
+        """Return ``SHOW GRANTS`` rows or raise a fail-closed error."""
+        errors: list[str] = []
+        for statement in ("SHOW GRANTS", "SHOW GRANTS FOR CURRENT_USER"):
+            try:
+                result = await conn.execute(text(statement))
+                rows = [" ".join(str(value) for value in row) for row in result]
+            except Exception as exc:  # noqa: BLE001 - try the next compatible form
+                errors.append(f"`{statement}`: {redact_secret_text(str(exc))[:200]}")
+                continue
+            if rows:
+                return rows
+            errors.append(f"`{statement}` returned no rows")
+        raise ConnectorSqlReadOnlyPrivilegeParseError(
+            "无法读取数据库账号权限，已按 fail-closed 拒绝执行。"
+            f"SHOW GRANTS 失败详情：{'; '.join(errors)[:400]}。请确认账号可执行 SHOW GRANTS，或改用只读账号。",
+            recoverable=True,
+        )
+
+    async def assert_read_only_account(self, conn: Any) -> GrantAssessment:
+        """Require the account itself to be read-only; otherwise refuse to run."""
+        assessment = assess_grant_lines(await self.fetch_grants(conn))
+        if assessment.write_privileges:
+            raise ConnectorSqlReadOnlyAccountError(
+                "只读账号校验失败：当前数据库账号具备写权限（"
+                f"{', '.join(assessment.write_privileges)}），已拒绝执行。"
+                "请为该 Connector 配置仅含 SELECT 权限的账号，或将 require_read_only_account 关闭。",
+                recoverable=True,
+            )
+        if assessment.unresolved:
+            raise ConnectorSqlReadOnlyPrivilegeParseError(
+                "只读账号校验失败：无法确认账号权限（"
+                f"{'; '.join(assessment.unresolved)[:400]}），已按 fail-closed 拒绝执行。"
+                "请改用仅含 SELECT 权限的只读账号。",
+                recoverable=True,
+            )
+        if not assessment.grants:
+            raise ConnectorSqlReadOnlyPrivilegeParseError(
+                "只读账号校验失败：SHOW GRANTS 未返回任何授权记录，已按 fail-closed 拒绝执行。请改用只读账号。",
+                recoverable=True,
+            )
+        return assessment
 
     def _coerce_cell(self, value: Any) -> Any:
         if value is None or isinstance(value, (str, int, float, bool)):

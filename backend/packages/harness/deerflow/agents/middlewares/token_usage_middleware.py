@@ -16,12 +16,64 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.runtime import Runtime
 
+from deerflow.config.paths import VIEWABLE_IMAGE_EXTENSIONS
 from deerflow.utils.token_estimation import estimate_text_tokens
 
 logger = logging.getLogger(__name__)
 
 TOKEN_USAGE_ATTRIBUTION_KEY = "token_usage_attribution"
 PUBLISHED_RUN_TOKEN_BUDGET_ERROR = "The run exceeded its token budget."
+
+# 图片按「一张图片 = 固定 token 成本」估算。provider 是按像素计费的
+# （1600x1200 的照片约 2k tokens），而 base64 字符数会把它高估几十倍
+# （1 MB 图片的 base64 约 1.4 M 字符 ≈ 35 万 tokens），足以让合法图片请求
+# 在 preflight 阶段被误判为超预算，从而根本到不了模型。
+_IMAGE_TOKEN_COST = 2000
+_MEDIA_CONTENT_BLOCK_TYPES = frozenset({"image_url", "image", "input_image", "file_path"})
+
+
+def _strip_media_payload(content: Any) -> tuple[Any, int]:
+    """Return (content with media payloads replaced, media block count)."""
+    if not isinstance(content, list):
+        return content, 0
+    media = 0
+    stripped: list[Any] = []
+    for block in content:
+        if not _is_media_block(block):
+            stripped.append(block)
+            continue
+        media += 1
+        # Placeholder keeps the part visible to serialisers while removing
+        # the (very large) base64 payload from the text estimate.
+        stripped.append({"type": "text", "text": "[image]"})
+    return stripped, media
+
+
+def _is_media_block(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    block_type = block.get("type")
+    if block_type != "file_path":
+        return isinstance(block_type, str) and block_type in _MEDIA_CONTENT_BLOCK_TYPES
+    # A file reference only costs image tokens when it points at an image.
+    suffix = str(block.get("path") or "").rsplit(".", 1)[-1].lower()
+    return f".{suffix}" in VIEWABLE_IMAGE_EXTENSIONS
+
+
+def _strip_images_from_messages(messages: Sequence[Any]) -> tuple[list[Any], int]:
+    """Return (messages without image payloads, image count)."""
+    cleaned: list[Any] = []
+    media_total = 0
+    for message in messages:
+        content = getattr(message, "content", None)
+        stripped, media = _strip_media_payload(content)
+        media_total += media
+        if media:
+            copy = getattr(message, "model_copy", None)
+            cleaned.append(copy(update={"content": stripped}) if callable(copy) else message)
+        else:
+            cleaned.append(message)
+    return cleaned, media_total
 
 
 class PublishedRunTokenLimitError(RuntimeError):
@@ -327,6 +379,7 @@ class TokenUsageMiddleware(AgentMiddleware):
             return content
         if content is None:
             return ""
+        content, _ = _strip_media_payload(content)
         try:
             return json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
         except TypeError:
@@ -336,9 +389,11 @@ class TokenUsageMiddleware(AgentMiddleware):
         """Fallback input estimate when provider token counters are unavailable."""
         count = 0
         for message in messages:
+            _, media = _strip_media_payload(getattr(message, "content", None))
             count += estimate_text_tokens(self._message_text(message), scale=self.heuristic_scale)
             # Role / framing overhead so plain-text estimates stay conservative.
-            count += 4
+            # Images carry a fixed per-image cost instead of their base64 length.
+            count += 4 + (media * _IMAGE_TOKEN_COST)
         if tools:
             schema_text = json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
             count += estimate_text_tokens(schema_text, scale=self.heuristic_scale) + (8 * len(tools))
@@ -385,9 +440,14 @@ class TokenUsageMiddleware(AgentMiddleware):
         if request.system_message is not None:
             messages.insert(0, request.system_message)
         tools: list[Any] = []
+        # Counters that serialise content to text (tiktoken, provider
+        # count_tokens) would charge an image's base64 length as prompt text.
+        # Strip the payloads and charge a fixed per-image cost instead.
+        countable, media = _strip_images_from_messages(messages)
+        media_tokens = media * _IMAGE_TOKEN_COST
         try:
             tools = [convert_to_openai_tool(tool) for tool in (request.tools or [])]
-            count = int(request.model.get_num_tokens_from_messages(messages))
+            count = int(request.model.get_num_tokens_from_messages(countable)) + media_tokens
             if tools:
                 # Model-specific message counters commonly omit bound tool
                 # schemas. Count their canonical JSON separately and include a

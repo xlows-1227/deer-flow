@@ -48,17 +48,12 @@ import {
   updateCustomModel,
   type CustomModel,
   type ModelProvider,
-  type ThinkingProtocol,
 } from "@/core/models/config-api";
 import { useLocalSettings } from "@/core/settings";
 import { cn } from "@/lib/utils";
 
 import { useOnboardingGuide } from "../onboarding/onboarding-guide-provider";
 
-import {
-  getThinkingHint,
-  getThinkingToggleState,
-} from "./model-capabilities";
 import { SettingsDialogSlot } from "./settings-dialog-slots";
 import { SettingsSection } from "./settings-section";
 
@@ -72,8 +67,7 @@ type ModelForm = {
   hasStoredKey: boolean;
   enabled: boolean;
   supportsThinking: boolean;
-  supportsReasoningEffort: boolean;
-  thinkingProtocol: ThinkingProtocol;
+  supportsVision: boolean;
 };
 
 const GAIA_DEFAULTS = {
@@ -98,11 +92,7 @@ const emptyForm: ModelForm = {
   hasStoredKey: false,
   enabled: true,
   supportsThinking: true,
-  // Gaia models created via onboarding use thinking_protocol="none", so pro /
-  // thinking / ultra mode would send reasoning_effort without any thinking
-  // parameter. YUMC-style gateways reject that with HTTP 400.
-  supportsReasoningEffort: false,
-  thinkingProtocol: "none",
+  supportsVision: false,
 };
 
 type ModelSettingsPageProps = {
@@ -121,8 +111,7 @@ function formFromModel(model: CustomModel): ModelForm {
     hasStoredKey: model.has_api_key,
     enabled: model.enabled,
     supportsThinking: model.supports_thinking ?? true,
-    supportsReasoningEffort: model.supports_reasoning_effort ?? true,
-    thinkingProtocol: model.thinking_protocol ?? "none",
+    supportsVision: model.supports_vision ?? false,
   };
 }
 
@@ -144,14 +133,6 @@ export function ModelSettingsPage({
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<ModelForm>(emptyForm);
   const [formWarnings, setFormWarnings] = useState<string[]>([]);
-  // The vLLM template toggles thinking through chat_template_kwargs, so a
-  // reasoning-effort setting has no effect for that protocol.
-  const isQwenProtocol = form.thinkingProtocol === "qwen";
-  const thinkingToggleState = getThinkingToggleState(
-    form.provider,
-    form.thinkingProtocol,
-  );
-  const thinkingHint = getThinkingHint(form.provider, form.thinkingProtocol);
 
   const refreshModels = useCallback(async () => {
     setLoading(true);
@@ -218,8 +199,7 @@ export function ModelSettingsPage({
           base_url: form.baseUrl.trim() || null,
           enabled: form.enabled,
           supports_thinking: form.supportsThinking,
-          supports_reasoning_effort: form.supportsReasoningEffort,
-          thinking_protocol: form.thinkingProtocol,
+          supports_vision: form.supportsVision,
           ...(apiKey !== undefined ? { api_key: apiKey } : {}),
         });
       } else {
@@ -231,8 +211,7 @@ export function ModelSettingsPage({
           api_key: form.apiKey.trim() || null,
           enabled: form.enabled,
           supports_thinking: form.supportsThinking,
-          supports_reasoning_effort: form.supportsReasoningEffort,
-          thinking_protocol: form.thinkingProtocol,
+          supports_vision: form.supportsVision,
         });
       }
 
@@ -324,9 +303,6 @@ export function ModelSettingsPage({
           name: GAIA_DEFAULTS.name,
           model: GAIA_DEFAULTS.model,
           baseUrl: GAIA_DEFAULTS.baseUrl,
-          // See emptyForm: reasoning effort + thinking_protocol="none" is
-          // rejected by YUMC-style gateways with 400.
-          supportsReasoningEffort: false,
         };
       }
       return {
@@ -335,7 +311,6 @@ export function ModelSettingsPage({
         name: "",
         model: "",
         baseUrl: DEFAULT_BASE_URLS[provider],
-        supportsReasoningEffort: true,
       };
     });
   };
@@ -600,7 +575,7 @@ export function ModelSettingsPage({
               />
             </label>
 
-            <div className="flex items-center justify-between rounded-lg border px-3 py-2">
+            <div className="flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2">
               <div>
                 <p className="text-sm font-medium">
                   {t.settings.models.supportsThinking}
@@ -608,91 +583,30 @@ export function ModelSettingsPage({
                 <p className="text-muted-foreground text-xs">
                   {t.settings.models.supportsThinkingDescription}
                 </p>
-                {thinkingHint === "protocol" && (
-                  <p className="mt-1 text-xs text-amber-600">
-                    {t.settings.models.thinkingProtocolMissingHint}
-                  </p>
-                )}
-                {thinkingHint === "provider" && (
-                  <p className="mt-1 text-xs text-amber-600">
-                    {t.settings.models.thinkingProviderUnsupportedHint}
-                  </p>
-                )}
               </div>
               <Switch
                 checked={form.supportsThinking}
-                disabled={thinkingToggleState.disabled}
-                className={cn(
-                  !thinkingToggleState.canSendParams &&
-                    "ring-1 ring-amber-500/40",
-                )}
                 onCheckedChange={(supportsThinking) =>
                   setForm((current) => ({ ...current, supportsThinking }))
                 }
               />
             </div>
 
-            <div
-              className={cn(
-                "flex items-center justify-between rounded-lg border px-3 py-2",
-                isQwenProtocol && "opacity-60",
-              )}
-            >
+            <div className="flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2">
               <div>
                 <p className="text-sm font-medium">
-                  {t.settings.models.supportsReasoningEffort}
+                  {t.settings.models.supportsVision}
                 </p>
                 <p className="text-muted-foreground text-xs">
-                  {t.settings.models.supportsReasoningEffortDescription}
+                  {t.settings.models.supportsVisionDescription}
                 </p>
-                {isQwenProtocol && (
-                  <p className="text-muted-foreground mt-1 text-xs">
-                    {t.settings.models.reasoningEffortQwenDisabled}
-                  </p>
-                )}
               </div>
               <Switch
-                checked={form.supportsReasoningEffort}
-                disabled={isQwenProtocol}
-                onCheckedChange={(supportsReasoningEffort) =>
-                  setForm((current) => ({
-                    ...current,
-                    supportsReasoningEffort,
-                  }))
+                checked={form.supportsVision}
+                onCheckedChange={(supportsVision) =>
+                  setForm((current) => ({ ...current, supportsVision }))
                 }
               />
-            </div>
-
-            <div className="flex items-center justify-between gap-3 rounded-lg border px-3 py-2 sm:col-span-2">
-              <div>
-                <p className="text-sm font-medium">
-                  {t.settings.models.thinkingProtocol}
-                </p>
-                <p className="text-muted-foreground text-xs">
-                  {t.settings.models.thinkingProtocolDescription}
-                </p>
-              </div>
-              <Select
-                value={form.thinkingProtocol}
-                onValueChange={(value) =>
-                  setForm((current) => ({
-                    ...current,
-                    thinkingProtocol: value as ThinkingProtocol,
-                  }))
-                }
-              >
-                <SelectTrigger className="w-44 shrink-0">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">
-                    {t.settings.models.thinkingProtocolNone}
-                  </SelectItem>
-                  <SelectItem value="qwen">
-                    {t.settings.models.thinkingProtocolQwen}
-                  </SelectItem>
-                </SelectContent>
-              </Select>
             </div>
 
             <div className="flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2">

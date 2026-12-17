@@ -85,7 +85,7 @@ async def test_connector_service_query_audits_and_masks_secrets(connector_servic
 
 
 @pytest.mark.asyncio
-async def test_database_table_sample_uses_exact_published_capability(connector_service: ConnectorService):
+async def test_database_table_sample_is_authorized_as_database_query(connector_service: ConnectorService):
     connector = await connector_service.create_connector(
         {
             "name": "orders",
@@ -104,13 +104,13 @@ async def test_database_table_sample_uses_exact_published_capability(connector_s
         reason="preview orders",
         context=ConnectorRuntimeContext(
             user_id="u1",
-            connector_capabilities={connector.id: ["database.table.sample"]},
+            connector_capabilities={connector.id: ["database.query"]},
         ),
     )
 
     assert result.rows == [[1]]
     audit = await connector_service.repository.list_audit(connector_id=connector.id)
-    assert audit[0]["capability"] == "database.table.sample"
+    assert audit[0]["capability"] == "database.query"
     assert audit[0]["operation"] == "sample"
 
     with pytest.raises(ConnectorAuthorizationError):
@@ -121,9 +121,69 @@ async def test_database_table_sample_uses_exact_published_capability(connector_s
             reason="preview orders",
             context=ConnectorRuntimeContext(
                 user_id="u1",
-                connector_capabilities={connector.id: ["database.query"]},
+                connector_capabilities={connector.id: ["database.schema.inspect"]},
             ),
         )
+
+
+@pytest.mark.asyncio
+async def test_legacy_sample_capability_in_release_map_still_authorizes(connector_service: ConnectorService):
+    """Old Release snapshots keep the retired capability name; treat it as database.query."""
+    connector = await connector_service.create_connector(
+        {
+            "name": "orders",
+            "type": "mysql",
+            "config": {"host": "db", "database": "orders"},
+            "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            "default_policy": {"allowed_schemas": ["orders"], "max_rows": 10},
+        },
+        owner_id="u1",
+    )
+
+    context = ConnectorRuntimeContext(
+        user_id="u1",
+        connector_capabilities={connector.id: ["database.table.sample"]},
+    )
+    sampled = await connector_service.sample_database_table(
+        connector.id, schema="orders", table="fact_orders", limit=5, context=context
+    )
+    queried = await connector_service.query_database(
+        connector.id, "select * from orders.fact_orders", reason="legacy release", context=context
+    )
+
+    assert sampled.rows == [[1]]
+    assert queried.rows == [[1]]
+
+
+@pytest.mark.asyncio
+async def test_legacy_sample_grant_row_still_authorizes_database_query(connector_service: ConnectorService):
+    """Grant rows written before retirement must not be rejected after the change."""
+    connector = await connector_service.create_connector(
+        {
+            "name": "orders",
+            "type": "mysql",
+            "config": {"host": "db", "database": "orders"},
+            "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            "default_policy": {"allowed_schemas": ["orders"], "max_rows": 10},
+        },
+        owner_id="u1",
+    )
+    await connector_service.create_grant(
+        connector.id,
+        {"subject_type": "user", "subject_id": "analyst", "capabilities": ["database.table.sample"]},
+        created_by="u1",
+    )
+    context = ConnectorRuntimeContext(user_id="analyst")
+
+    sampled = await connector_service.sample_database_table(
+        connector.id, schema="orders", table="fact_orders", limit=5, context=context
+    )
+    queried = await connector_service.query_database(
+        connector.id, "select * from orders.fact_orders", reason="legacy grant", context=context
+    )
+
+    assert sampled.rows == [[1]]
+    assert queried.rows == [[1]]
 
 
 @pytest.mark.asyncio

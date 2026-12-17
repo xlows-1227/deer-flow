@@ -149,11 +149,13 @@ export function ApiKeysPanel({
   const [creating, setCreating] = useState(false);
   const [copiedConversationId, setCopiedConversationId] = useState(false);
   const [activeExample, setActiveExample] = useState<
-    "create" | "sync" | "stream" | "async"
+    "create" | "sync" | "stream" | "async" | "upload" | "image"
   >("create");
 
   const conversationsUrl = `/api/v1/agents/${agentId}/conversations`;
-  const runsUrl = `${conversationsUrl}/${conversationId || "$CONVERSATION_ID"}/runs`;
+  const conversationPath = conversationId || "$CONVERSATION_ID";
+  const runsUrl = `${conversationsUrl}/${conversationPath}/runs`;
+  const uploadsUrl = `${conversationsUrl}/${conversationPath}/uploads`;
   // After a successful creation both placeholders resolve to real values.
   const bearerKey = conversationId ? resolvedApiKey : "$AGENT_API_KEY";
   // Same-origin after mount so the examples show this deployment's real URL;
@@ -182,8 +184,23 @@ export function ApiKeysPanel({
   --header "Idempotency-Key: your-stable-request-id" \\
   --header "Content-Type: application/json" \\
   --data '{"message":"Start the analysis"}'`,
+      upload: `# multipart/form-data，表单字段名固定为 files，可一次传多个文件
+curl --request POST "${baseUrl}${uploadsUrl}" \\
+  --header "Authorization: Bearer ${bearerKey}" \\
+  --form "files=@/path/to/photo.png"
+# 响应 files[].filename / files[].path 即图片地址，下一步对话里作为 file_path 引用`,
+      image: `curl --request POST "${baseUrl}${runsUrl}" \\
+  --header "Authorization: Bearer ${bearerKey}" \\
+  --header "Content-Type: application/json" \\
+  --data '{"message":[
+    {"type":"text","text":"请描述这张图片的内容"},
+    {"type":"file_path","path":"photo.png","name":"photo.png"}
+  ]}'
+# message 传数组即可带图：text 与 file_path 共存，text 段不可为空（单张图 = 一个 file_path 段，多张就并列多段）
+# path 填上一步返回的 files[].filename，或原样填 files[].path；也可用 {"type":"image_url","image_url":{"url":"https://…"}} 传公网图片或 data: URI
+# 该对话所属 Agent 的模型需支持图片识别，否则返回 422 vision_not_supported`,
     }),
-    [baseUrl, bearerKey, conversationsUrl, runsUrl],
+    [baseUrl, bearerKey, conversationsUrl, runsUrl, uploadsUrl],
   );
 
   async function submitCreateConversation() {
@@ -543,6 +560,18 @@ export function ApiKeysPanel({
                     method: "POST",
                     path: runsUrl,
                   },
+                  {
+                    id: "upload" as const,
+                    label: t.publishedAgents.integrations.uploadImage,
+                    method: "POST",
+                    path: uploadsUrl,
+                  },
+                  {
+                    id: "image" as const,
+                    label: t.publishedAgents.integrations.imageConversation,
+                    method: "POST",
+                    path: runsUrl,
+                  },
                 ]
               ).map((meta) => {
                 const isActive = activeExample === meta.id;
@@ -589,6 +618,14 @@ export function ApiKeysPanel({
                 },
                 async: {
                   label: t.publishedAgents.integrations.async,
+                  path: runsUrl,
+                },
+                upload: {
+                  label: t.publishedAgents.integrations.uploadImage,
+                  path: uploadsUrl,
+                },
+                image: {
+                  label: t.publishedAgents.integrations.imageConversation,
                   path: runsUrl,
                 },
               }[activeExample];

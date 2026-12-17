@@ -16,6 +16,8 @@ export interface CustomModel {
   enabled: boolean;
   supports_thinking: boolean;
   supports_reasoning_effort: boolean;
+  supports_vision: boolean;
+  /** Legacy: reported as derived from the provider, no longer selectable. */
   thinking_protocol: ThinkingProtocol;
   capability_warnings?: string[];
   has_api_key: boolean;
@@ -33,8 +35,7 @@ export interface CustomModelCreateInput {
   api_key?: string | null;
   enabled?: boolean;
   supports_thinking?: boolean;
-  supports_reasoning_effort?: boolean;
-  thinking_protocol?: ThinkingProtocol;
+  supports_vision?: boolean;
 }
 
 export interface CustomModelUpdateInput {
@@ -46,8 +47,7 @@ export interface CustomModelUpdateInput {
   api_key?: string | null;
   enabled?: boolean;
   supports_thinking?: boolean;
-  supports_reasoning_effort?: boolean;
-  thinking_protocol?: ThinkingProtocol;
+  supports_vision?: boolean;
 }
 
 export const MASKED_API_KEY = "***";

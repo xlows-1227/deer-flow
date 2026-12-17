@@ -1037,6 +1037,22 @@ publishing:
     daily_tokens_default: 100000000 # Tokens/day/agent: 5000 x 13k ≈ 65M, ~1.5x headroom
 
 # ============================================================================
+# Public Agent API Attachment Budgets
+# ============================================================================
+# Per-request ceilings for one public-Agent (Agent Key) run message. Bytes are
+# counted on the model-bound representation: text is UTF-8 bytes, an image is
+# its materialised base64 payload (inline data URI or uploaded file_path part),
+# video is reference metadata only.
+# Sized for "up to 8 images per turn at ~10 MiB each": 8 x base64(10 MiB)
+# ≈ 111,848,128 bytes, so image_bytes leaves a little headroom and total_bytes
+# covers images plus text/envelope. The run route body limit in
+# app/gateway/external/audit.py follows total_bytes automatically.
+public_api:
+  text_bytes: 512000 # Cumulative UTF-8 text bytes per message
+  image_bytes: 112000000 # Cumulative base64 image bytes per message (8 x ~10 MiB)
+  total_bytes: 120000000 # Cumulative bytes across every part type per message
+
+# ============================================================================
 # Custom Agent Management API
 # ============================================================================
 # Controls whether the HTTP gateway exposes custom-agent SOUL/USER.md management.

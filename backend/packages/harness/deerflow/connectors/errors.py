@@ -41,6 +41,67 @@ class ConnectorSqlSafetyError(ConnectorError):
     status_code = 400
 
 
+class ConnectorSqlUnparseableError(ConnectorSqlSafetyError):
+    """SQL could not be parsed; the guard fails closed."""
+
+    code = "connector.sql.unparseable"
+
+
+class ConnectorSqlMultipleStatementsError(ConnectorSqlSafetyError):
+    code = "connector.sql.multiple_statements"
+
+
+class ConnectorSqlStatementNotAllowedError(ConnectorSqlSafetyError):
+    code = "connector.sql.statement_not_allowed"
+
+
+class ConnectorSqlWriteDisabledError(ConnectorSqlSafetyError):
+    code = "connector.sql.write_disabled"
+
+
+class ConnectorSqlDdlDisabledError(ConnectorSqlSafetyError):
+    code = "connector.sql.ddl_disabled"
+
+
+class ConnectorSqlExecutableCommentError(ConnectorSqlSafetyError):
+    code = "connector.sql.executable_comment"
+
+
+class ConnectorSqlIntoFileError(ConnectorSqlSafetyError):
+    code = "connector.sql.into_file"
+
+
+class ConnectorSqlLockingError(ConnectorSqlSafetyError):
+    code = "connector.sql.locking_not_allowed"
+
+
+class ConnectorSqlFunctionNotAllowedError(ConnectorSqlSafetyError):
+    code = "connector.sql.function_not_allowed"
+
+
+class ConnectorSqlReadOnlySessionError(ConnectorSqlSafetyError):
+    """The session/transaction could not be made read-only, so execution is denied."""
+
+    code = "connector.sql.read_only_session_failed"
+
+
+class ConnectorSqlReadOnlyAccountError(ConnectorSqlSafetyError):
+    """The database account has write privileges, so execution is denied."""
+
+    code = "connector.sql.read_only_account_not_read_only"
+
+
+class ConnectorSqlReadOnlyPrivilegeParseError(ConnectorSqlSafetyError):
+    """Account privileges could not be proven read-only (fail closed)."""
+
+    code = "connector.sql.read_only_privileges_unparseable"
+
+
+class ConnectorCapabilityError(ConnectorError):
+    code = "connector.capability.unsupported"
+    status_code = 400
+
+
 class ConnectorExecutionError(ConnectorError):
     code = "connector.execution"
     status_code = 502

@@ -235,7 +235,11 @@ async def introspect_connector(request: Request, connector_id: str):
 @router.get("/connectors/{connector_id}/resources")
 async def get_connector_schema(request: Request, connector_id: str):
     try:
-        cached = await make_connector_service().get_cached_schema(connector_id, owner_id=_user_id(request))
+        cached = await make_connector_service().get_cached_schema(
+            connector_id,
+            owner_id=_user_id(request),
+            context=_context(request),
+        )
         return cached["metadata_json"] if cached else {"schemas": [], "tables": [], "cached_at": None}
     except ConnectorError as exc:
         _raise_http(exc)

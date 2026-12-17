@@ -24,6 +24,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from deerflow.connectors.schemas import canonical_capability, capability_matches
+
 logger = logging.getLogger(__name__)
 
 # Per-file instruction size cap (default 200KB; overridable via config in a
@@ -180,7 +182,7 @@ def validate_draft_for_publish(
             instance = connector_repo.get_instance(connector_id, owner_id=owner_user_id)
             grant_instances[connector_id] = instance
         supported = instance.get("supported_capabilities") if isinstance(instance, dict) else None
-        if isinstance(supported, (list, tuple, set, frozenset)) and grant["capability"] in supported:
+        if isinstance(supported, (list, tuple, set, frozenset)) and capability_matches(grant["capability"], supported):
             granted_caps.add((connector_id, grant["capability"]))
 
     # Rules 4 & 5 — skills
@@ -210,8 +212,8 @@ def validate_draft_for_publish(
             # A capability is satisfied if any granted (instance, capability)
             # pair matches the capability string (instance-agnostic check: the
             # publish service separately confirms the granted instances belong
-            # to the owner).
-            if not any(granted_cap[1] == cap for granted_cap in granted_caps):
+            # to the owner). Retired names are compared canonically.
+            if not any(canonical_capability(granted_cap[1]) == canonical_capability(cap) for granted_cap in granted_caps):
                 violations.append(
                     PublishViolation(
                         code="CONNECTOR_NOT_GRANTED",
@@ -235,7 +237,7 @@ def validate_draft_for_publish(
             )
             continue
         supported = instance.get("supported_capabilities") if isinstance(instance, dict) else None
-        if not isinstance(supported, (list, tuple, set, frozenset)) or grant["capability"] not in supported:
+        if not isinstance(supported, (list, tuple, set, frozenset)) or not capability_matches(grant["capability"], supported):
             violations.append(
                 PublishViolation(
                     code="CONNECTOR_CAPABILITY_UNSUPPORTED",

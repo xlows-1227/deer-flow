@@ -30,9 +30,6 @@ except ImportError:
 
 load_dotenv()
 
-_LOG_FMT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
-_LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
-
 
 def _setup_logging(log_level: int = logging.INFO) -> None:
     """Route logs to ``debug.log`` using *log_level* for the initial root/file setup.
@@ -54,9 +51,13 @@ def _setup_logging(log_level: int = logging.INFO) -> None:
         h.close()
     root.setLevel(log_level)
 
+    # Imported lazily so the deerflow package is not pulled in before the
+    # file handler exists (see note above).
+    from deerflow.config.logging_config import LOG_FORMAT, TimestampedFormatter
+
     file_handler = logging.FileHandler("debug.log", mode="a", encoding="utf-8")
     file_handler.setLevel(log_level)
-    file_handler.setFormatter(logging.Formatter(_LOG_FMT, datefmt=_LOG_DATEFMT))
+    file_handler.setFormatter(TimestampedFormatter(LOG_FORMAT))
     root.addHandler(file_handler)
 
 

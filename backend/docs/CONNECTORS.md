@@ -13,6 +13,55 @@ Only connector types listed in `connectors.enabled_types` can be discovered, cre
 
 The platform shape is intentionally generic. Database logic lives in database adapters; registry, secret resolution, grants, policy, audit, API, and runtime tools are connector-type neutral so later document, HTTP/OpenAPI, object storage, or BI connectors can reuse the same control plane.
 
+## Capabilities
+
+Capabilities are enforced, not decorative. The registry exposes
+`capability_definitions` on `GET /api/connector-types` so the frontend renders
+labels/risk/default-granted from the backend instead of hardcoding them.
+
+Database connectors (`mysql` / `starrocks`):
+
+| Capability | Meaning |
+| --- | --- |
+| `connector.list` | Discover/list the connector |
+| `database.query` | Read-only `SELECT` over business tables; also authorizes `sample_database_table` |
+| `database.query.system_catalog` | Read-only `SELECT` over `information_schema`, `mysql`, `performance_schema`, `pg_catalog`, `sys` |
+| `database.schema.inspect` | Read cached/introspected schema metadata |
+| `database.export.result` | Spill oversized results to the thread workspace |
+| `database.connect.test` | Test a saved connection |
+| `connector.action.generic` | Generic adapter call; **not granted by default**, requires an explicit grant |
+
+OneData connectors: `connector.list`, `onedata.list_apis`,
+`onedata.get_params`, `onedata.call_api`, `connector.action.generic`.
+
+Notes:
+
+- `database.query` and `database.schema.inspect` still exist, so existing grants
+  and Skills keep working.
+- `database.table.sample` was retired as a standalone capability.
+  `sample_database_table` is just `SELECT * FROM schema.table LIMIT n` with
+  identifier checks, so it is authorized and audited as `database.query`
+  (`capability_matches` in `deerflow/connectors/schemas.py`). Grants, drafts, and
+  Release snapshots that still name `database.table.sample` are treated as
+  `database.query`, so old Releases keep running.
+- A query that references only system catalogs needs
+  `database.query.system_catalog`; a query that references business tables needs
+  `database.query`. A query that touches both needs both.
+- `POST /api/connectors/{id}/test` requires `database.connect.test`, and
+  `GET /api/connectors/{id}/schema` requires `database.schema.inspect`.
+- `call_connector_action` only accepts capabilities declared by the connector
+  type; internal gates (`connector.list`, `database.export.result`,
+  `database.connect.test`, `database.query.system_catalog`) are not directly
+  callable.
+- Published Agents fail closed: a capability missing from the release's
+  `agent_release_connector_grants` snapshot is denied with an actionable Chinese
+  error naming the missing capability. There is no automatic migration; edit the
+  draft in Studio and republish.
+- `allow_write` and `allow_ddl` are read by the SQL guard and are always forced
+  to `false` by policy merge, so they act as an extra explicit rejection layer.
+- `pii_policy` is **not implemented** and has been removed from `DatabasePolicy`
+  and the registry defaults; do not rely on it.
+
 ## Configuration
 
 ```yaml
@@ -164,22 +213,92 @@ When `connectors.enabled` is true, DeerFlow exposes:
 
 These tools return only safe summaries and structured results. They never return host details, usernames, passwords, tokens, or full connection URLs.
 
-`call_connector_action` is the generic extension point for future connector categories. It still goes through connector grants, policy merge, secret resolution, adapter execution, and audit logging. Database query/sample/inspect capabilities are automatically routed back through the dedicated database safety paths.
+`call_connector_action` is the generic extension point for future connector categories. It still goes through connector grants, policy merge, secret resolution, adapter execution, and audit logging. Database query/schema-inspect capabilities are automatically routed back through the dedicated database safety paths. The capability must be declared by the connector type; arbitrary caller-supplied capability strings are rejected, and `connector.action.generic` requires an explicit grant. A legacy `database.table.sample` call is accepted and routed to `sample_database_table`, which authorizes `database.query`.
 
 ## SQL Safety
 
-Database connectors are read-only. The tool layer rejects:
+Database connectors are read-only. SQL is validated with an AST parser
+(`sqlglot`, a harness dependency), not with keyword matching:
 
-- multi-statement SQL
-- `INSERT`, `UPDATE`, `DELETE`, `MERGE`
-- `DROP`, `ALTER`, `CREATE`, `TRUNCATE`
-- `SHOW`, `DESCRIBE`, `EXPLAIN`, `SET`, `USE`, admin commands
-- blocked table access
-- schema/table access outside policy allowlists
+- exactly one `SELECT` statement is allowed; multi-statement input is rejected;
+- any SQL the parser cannot understand is rejected (fail-closed);
+- table references are taken from the AST, including subqueries, CTE expansion,
+  and joins; CTE aliases are not mistaken for physical tables;
+- MySQL executable comments (`/*!50000 ... */`) are rejected before parsing,
+  because parsers treat them as comments while MySQL executes them;
+- `SELECT ... INTO OUTFILE`, `SELECT ... INTO DUMPFILE`, `FOR UPDATE`, and
+  `LOCK IN SHARE MODE` are rejected explicitly;
+- function calls must be on a read-only allowlist (`COUNT`, `SUM`, `AVG`,
+  `COALESCE`, `IFNULL`, `CAST`, common string/date/JSON functions, window
+  functions, ...). Unknown/UDF calls such as `myfunc()` are rejected so a stored
+  function body cannot perform DML; side-effecting built-ins (`LOAD_FILE`,
+  `SLEEP`, `BENCHMARK`, `GET_LOCK`, ...) are never allowed;
+- `INSERT` / `UPDATE` / `DELETE` / `MERGE` are rejected with
+  `connector.sql.write_disabled` (`allow_write=false`), and DDL with
+  `connector.sql.ddl_disabled` (`allow_ddl=false`);
+- blocked tables and schema/table allowlists are still applied.
 
-Queries are bounded by `max_rows`, `statement_timeout_ms`, and result truncation rules.
+Stable error codes (HTTP 400): `connector.sql.unparseable`,
+`connector.sql.multiple_statements`, `connector.sql.statement_not_allowed`,
+`connector.sql.write_disabled`, `connector.sql.ddl_disabled`,
+`connector.sql.executable_comment`, `connector.sql.into_file`,
+`connector.sql.locking_not_allowed`, `connector.sql.function_not_allowed`,
+`connector.sql.read_only_session_failed`,
+`connector.sql.read_only_account_not_read_only`,
+`connector.sql.read_only_privileges_unparseable`.
 
-Before validation/execution, SQL comments are stripped (`--`, `#`, `/* ... */`) while preserving comment-like text inside quoted string/identifier literals. This avoids syntax failures when models emit annotated SQL that some engines reject.
+Queries are bounded by `max_rows`, `statement_timeout_ms`, and result truncation
+rules. When a top-level `LIMIT` is missing one is appended; a `LIMIT` that only
+exists inside a subquery does not count.
+
+Before validation/execution, SQL comments are stripped (`--`, `#`, `/* ... */`)
+while preserving comment-like text inside quoted string/identifier literals.
+
+### Read-only enforcement per engine
+
+The SQL guard is the primary control for every database connector. The
+transaction/account layer is defence in depth and depends on engine capability,
+declared as `read_only_enforcement` on the connector type:
+
+| Engine | `read_only_enforcement` | Query-time behaviour |
+| --- | --- | --- |
+| `mysql` | `session_transaction` | Executes `SET SESSION TRANSACTION READ ONLY` and commits before the `SELECT`. If the statement fails, the query is rejected with `connector.sql.read_only_session_failed`. |
+| `starrocks` | `account_privileges` | Does **not** execute `SET SESSION TRANSACTION READ ONLY` (StarRocks does not support it; its `transaction_read_only` variable is a documented no-op). The SQL guard remains the primary control; queries are not rejected because of the missing transaction statement. Enable `require_read_only_account` for an account-level gate. |
+
+### Optional read-only account gate
+
+Set `require_read_only_account: true` in the connector `default_policy` (default
+`false`) to additionally require the database account itself to be read-only.
+When enabled, every query runs `SHOW GRANTS` (falling back to
+`SHOW GRANTS FOR CURRENT_USER`) before the `SELECT`:
+
+- any write privilege (`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`DROP`/`ALTER`/
+  `TRUNCATE`/`LOAD`/`GRANT OPTION`/`ALL PRIVILEGES`/...) → rejected with
+  `connector.sql.read_only_account_not_read_only`;
+- role grant, unknown privilege, empty output, or `SHOW GRANTS` failure →
+  rejected with `connector.sql.read_only_privileges_unparseable` (fail-closed).
+
+There is **no cache**: the check runs on every query, so a DBA revoking
+privileges takes effect on the next query. This costs one extra round trip per
+query and is only paid when the switch is on.
+
+When the switch is off (default), a writable account may still run `SELECT`; the
+connection test reports `write_access: granted` plus a plain-language hint and
+does not block queries or saving.
+
+### Connection test privilege report
+
+`test()` reports:
+
+- `read_only_enforcement`: `session_transaction` or `statement_only`;
+- `read_only_enforced`: `true` when a transaction-level guarantee was verified,
+  `false` when it failed, `null` when the engine has no transaction-level
+  guarantee and `require_read_only_account` is off;
+- `account_privileges.write_access`: `granted`, `read_only`, or `unknown`;
+- a `message` hint such as "该连接使用的是读写账号，语句层已将操作限制为只读。"
+
+The privilege report is advisory unless `require_read_only_account` is enabled;
+it never blocks saving a connector.
 
 ## Skill Requirements
 

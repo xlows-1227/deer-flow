@@ -455,11 +455,10 @@ function resolveServerSupportRest(rest: string): string {
   if (!rest || rest.toLowerCase() === "skill.md") {
     return "SKILL.md";
   }
-  const topLevel = rest.split("/")[0] ?? "";
-  if (SERVER_SUPPORT_ROOTS.has(topLevel)) {
-    return rest;
-  }
-  return `${SKILL_WORKSPACE_DIR}/${rest}`;
+  // Pass unknown top-level entries through unchanged. Prefixing them with
+  // "skills/" silently relocated user files into <skill>/skills/<dir>/...;
+  // the gateway now rejects unsupported paths with an actionable 400 instead.
+  return rest;
 }
 
 export function isValidServerSupportDirectory(path: string) {

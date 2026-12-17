@@ -41,13 +41,45 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-test("workspacePathToServerPath maps unsupported nested folders under skills/", () => {
+test("workspacePathToServerPath keeps unsupported top-level folders unchanged", () => {
   expect(
     workspacePathToServerPath(
       "skills/github-repo-analyzer/custom/foo.md",
       "github-repo-analyzer",
     ),
-  ).toBe("skills/custom/foo.md");
+  ).toBe("custom/foo.md");
+});
+
+test("workspacePathToServerPath no longer prefixes docs/eval_results with skills/", () => {
+  expect(workspacePathToServerPath("skills/demo/docs/x.md", "demo")).toBe(
+    "docs/x.md",
+  );
+  expect(
+    workspacePathToServerPath("skills/demo/eval_results/report.html", "demo"),
+  ).toBe("eval_results/report.html");
+});
+
+test("workspacePathToServerPath keeps support roots and the skill body", () => {
+  expect(workspacePathToServerPath("skills/demo/references/x.md", "demo")).toBe(
+    "references/x.md",
+  );
+  expect(workspacePathToServerPath("skills/demo/scripts/run.py", "demo")).toBe(
+    "scripts/run.py",
+  );
+  expect(workspacePathToServerPath("skills/demo/SKILL.md", "demo")).toBe(
+    "SKILL.md",
+  );
+});
+
+test("workspacePathToServerPath keeps sub-skill files under skills/<sub>/", () => {
+  // The editor addresses a sub-skill as "run-eval/..."; the gateway maps that
+  // bare path onto the registered "<skill>/skills/run-eval/" directory.
+  expect(
+    workspacePathToServerPath("skills/demo/run-eval/README.md", "demo"),
+  ).toBe("run-eval/README.md");
+  expect(
+    workspacePathToServerPath("skills/demo/skills/run-eval/README.md", "demo"),
+  ).toBe("skills/run-eval/README.md");
 });
 
 test("workspaceDirectoryToServerPath ignores workspace root folders", () => {
@@ -80,9 +112,9 @@ test("convertWorkspaceDraftToServerDraft skips invalid server directories", () =
     "demo",
   );
 
-  expect(serverDraft.directories).toEqual(["skills", "skills/custom"]);
+  expect(serverDraft.directories).toEqual([]);
   expect(serverDraft.files).toEqual({
-    "skills/custom/foo.md": "x",
+    "custom/foo.md": "x",
   });
 });
 
