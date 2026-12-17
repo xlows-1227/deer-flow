@@ -38,6 +38,7 @@ import { useI18n } from "@/core/i18n/hooks";
 import { useModels } from "@/core/models/hooks";
 import {
   DraftRevisionConflictError,
+  PublishedAgentApiError,
   useAgentDraftOptions,
   usePublishedAgent,
   useUpdateAgentDraft,
@@ -122,8 +123,16 @@ export function AgentStudio({ agentId }: { agentId: string }) {
     refetch: refetchAgent,
   } = usePublishedAgent(agentId);
   const { skills: skillOptions } = useAgentDraftOptions(agentId);
-  const { connectors } = useConnectors();
-  const { connectorTypes } = useConnectorTypes();
+  const {
+    connectors,
+    isLoading: connectorsLoading,
+    error: connectorsError,
+  } = useConnectors();
+  const {
+    connectorTypes,
+    isLoading: connectorTypesLoading,
+    error: connectorTypesError,
+  } = useConnectorTypes();
   const { models } = useModels();
   const updateDraft = useUpdateAgentDraft(agentId);
   const [form, setForm] = useState<DraftForm>(emptyDraft);
@@ -188,6 +197,22 @@ export function AgentStudio({ agentId }: { agentId: string }) {
     } catch (saveError) {
       if (saveError instanceof DraftRevisionConflictError) {
         setConflictMessage(saveError.message);
+        return;
+      }
+      if (
+        saveError instanceof PublishedAgentApiError &&
+        saveError.status === 403
+      ) {
+        toast.error(t.publishedAgents.studio.grantsSaveDenied);
+        return;
+      }
+      if (
+        saveError instanceof PublishedAgentApiError &&
+        saveError.status === 422
+      ) {
+        toast.error(
+          `${t.publishedAgents.studio.grantsSaveRejected} ${saveError.message}`,
+        );
         return;
       }
       toast.error(
@@ -481,9 +506,14 @@ export function AgentStudio({ agentId }: { agentId: string }) {
                     </p>
                   </div>
                   <ConnectorGrants
+                    agentId={agent.id}
+                    currentReleaseId={agent.current_release_id}
+                    savedGrants={agent.draft.connector_grants}
                     connectors={connectors}
                     connectorTypes={connectorTypes}
                     grants={form.connectorGrants}
+                    isLoading={connectorsLoading || connectorTypesLoading}
+                    loadError={connectorsError ?? connectorTypesError}
                     onChange={(connectorGrants) =>
                       changeForm({ connectorGrants })
                     }

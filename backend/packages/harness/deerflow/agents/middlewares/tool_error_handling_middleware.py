@@ -74,6 +74,7 @@ def _build_runtime_middlewares(
     include_dangling_tool_call_patch: bool,
     lazy_init: bool = True,
     include_referenced_files: bool = False,
+    include_file_path_images: bool = False,
 ) -> list[AgentMiddleware]:
     """Build shared base middlewares for agent execution."""
     from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
@@ -103,6 +104,14 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         middlewares.append(DanglingToolCallMiddleware())
+
+    if include_file_path_images:
+        # 图片物化必须发生在 LLMErrorHandlingMiddleware 之前：后者按协议白名单
+        # 过滤请求侧内容块，会把 anthropic 不认识的 ``file_path`` 块丢掉。它比
+        # 本中间件更外层，因此这里必须先注册，先跑。
+        from deerflow.agents.middlewares.file_path_image_middleware import FilePathImageMiddleware
+
+        middlewares.append(FilePathImageMiddleware())
 
     middlewares.append(LLMErrorHandlingMiddleware(app_config=app_config))
 
@@ -136,7 +145,12 @@ def _build_runtime_middlewares(
     return middlewares
 
 
-def build_lead_runtime_middlewares(*, app_config: AppConfig, lazy_init: bool = True) -> list[AgentMiddleware]:
+def build_lead_runtime_middlewares(
+    *,
+    app_config: AppConfig,
+    lazy_init: bool = True,
+    include_file_path_images: bool = False,
+) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
         app_config=app_config,
@@ -144,6 +158,7 @@ def build_lead_runtime_middlewares(*, app_config: AppConfig, lazy_init: bool = T
         include_dangling_tool_call_patch=True,
         lazy_init=lazy_init,
         include_referenced_files=True,
+        include_file_path_images=include_file_path_images,
     )
 
 

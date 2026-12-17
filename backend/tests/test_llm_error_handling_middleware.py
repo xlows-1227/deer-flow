@@ -1077,6 +1077,43 @@ def test_filter_request_messages_keeps_all_allowed_blocks() -> None:
     assert filtered.messages[0].content == "plain text stays a string"
 
 
+def test_filter_request_messages_keeps_image_url_for_anthropic() -> None:
+    """LangChain's image_url block is requestable for Anthropic (translated to image)."""
+    data_uri = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    human = HumanMessage(content=[{"type": "text", "text": "what is this?"}, data_uri])
+    request = _RequestStub([human], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[0].content == [{"type": "text", "text": "what is this?"}, data_uri]
+
+
+def test_filter_request_messages_fails_when_current_turn_image_is_dropped() -> None:
+    """A dropped current-turn image must fail the run, never look like success."""
+    unresolved = {"type": "file_path", "path": "/mnt/user-data/uploads/pic.png"}
+    human = HumanMessage(content=[{"type": "text", "text": "describe"}, unresolved])
+    request = _RequestStub([human], model=_model_stub("anthropic-chat"))
+
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert exc_info.value.reason == "image_block_dropped"
+    assert "图片" in exc_info.value.public_message
+
+
+def test_filter_request_messages_keeps_historical_file_path_without_failing() -> None:
+    """Older turns keep file_path references; only the current turn is fatal."""
+    historical = HumanMessage(content=[{"type": "file_path", "path": "uploads/old.png"}])
+    ai = AIMessage(content="described")
+    current = HumanMessage(content=[{"type": "text", "text": "next question"}])
+    request = _RequestStub([historical, ai, current], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[0].content == []
+    assert filtered.messages[2] is current
+
+
 def test_filter_request_messages_drops_stream_events_for_non_anthropic_only() -> None:
     """Other providers keep their own blocks (e.g. image_url); only stream events go."""
     text = {"type": "text", "text": "hi"}

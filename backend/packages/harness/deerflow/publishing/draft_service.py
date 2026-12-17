@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 from deerflow.config.agents_config import validate_agent_slug
+from deerflow.connectors.schemas import capability_matches
 from deerflow.persistence.published_agent import (
     AgentDraftRepository,
     PublishedAgentRepository,
@@ -451,7 +452,9 @@ class DraftService:
             if instance is None:
                 raise ConnectorNotGrantableError(f"connector not grantable: {instance_id}")
             supported = instance.get("supported_capabilities") if isinstance(instance, Mapping) else None
-            if not isinstance(supported, (list, tuple, set, frozenset)) or capability not in supported:
+            # Retired capability names written into old drafts/releases are
+            # still accepted through their canonical replacement.
+            if not isinstance(supported, (list, tuple, set, frozenset)) or not capability_matches(capability, supported):
                 raise ConnectorNotGrantableError(f"capability not supported by connector type: {instance_id}/{capability}")
             resolved.append({"connector_instance_id": instance_id, "capability": capability})
         return resolved

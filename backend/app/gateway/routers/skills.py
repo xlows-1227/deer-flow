@@ -1420,7 +1420,7 @@ async def _write_custom_skill_support_file(
     config: AppConfig,
     author: str,
 ) -> str:
-    normalized_path = path.replace("\\", "/").lstrip("/")
+    normalized_path = storage.canonical_support_relative_path(skill_name, path)
     executable = normalized_path.startswith("scripts/") or "/scripts/" in f"/{normalized_path}/"
     findings = scan_content_rules(content, location=f"{skill_name}/{normalized_path}", executable=executable)
     blocking = [finding for finding in findings if finding.severity == "block"]

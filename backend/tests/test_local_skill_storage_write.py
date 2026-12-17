@@ -248,3 +248,97 @@ def test_rejects_invalid_skill_name_in_path_helpers(storage, name, method_name):
     method = getattr(storage, method_name)
     with pytest.raises(ValueError, match="hyphen-case"):
         method(name)
+
+
+# ---------------------------------------------------------------------------
+# Nested skill copies (``<skill>/skills/<skill>/...``)
+# ---------------------------------------------------------------------------
+
+
+def test_support_path_rejects_nested_copy_of_the_same_skill(storage):
+    with pytest.raises(ValueError, match="nested copy of skill 'demo-skill'"):
+        storage.ensure_safe_support_path("demo-skill", "skills/demo-skill/SKILL.md")
+    with pytest.raises(ValueError, match="nested copy of skill 'demo-skill'"):
+        storage.ensure_safe_support_path("demo-skill", "skills/demo-skill/notes.md")
+
+
+def _register_sub_skill(skill_dir, sub, name, *, entry="README.md", with_frontmatter=True):
+    sub_dir = skill_dir / "skills" / sub
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    body = f"---\nname: {name}\ndescription: sub skill\n---\n\n# {sub}\n" if with_frontmatter else "# no frontmatter\n"
+    (sub_dir / entry).write_text(body, encoding="utf-8")
+    return sub_dir
+
+
+def test_support_path_allows_registered_sub_skill(storage, skill_dir):
+    _register_sub_skill(skill_dir, "run-eval", "run-eval")
+    target = storage.ensure_safe_support_path("demo-skill", "skills/run-eval/README.md")
+    assert target == (skill_dir / "skills" / "run-eval" / "README.md").resolve()
+    nested = storage.ensure_safe_support_path("demo-skill", "skills/run-eval/scripts/extra.py")
+    assert nested.name == "extra.py"
+
+
+def test_support_path_maps_bare_sub_skill_path_onto_skills_dir(storage, skill_dir):
+    """The editor sends ``run-eval/README.md``; it must land in ``skills/run-eval/``."""
+    _register_sub_skill(skill_dir, "run-eval", "run-eval")
+    target = storage.ensure_safe_support_path("demo-skill", "run-eval/README.md")
+    assert target == (skill_dir / "skills" / "run-eval" / "README.md").resolve()
+
+
+def test_support_path_rejects_unregistered_sub_skill_directory(storage, skill_dir):
+    with pytest.raises(ValueError, match="not inside a registered sub-skill"):
+        storage.ensure_safe_support_path("demo-skill", "skills/unknown/notes.md")
+
+
+def test_support_path_rejects_sub_skill_without_frontmatter(storage, skill_dir):
+    _register_sub_skill(skill_dir, "no-meta", "no-meta", with_frontmatter=False)
+    with pytest.raises(ValueError, match="not inside a registered sub-skill"):
+        storage.ensure_safe_support_path("demo-skill", "skills/no-meta/notes.md")
+
+
+def test_support_path_rejects_sub_skill_reusing_parent_name(storage, skill_dir):
+    _register_sub_skill(skill_dir, "copy-of-parent", "demo-skill")
+    with pytest.raises(ValueError, match="not inside a registered sub-skill"):
+        storage.ensure_safe_support_path("demo-skill", "skills/copy-of-parent/notes.md")
+
+
+def test_support_path_allows_whitelisted_root_files(storage, skill_dir):
+    assert storage.ensure_safe_support_path("demo-skill", "AGENTS.md") == (skill_dir / "AGENTS.md").resolve()
+    assert storage.ensure_safe_support_path("demo-skill", "README.md") == (skill_dir / "README.md").resolve()
+
+
+def test_support_path_rejects_unlisted_root_file(storage, skill_dir):
+    with pytest.raises(ValueError, match="Paths must live under one of"):
+        storage.ensure_safe_support_path("demo-skill", "notes.md")
+
+
+def test_support_path_rejects_unknown_top_level_directory(storage, skill_dir):
+    with pytest.raises(ValueError, match="Paths must live under one of"):
+        storage.ensure_safe_support_path("demo-skill", "docs/x.md")
+
+
+def test_support_path_allows_regular_support_roots(storage):
+    assert storage.ensure_safe_support_path("demo-skill", "references/guide.md").name == "guide.md"
+    assert storage.ensure_safe_support_path("demo-skill", "scripts/run.py").name == "run.py"
+
+
+def test_support_path_rejects_nested_skill_md(storage):
+    with pytest.raises(ValueError, match="SKILL.md is only allowed at the skill root"):
+        storage.ensure_safe_support_path("demo-skill", "references/SKILL.md")
+    with pytest.raises(ValueError, match="SKILL.md is only allowed at the skill root"):
+        storage.ensure_safe_support_path("demo-skill", "skills/other-skill/SKILL.md")
+
+
+def test_root_skill_md_stays_readable_and_points_at_the_edit_endpoint(storage, skill_dir):
+    storage.write_custom_skill("demo-skill", "SKILL.md", _skill_markdown("demo-skill"))
+    assert storage.read_custom_skill_file("demo-skill", "SKILL.md") == _skill_markdown("demo-skill")
+    with pytest.raises(ValueError, match="PUT /api/skills/custom/demo-skill"):
+        storage.ensure_safe_support_path("demo-skill", "SKILL.md")
+
+
+def test_delete_support_path_still_allows_nested_cleanup(storage, skill_dir):
+    nested = skill_dir / "skills" / "demo-skill"
+    nested.mkdir(parents=True, exist_ok=True)
+    (nested / "notes.md").write_text("stale", encoding="utf-8")
+    storage.delete_custom_skill_file("demo-skill", "skills/demo-skill/notes.md")
+    assert not (nested / "notes.md").exists()

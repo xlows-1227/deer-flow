@@ -1,54 +1,439 @@
+"""Fail-closed SQL guard for read-only database connectors.
+
+The guard is AST based (``sqlglot``) instead of keyword/regex based:
+
+* exactly one ``SELECT`` statement is allowed; multi-statement input and any
+  input the parser cannot understand is rejected;
+* real table references are extracted from the AST (subqueries, CTE expansion,
+  joins) and split into business tables vs. system catalogs;
+* ``INTO OUTFILE`` / ``INTO DUMPFILE``, ``FOR UPDATE`` and
+  ``LOCK IN SHARE MODE`` are rejected explicitly;
+* every function call must be on a read-only allowlist (this closes the
+  ``SELECT myfunc()`` side-effect hole);
+* MySQL executable comments (``/*!50000 ... */``) are rejected before parsing
+  because parsers treat them as comments while MySQL executes them.
+"""
+
 from __future__ import annotations
 
 import hashlib
 import re
 
-from deerflow.connectors.errors import ConnectorSqlSafetyError
-from deerflow.connectors.schemas import DatabasePolicy, SqlSafetyResult
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import ParseError
 
-_DENIED_KEYWORDS = {
-    "alter",
-    "analyze",
-    "admin",
-    "call",
-    "create",
-    "delete",
-    "desc",
-    "describe",
-    "drop",
-    "explain",
-    "grant",
-    "insert",
-    "kill",
-    "load",
-    "merge",
-    "optimize",
-    "rename",
-    "replace",
-    "revoke",
-    "set",
-    "show",
-    "truncate",
-    "update",
-    "use",
+from deerflow.connectors.errors import (
+    ConnectorError,
+    ConnectorSqlDdlDisabledError,
+    ConnectorSqlExecutableCommentError,
+    ConnectorSqlFunctionNotAllowedError,
+    ConnectorSqlIntoFileError,
+    ConnectorSqlLockingError,
+    ConnectorSqlMultipleStatementsError,
+    ConnectorSqlSafetyError,
+    ConnectorSqlStatementNotAllowedError,
+    ConnectorSqlUnparseableError,
+    ConnectorSqlWriteDisabledError,
+)
+from deerflow.connectors.schemas import DatabasePolicy, SqlAnalysis, SqlSafetyResult
+
+# Schemas that expose database/catalog metadata rather than business data.
+SYSTEM_CATALOG_SCHEMAS = frozenset(
+    {
+        "information_schema",
+        "mysql",
+        "performance_schema",
+        "pg_catalog",
+        "sys",
+    }
+)
+
+_READ_DIALECTS = {
+    "mysql": "mysql",
+    "starrocks": "starrocks",
 }
 
-_TABLE_RE = re.compile(
-    r"\b(?:from|join)\s+((?:`[^`]+`|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:`[^`]+`|[A-Za-z_][\w$]*))?)",
-    re.IGNORECASE,
+# Read-only function allowlist. Keys are the rendered (dialect-correct)
+# function names in upper case. Anything outside this list is rejected, which
+# is what stops ``SELECT myfunc()`` from running an arbitrary stored
+# function/UDF with DML in its body. Side-effecting built-ins (LOAD_FILE,
+# SLEEP, BENCHMARK, GET_LOCK, ...) are deliberately absent.
+_ALLOWED_FUNCTIONS = frozenset(
+    {
+        # Aggregates / window functions
+        "ANY_VALUE",
+        "APPROX_COUNT_DISTINCT",
+        "APPROX_DISTINCT",
+        "APPROX_PERCENTILE",
+        "ARRAY_AGG",
+        "AVG",
+        "BIT_AND",
+        "BIT_OR",
+        "BIT_XOR",
+        "COLLECT_LIST",
+        "COLLECT_SET",
+        "COUNT",
+        "COUNT_IF",
+        "CUME_DIST",
+        "DENSE_RANK",
+        "FIRST_VALUE",
+        "GROUP_CONCAT",
+        "HISTOGRAM",
+        "LAG",
+        "LAST_VALUE",
+        "LEAD",
+        "MAX",
+        "MEDIAN",
+        "MIN",
+        "NTILE",
+        "NTH_VALUE",
+        "PERCENTILE_APPROX",
+        "PERCENTILE_CONT",
+        "PERCENTILE_DISC",
+        "PERCENT_RANK",
+        "RANK",
+        "RETENTION",
+        "ROW_NUMBER",
+        "STDDEV",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "STRING_AGG",
+        "SUM",
+        "VAR_POP",
+        "VAR_SAMP",
+        "VARIANCE",
+        "WINDOW_FUNNEL",
+        # Math
+        "ABS",
+        "CEIL",
+        "CEILING",
+        "E",
+        "EXP",
+        "FLOOR",
+        "GREATEST",
+        "LEAST",
+        "LN",
+        "LOG",
+        "LOG10",
+        "LOG2",
+        "MOD",
+        "PI",
+        "POW",
+        "POWER",
+        "RAND",
+        "ROUND",
+        "SIGN",
+        "SQRT",
+        "TRUNCATE",
+        # Strings
+        "ASCII",
+        "BIN",
+        "BIT_LENGTH",
+        "CHAR",
+        "CHARACTER_LENGTH",
+        "CHAR_LENGTH",
+        "CONCAT",
+        "CONCAT_WS",
+        "CONTAINS",
+        "CONV",
+        "CRC32",
+        "ELT",
+        "ENDS_WITH",
+        "FIELD",
+        "FIND_IN_SET",
+        "FORMAT",
+        "FROM_BASE64",
+        "HEX",
+        "INSTR",
+        "LCASE",
+        "LEFT",
+        "LENGTH",
+        "LOCATE",
+        "LOWER",
+        "LPAD",
+        "LTRIM",
+        "MD5",
+        "MID",
+        "OCTET_LENGTH",
+        "ORD",
+        "POSITION",
+        "REGEXP_EXTRACT",
+        "REGEXP_LIKE",
+        "REGEXP_REPLACE",
+        "REGEXP_SUBSTR",
+        "REPEAT",
+        "REPLACE",
+        "REVERSE",
+        "RIGHT",
+        "RPAD",
+        "RTRIM",
+        "SHA",
+        "SHA1",
+        "SHA2",
+        "SPACE",
+        "SPLIT",
+        "SPLIT_PART",
+        "STARTS_WITH",
+        "SUBSTR",
+        "SUBSTRING",
+        "TO_BASE64",
+        "TRIM",
+        "UCASE",
+        "UNHEX",
+        "UPPER",
+        # Date / time
+        "ADDDATE",
+        "ADDTIME",
+        "CONVERT_TZ",
+        "CURDATE",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+        "CURRENT_TIMESTAMP",
+        "CURTIME",
+        "DATE",
+        "DATE_ADD",
+        "DATE_DIFF",
+        "DATE_FORMAT",
+        "DATE_SUB",
+        "DATE_TRUNC",
+        "DATEDIFF",
+        "DAY",
+        "DAYNAME",
+        "DAYOFMONTH",
+        "DAYOFWEEK",
+        "DAYOFYEAR",
+        "EXTRACT",
+        "FROM_DAYS",
+        "FROM_UNIXTIME",
+        "HOUR",
+        "LAST_DAY",
+        "MAKEDATE",
+        "MAKETIME",
+        "MICROSECOND",
+        "MINUTE",
+        "MONTH",
+        "MONTHNAME",
+        "NOW",
+        "PERIOD_ADD",
+        "PERIOD_DIFF",
+        "QUARTER",
+        "SEC_TO_TIME",
+        "SECOND",
+        "STR_TO_DATE",
+        "SUBDATE",
+        "SUBTIME",
+        "SYSDATE",
+        "TIME",
+        "TIMEDIFF",
+        "TIMESTAMP",
+        "TIMESTAMPADD",
+        "TIMESTAMPDIFF",
+        "TIME_FORMAT",
+        "TIME_TO_SEC",
+        "TO_DATE",
+        "TO_DATETIME",
+        "TO_DAYS",
+        "TO_UNIXTIME",
+        "UNIX_TIMESTAMP",
+        "UTC_DATE",
+        "UTC_TIME",
+        "UTC_TIMESTAMP",
+        "WEEK",
+        "WEEKDAY",
+        "WEEKOFYEAR",
+        "YEAR",
+        "YEARWEEK",
+        # Conditional / conversion / JSON
+        "CAST",
+        "COALESCE",
+        "CONVERT",
+        "DECODE",
+        "GET_JSON_OBJECT",
+        "IF",
+        "IFNULL",
+        "ISNULL",
+        "JSON_ARRAY",
+        "JSON_CONTAINS",
+        "JSON_CONTAINS_PATH",
+        "JSON_EXTRACT",
+        "JSON_KEYS",
+        "JSON_LENGTH",
+        "JSON_OBJECT",
+        "JSON_QUOTE",
+        "JSON_TYPE",
+        "JSON_UNQUOTE",
+        "JSON_VALID",
+        "NULLIF",
+        "NVL",
+        "NVL2",
+        "PARSE_JSON",
+        "TO_CHAR",
+        "TO_JSON",
+        "TO_JSON_STRING",
+        "TO_NUMBER",
+        "TO_VARCHAR",
+        "TRY_CAST",
+        "TRY_PARSE_JSON",
+        # Arrays / maps (StarRocks & friends)
+        "ARRAY_APPEND",
+        "ARRAY_AVG",
+        "ARRAY_CONCAT",
+        "ARRAY_CONTAINS",
+        "ARRAY_DISTINCT",
+        "ARRAY_JOIN",
+        "ARRAY_LENGTH",
+        "ARRAY_MAX",
+        "ARRAY_MIN",
+        "ARRAY_SLICE",
+        "ARRAY_SUM",
+        "CARDINALITY",
+        "ELEMENT_AT",
+        "MAP_KEYS",
+        "MAP_SIZE",
+        "MAP_VALUES",
+        # Misc
+        "UUID",
+        "VERSION",
+    }
 )
-_LIMIT_RE = re.compile(r"\blimit\s+\d+\b", re.IGNORECASE)
+
+# Statement / expression node names that can never appear inside a read-only
+# SELECT. Names are compared on ``type(node).__name__`` so subclasses of
+# ``exp.Create`` etc. are covered as well.
+_WRITE_NODE_NAMES = frozenset({"Insert", "Update", "Delete", "Merge", "Replace"})
+_DDL_NODE_NAMES = frozenset({"Create", "Drop", "Alter", "TruncateTable", "RenameTable"})
+_WRITE_KEYWORDS = frozenset({"INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"})
+_DDL_KEYWORDS = frozenset({"CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME"})
+_KNOWN_STATEMENT_KEYWORDS = frozenset(
+    {
+        "ANALYZE",
+        "BEGIN",
+        "CALL",
+        "COMMIT",
+        "COPY",
+        "DESC",
+        "DESCRIBE",
+        "EXPLAIN",
+        "FLUSH",
+        "GRANT",
+        "KILL",
+        "LOAD",
+        "LOCK",
+        "OPTIMIZE",
+        "REVOKE",
+        "ROLLBACK",
+        "SELECT",
+        "SET",
+        "SHOW",
+        "START",
+        "UNLOCK",
+        "USE",
+        "WITH",
+    }
+)
+_FORBIDDEN_STATEMENT_NODE_NAMES = frozenset(
+    {
+        "Analyze",
+        "Call",
+        "Cache",
+        "Command",
+        "Commit",
+        "Copy",
+        "Describe",
+        "Explain",
+        "Flush",
+        "Grant",
+        "Kill",
+        "LoadData",
+        "Optimize",
+        "Purge",
+        "Revoke",
+        "Rollback",
+        "Set",
+        "Show",
+        "Transaction",
+        "Uncache",
+        "Unlock",
+        "Use",
+    }
+)
+
+_SELECT_ROOTS = (exp.Select, exp.Union, exp.Intersect, exp.Except, exp.Subquery)
+
+_INTO_FILE_RE = re.compile(r"\binto\s+(?:out|dump)file\b", re.IGNORECASE)
+_FOR_UPDATE_RE = re.compile(r"\bfor\s+update\b", re.IGNORECASE)
+_LOCK_SHARE_RE = re.compile(r"\block\s+in\s+share\s+mode\b", re.IGNORECASE)
+_FUNCTION_CALL_RE = re.compile(r"^([A-Za-z_][\w$]*)\s*\(")
 
 
-def _strip_identifier(value: str) -> str:
-    return value.strip().strip("`").strip('"')
+def _read_dialect(dialect: str | None) -> str:
+    return _READ_DIALECTS.get((dialect or "").strip().lower(), "mysql")
+
+
+def _is_dash_comment(sql: str, index: int) -> bool:
+    """MySQL requires whitespace/control character after ``--``."""
+    if index + 1 >= len(sql) or sql[index] != "-" or sql[index + 1] != "-":
+        return False
+    if index + 2 >= len(sql):
+        return True
+    following = sql[index + 2]
+    return following in " \t\n\r\f\v" or ord(following) < 32
+
+
+def _contains_executable_comment(sql: str) -> bool:
+    """Return True when a MySQL executable comment (``/*!...*/``) is present.
+
+    The scan is quote-aware so ``'/*!'`` inside a string literal is ignored.
+    """
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                cur = sql[i]
+                if cur == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if cur == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if _is_dash_comment(sql, i):
+            i += 2
+            while i < n and sql[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "#":
+            i += 1
+            while i < n and sql[i] not in ("\n", "\r"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            if i + 2 < n and sql[i + 2] == "!":
+                return True
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i = i + 2 if i + 1 < n else n
+            continue
+        i += 1
+    return False
 
 
 def _strip_sql_comments(sql: str) -> str:
     """Remove SQL comments while preserving comment-like text inside quoted literals.
 
     Supports ``--`` / ``#`` line comments and ``/* ... */`` block comments.
-    Quoted regions cover single quotes, double quotes, and backtick identifiers.
+    Quoted regions cover single quotes, double quotes, and backtick identifiers,
+    including MySQL backslash escapes.
     """
     out: list[str] = []
     i = 0
@@ -61,6 +446,11 @@ def _strip_sql_comments(sql: str) -> str:
             i += 1
             while i < n:
                 cur = sql[i]
+                if cur == "\\" and i + 1 < n:
+                    out.append(cur)
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
                 out.append(cur)
                 if cur == quote:
                     # SQL escaped quote: '' or "" or ``
@@ -72,7 +462,7 @@ def _strip_sql_comments(sql: str) -> str:
                     break
                 i += 1
             continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+        if _is_dash_comment(sql, i):
             i += 2
             while i < n and sql[i] not in ("\n", "\r"):
                 i += 1
@@ -96,59 +486,251 @@ def _strip_sql_comments(sql: str) -> str:
     return "".join(out)
 
 
+def _mask_string_literals(sql: str) -> str:
+    """Replace quoted literal *contents* with spaces, keeping length/quotes.
+
+    Used only for keyword scanning; it never changes the SQL that is executed.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                cur = sql[i]
+                if cur == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append(" ")
+                    i += 2
+                    continue
+                if cur == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        out.append(" ")
+                        out.append(" ")
+                        i += 2
+                        continue
+                    out.append(cur)
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_sql(sql: str) -> str:
     return re.sub(r"\s+", " ", sql.strip()).strip()
 
 
-def _without_single_trailing_semicolon(sql: str) -> str:
+def _strip_trailing_semicolons(sql: str) -> str:
     stripped = sql.strip()
-    if stripped.endswith(";"):
-        stripped = stripped[:-1].strip()
-    if ";" in stripped:
-        raise ConnectorSqlSafetyError("Multiple SQL statements are not allowed", recoverable=True)
+    while stripped.endswith(";"):
+        stripped = stripped[:-1].rstrip()
     return stripped
 
 
-def _remove_string_literals(sql: str) -> str:
-    """Replace quoted string literals with empty placeholders so keywords inside strings are not matched."""
-    # Remove single-quoted strings (best-effort; nested quotes not supported).
-    no_single = re.sub(r"'[^']*'", "''", sql)
-    # Remove double-quoted strings.
-    return re.sub(r'"[^"]*"', '""', no_single)
+def _leading_keyword(sql: str) -> str:
+    match = re.match(r"^\s*([A-Za-z_]+)", sql)
+    return match.group(1).upper() if match else ""
 
 
-def extract_tables(sql: str, *, default_schema: str | None = None) -> list[str]:
+def _assert_single_select(
+    tree: exp.Expression,
+    *,
+    raw_sql: str,
+    allow_write: bool,
+    allow_ddl: bool,
+) -> None:
+    root_name = type(tree).__name__
+    leading = _leading_keyword(raw_sql)
+    if leading in _WRITE_KEYWORDS:
+        if not allow_write:
+            raise ConnectorSqlWriteDisabledError(
+                "写操作被拒绝：连接器策略 allow_write=false。数据库连接器只允许只读 SELECT。",
+                recoverable=True,
+            )
+        raise ConnectorSqlStatementNotAllowedError("数据库连接器只允许只读 SELECT。", recoverable=True)
+    if leading in _DDL_KEYWORDS:
+        if not allow_ddl:
+            raise ConnectorSqlDdlDisabledError(
+                "DDL 被拒绝：连接器策略 allow_ddl=false。数据库连接器只允许只读 SELECT。",
+                recoverable=True,
+            )
+        raise ConnectorSqlStatementNotAllowedError("数据库连接器只允许只读 SELECT。", recoverable=True)
+    if not isinstance(tree, _SELECT_ROOTS):
+        if leading not in _KNOWN_STATEMENT_KEYWORDS:
+            raise ConnectorSqlUnparseableError(
+                "SQL 无法解析为受支持的语句，已拒绝执行。",
+                recoverable=True,
+            )
+        raise ConnectorSqlStatementNotAllowedError(
+            f"只允许单条 SELECT 语句，收到的是 {root_name}。",
+            recoverable=True,
+        )
+
+    # Defence in depth: reject forbidden nodes anywhere in the tree (CTE bodies,
+    # subqueries, ...), even if the root happens to render as a SELECT.
+    for node in tree.walk():
+        name = type(node).__name__
+        if name in _WRITE_NODE_NAMES:
+            if not allow_write:
+                raise ConnectorSqlWriteDisabledError(
+                    "写操作被拒绝：连接器策略 allow_write=false。数据库连接器只允许只读 SELECT。",
+                    recoverable=True,
+                )
+            raise ConnectorSqlStatementNotAllowedError("数据库连接器只允许只读 SELECT。", recoverable=True)
+        if name in _DDL_NODE_NAMES:
+            if not allow_ddl:
+                raise ConnectorSqlDdlDisabledError(
+                    "DDL 被拒绝：连接器策略 allow_ddl=false。数据库连接器只允许只读 SELECT。",
+                    recoverable=True,
+                )
+            raise ConnectorSqlStatementNotAllowedError("数据库连接器只允许只读 SELECT。", recoverable=True)
+        if name in _FORBIDDEN_STATEMENT_NODE_NAMES:
+            raise ConnectorSqlStatementNotAllowedError(
+                f"不允许的 SQL 语句类型：{name}。数据库连接器只允许只读 SELECT。",
+                recoverable=True,
+            )
+
+
+def _assert_no_locking(tree: exp.Expression, masked_sql: str) -> None:
+    if tree.find(exp.Lock) is not None or _FOR_UPDATE_RE.search(masked_sql) or _LOCK_SHARE_RE.search(masked_sql):
+        raise ConnectorSqlLockingError(
+            "检测到 FOR UPDATE / LOCK IN SHARE MODE：只读连接器禁止加锁查询。",
+            recoverable=True,
+        )
+
+
+def _check_functions(tree: exp.Expression, *, dialect: str) -> None:
+    for func in tree.find_all(exp.Func):
+        try:
+            rendered = func.sql(dialect=dialect)
+        except Exception as exc:  # noqa: BLE001 - never let an unrenderable call through
+            raise ConnectorSqlFunctionNotAllowedError(
+                "无法静态确认函数调用是否只读，已拒绝执行。",
+                recoverable=True,
+            ) from exc
+        match = _FUNCTION_CALL_RE.match(rendered)
+        if match is None:
+            # Operators (AND/OR/comparisons) and keyword expressions (CASE,
+            # CURRENT_DATE) do not render as ``name(...)``; they are not
+            # functions that can trigger stored DML.
+            continue
+        name = match.group(1).upper()
+        if name not in _ALLOWED_FUNCTIONS:
+            raise ConnectorSqlFunctionNotAllowedError(
+                f"函数 {name} 不在只读白名单内，已拒绝执行。"
+                "只读连接器只允许聚合、字符串、日期、类型转换等无副作用函数。",
+                recoverable=True,
+            )
+
+
+def _classify_tables(
+    tree: exp.Expression,
+    *,
+    default_schema: str | None,
+) -> tuple[list[str], list[str], list[str]]:
+    cte_names = {str(cte.alias_or_name).lower() for cte in tree.find_all(exp.CTE) if cte.alias_or_name}
     tables: list[str] = []
-    for match in _TABLE_RE.finditer(sql):
-        raw = re.sub(r"\s+", "", match.group(1))
-        parts = [_strip_identifier(part) for part in raw.split(".")]
-        if len(parts) == 1 and default_schema:
-            table = f"{default_schema}.{parts[0]}"
-        else:
-            table = ".".join(parts)
-        if table and table not in tables:
-            tables.append(table)
-    return tables
+    business_tables: list[str] = []
+    system_catalog_tables: list[str] = []
+    for table in tree.find_all(exp.Table):
+        name = (table.name or "").strip()
+        if not name:
+            continue
+        db = (table.db or "").strip()
+        catalog = (table.catalog or "").strip()
+        if not db and not catalog and name.lower() in cte_names:
+            # Reference to a CTE alias, not a physical table.
+            continue
+        parts = [part for part in (catalog, db, name) if part]
+        full = ".".join(parts)
+        schema = (db or catalog).lower()
+        if schema in SYSTEM_CATALOG_SCHEMAS:
+            if full not in system_catalog_tables:
+                system_catalog_tables.append(full)
+            if full not in tables:
+                tables.append(full)
+            continue
+        resolved = full if (db or catalog or not default_schema) else f"{default_schema}.{name}"
+        if resolved not in business_tables:
+            business_tables.append(resolved)
+        if resolved not in tables:
+            tables.append(resolved)
+    return tables, business_tables, system_catalog_tables
 
 
-def _is_select_or_with_select(sql: str) -> bool:
-    first = re.match(r"^\s*([A-Za-z]+)", sql)
-    if not first:
-        return False
-    keyword = first.group(1).lower()
-    if keyword == "select":
-        return True
-    if keyword == "with":
-        cleaned = _remove_string_literals(sql)
-        return re.search(r"\bselect\b", cleaned, re.IGNORECASE) is not None
-    return False
+def analyze_read_only_sql(
+    sql: str,
+    *,
+    dialect: str,
+    default_schema: str | None = None,
+    allow_write: bool = False,
+    allow_ddl: bool = False,
+) -> SqlAnalysis:
+    """Parse and classify one SQL statement without applying table policy.
 
+    Raises ``ConnectorSqlSafetyError`` (or a subclass) when the statement is
+    not an unambiguously read-only single SELECT. The guard fails closed: any
+    parser error rejects the query.
+    """
+    if not sql or not sql.strip():
+        raise ConnectorSqlSafetyError("SQL 为空。", recoverable=True)
+    if _contains_executable_comment(sql):
+        raise ConnectorSqlExecutableCommentError(
+            "检测到 MySQL 可执行注释 /*!...*/：解析器会把它当作注释而数据库会执行它，已拒绝执行。",
+            recoverable=True,
+        )
 
-def _check_denied_keywords(sql: str) -> None:
-    cleaned = _remove_string_literals(sql)
-    for keyword in re.findall(r"\b[A-Za-z_]+\b", cleaned.lower()):
-        if keyword in _DENIED_KEYWORDS:
-            raise ConnectorSqlSafetyError(f"SQL keyword is not allowed for read-only connectors: {keyword}", recoverable=True)
+    cleaned = _strip_trailing_semicolons(_strip_sql_comments(sql))
+    normalized = _normalize_sql(cleaned)
+    if not normalized:
+        raise ConnectorSqlUnparseableError("SQL 注释清理后为空，已拒绝执行。", recoverable=True)
+
+    masked = _mask_string_literals(normalized)
+    if _INTO_FILE_RE.search(masked):
+        raise ConnectorSqlIntoFileError(
+            "禁止 SELECT ... INTO OUTFILE / INTO DUMPFILE：只读连接器不允许写服务器文件。",
+            recoverable=True,
+        )
+
+    read_dialect = _read_dialect(dialect)
+    try:
+        parsed = sqlglot.parse(normalized, read=read_dialect)
+    except ParseError as exc:
+        raise ConnectorSqlUnparseableError(
+            f"SQL 无法解析，已拒绝执行：{str(exc).splitlines()[0][:300]}",
+            recoverable=True,
+        ) from exc
+
+    statements = [statement for statement in parsed if statement is not None]
+    if not statements:
+        raise ConnectorSqlUnparseableError("SQL 无法解析为可执行语句，已拒绝执行。", recoverable=True)
+    if len(statements) > 1:
+        raise ConnectorSqlMultipleStatementsError(
+            "只允许单条 SQL 语句，检测到多条语句，已拒绝执行。",
+            recoverable=True,
+        )
+
+    tree = statements[0]
+    _assert_single_select(tree, raw_sql=normalized, allow_write=allow_write, allow_ddl=allow_ddl)
+    _assert_no_locking(tree, masked)
+    _check_functions(tree, dialect=read_dialect)
+    tables, business_tables, system_catalog_tables = _classify_tables(tree, default_schema=default_schema)
+
+    return SqlAnalysis(
+        sql=normalized,
+        tables=tables,
+        business_tables=business_tables,
+        system_catalog_tables=system_catalog_tables,
+        has_limit=tree.args.get("limit") is not None,
+    )
 
 
 def _check_table_policy(tables: list[str], policy: DatabasePolicy) -> None:
@@ -167,6 +749,23 @@ def _check_table_policy(tables: list[str], policy: DatabasePolicy) -> None:
             raise ConnectorSqlSafetyError(f"Table is not allowed by connector policy: {table}", recoverable=True)
 
 
+def finalize_read_only_sql(analysis: SqlAnalysis, *, policy: DatabasePolicy) -> SqlSafetyResult:
+    """Apply table allowlists and the row limit to an already analyzed query."""
+    _check_table_policy(analysis.tables, policy)
+    safe_sql = analysis.sql
+    if not analysis.has_limit and policy.require_limit:
+        safe_sql = f"{analysis.sql} LIMIT {policy.max_rows}"
+    return SqlSafetyResult(
+        sql=safe_sql,
+        tables=analysis.tables,
+        business_tables=analysis.business_tables,
+        system_catalog_tables=analysis.system_catalog_tables,
+        requires_system_catalog=bool(analysis.system_catalog_tables),
+        normalized_preview=safe_sql[:500],
+        sql_hash="sha256:" + hashlib.sha256(safe_sql.encode("utf-8")).hexdigest(),
+    )
+
+
 def validate_read_only_sql(
     sql: str,
     *,
@@ -174,22 +773,21 @@ def validate_read_only_sql(
     dialect: str,
     default_schema: str | None = None,
 ) -> SqlSafetyResult:
-    del dialect  # Kept in the API so future parser-backed validation can branch per connector type.
-    cleaned = _without_single_trailing_semicolon(_strip_sql_comments(sql))
-    normalized = _normalize_sql(cleaned)
-    if not normalized:
-        raise ConnectorSqlSafetyError("SQL is empty", recoverable=True)
-    if not _is_select_or_with_select(normalized):
-        raise ConnectorSqlSafetyError("Only SELECT and WITH ... SELECT statements are allowed", recoverable=True)
-    _check_denied_keywords(normalized)
-    tables = extract_tables(normalized, default_schema=default_schema)
-    _check_table_policy(tables, policy)
-    safe_sql = normalized
-    if not _LIMIT_RE.search(normalized):
-        if policy.require_limit:
-            safe_sql = f"{normalized} LIMIT {policy.max_rows}"
-        else:
-            safe_sql = normalized
-    preview = safe_sql[:500]
-    sql_hash = "sha256:" + hashlib.sha256(safe_sql.encode("utf-8")).hexdigest()
-    return SqlSafetyResult(sql=safe_sql, tables=tables, normalized_preview=preview, sql_hash=sql_hash)
+    """Parse, classify, policy-check and bound one read-only SQL statement."""
+    analysis = analyze_read_only_sql(
+        sql,
+        dialect=dialect,
+        default_schema=default_schema,
+        allow_write=policy.allow_write,
+        allow_ddl=policy.allow_ddl,
+    )
+    return finalize_read_only_sql(analysis, policy=policy)
+
+
+def extract_tables(sql: str, *, default_schema: str | None = None) -> list[str]:
+    """Best-effort AST table extraction for audit/spill metadata."""
+    try:
+        analysis = analyze_read_only_sql(sql, dialect="mysql", default_schema=default_schema)
+    except ConnectorError:
+        return []
+    return analysis.tables

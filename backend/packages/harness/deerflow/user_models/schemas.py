@@ -33,6 +33,9 @@ class UserModelRecord(BaseModel):
     enabled: bool = True
     supports_thinking: bool = False
     supports_reasoning_effort: bool = False
+    supports_vision: bool = False
+    # Legacy column, kept for wire compatibility only. The value is derived
+    # from the provider, so the persisted column is no longer authoritative.
     thinking_protocol: ThinkingProtocol = "none"
     capability_warnings: list[str] = Field(default_factory=list)
     has_api_key: bool = False
@@ -53,11 +56,20 @@ class UserModelCreateRequest(BaseModel):
         default=None,
         description="Whether the model supports thinking. Defaults to the provider capability when omitted.",
     )
+    supports_vision: bool | None = Field(
+        default=None,
+        description="Whether the model accepts image inputs directly. Defaults to false.",
+    )
+    # Accepted but ignored: the reasoning-effort capability is derived from the
+    # provider so older clients keep working without a 400.
     supports_reasoning_effort: bool | None = Field(
         default=None,
-        description="Whether the model supports reasoning effort. Defaults to the provider capability when omitted.",
+        description="Deprecated and ignored. Derived from the provider.",
     )
-    thinking_protocol: ThinkingProtocol = "none"
+    thinking_protocol: ThinkingProtocol = Field(
+        default="none",
+        description="Deprecated and ignored. The thinking wire format is derived from the provider.",
+    )
 
 
 class UserModelUpdateRequest(BaseModel):
@@ -69,8 +81,16 @@ class UserModelUpdateRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=512)
     enabled: bool | None = None
     supports_thinking: bool | None = None
-    supports_reasoning_effort: bool | None = None
-    thinking_protocol: ThinkingProtocol | None = None
+    supports_vision: bool | None = None
+    # Accepted but ignored, see UserModelCreateRequest.
+    supports_reasoning_effort: bool | None = Field(
+        default=None,
+        description="Deprecated and ignored. Derived from the provider.",
+    )
+    thinking_protocol: ThinkingProtocol | None = Field(
+        default=None,
+        description="Deprecated and ignored. The thinking wire format is derived from the provider.",
+    )
 
 
 class UserModelListResponse(BaseModel):

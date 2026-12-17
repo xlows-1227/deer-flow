@@ -92,7 +92,7 @@ async function mockStudio(page: Page, draft = detail.draft) {
             category: "database",
             display_name: "MySQL",
             auth_modes: [],
-            capabilities: ["database.query", "database.table.sample"],
+            capabilities: ["database.query", "database.schema.inspect"],
             config_schema: {},
             credential_schema: {},
             default_policy: {},

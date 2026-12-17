@@ -415,7 +415,16 @@ def _build_middlewares(
         List of middleware instances.
     """
     resolved_app_config = app_config or get_app_config()
-    middlewares = build_lead_runtime_middlewares(app_config=resolved_app_config, lazy_init=True)
+    # Vision capability is resolved before building the runtime chain: the
+    # image materialiser must sit *outside* LLMErrorHandlingMiddleware, which
+    # otherwise drops ``file_path`` blocks before they become `data:` URIs.
+    model_config = resolved_app_config.get_model_config(model_name) if model_name else None
+    supports_vision = bool(getattr(model_config, "supports_vision", False)) if model_config is not None else False
+    middlewares = build_lead_runtime_middlewares(
+        app_config=resolved_app_config,
+        lazy_init=True,
+        include_file_path_images=supports_vision,
+    )
 
     # Multimodal normalization MUST be the very first middleware to run before
     # any token-usage / tool-filtering middleware inspects messages, because
@@ -515,16 +524,11 @@ def _build_middlewares(
         middlewares.append(MemoryMiddleware(agent_name=agent_name, memory_config=resolved_app_config.memory))
 
     # Add ViewImageMiddleware only if the current model supports vision.
-    # Use the resolved runtime model_name from make_lead_agent to avoid stale config values.
-    model_config = resolved_app_config.get_model_config(model_name) if model_name else None
-    supports_vision = bool(getattr(model_config, "supports_vision", False)) if model_config is not None else False
+    # ``supports_vision`` is resolved at the top of this function so that
+    # FilePathImageMiddleware can be registered ahead of the request-side
+    # content filter (see build_lead_runtime_middlewares).
     if supports_vision:
         middlewares.append(ViewImageMiddleware())
-        # Inline this turn's ``file_path`` image parts as data URIs for the
-        # model call only; history keeps the reference (see module docstring).
-        from deerflow.agents.middlewares.file_path_image_middleware import FilePathImageMiddleware
-
-        middlewares.append(FilePathImageMiddleware())
 
     # Never let images silently reach a model without vision: either the model
     # really sees them, or the request carries an explicit capability notice.

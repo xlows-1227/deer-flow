@@ -119,6 +119,66 @@ def test_draft_skill_mode_migration_defaults_existing_rows_conservatively(tmp_pa
     assert asyncio.run(_inspect_default()) in {"'explicit'", '"explicit"'}
 
 
+def test_supports_vision_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
+    """The supports_vision revision must apply on a clean DB and roll back."""
+    from deerflow.persistence.base import Base
+
+    db_path = tmp_path / "supports-vision.db"
+    url = f"sqlite+aiosqlite:///{db_path}"
+
+    async def _prepare() -> None:
+        engine = create_async_engine(url)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                # Simulate a database stamped just before this revision.
+                await conn.execute(text("ALTER TABLE user_models DROP COLUMN supports_vision"))
+                await conn.execute(
+                    text("CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+                )
+                await conn.execute(text("DELETE FROM alembic_version"))
+                await conn.execute(text("INSERT INTO alembic_version VALUES ('2026_12_02_umodel_efforts')"))
+                await conn.execute(
+                    text(
+                        "INSERT INTO user_models "
+                        "(id, user_id, name, provider, model, enabled, supports_thinking, "
+                        "supports_reasoning_effort, thinking_protocol, created_at, updated_at) "
+                        "VALUES ('umodel_legacy', 'user-a', 'legacy', 'gaia', 'qwen3.6-vl', 1, 0, 0, 'none', "
+                        "'2026-12-01', '2026-12-01')"
+                    )
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_prepare())
+
+    async def _vision_column() -> tuple[bool, bool, str | None, int | None] | None:
+        engine = create_async_engine(url)
+        try:
+            async with engine.connect() as conn:
+                info = (await conn.execute(text("PRAGMA table_info(user_models)"))).fetchall()
+                row = next((item for item in info if item[1] == "supports_vision"), None)
+                if row is None:
+                    return None
+                value = (
+                    await conn.execute(text("SELECT supports_vision FROM user_models WHERE id = 'umodel_legacy'"))
+                ).scalar_one()
+                return bool(row[3]), bool(row[5]), None if row[4] is None else str(row[4]), int(value)
+        finally:
+            await engine.dispose()
+
+    command.upgrade(_alembic_config(url), "head")
+    notnull, is_primary_key, default, value = asyncio.run(_vision_column())
+    assert notnull is True
+    assert is_primary_key is False
+    assert default is not None and default.strip("()'\"").lower() in {"0", "false"}
+    # Existing rows backfill to "text only".
+    assert value == 0
+
+    command.downgrade(_alembic_config(url), "2026_12_02_umodel_efforts")
+    assert asyncio.run(_vision_column()) is None
+
+
 def _alembic_config(url: str) -> Config:
     migrations_dir = Path(__file__).resolve().parents[1] / "packages" / "harness" / "deerflow" / "persistence" / "migrations"
     config = Config(str(migrations_dir / "alembic.ini"))

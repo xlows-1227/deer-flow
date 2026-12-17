@@ -436,6 +436,57 @@ export const zhCN: Translations = {
       disabledConnector: "Connector 未启用",
       grantCapability: "授予能力",
       revokeCapability: "撤销能力",
+      grantsViewByConnector: "按 Connector 配置",
+      grantsViewByCapability: "按权限查看",
+      grantsLoading: "正在加载 Connector 能力…",
+      grantsLoadError: "无法加载 Connector 能力。",
+      grantsEmptyCapabilities: "该 Connector 类型没有可授权的能力。",
+      grantsUnpublishedTitle: "有未发布的授权变更",
+      grantsUnpublishedDescription:
+        "已保存草稿的授权与线上 Release 不一致，发布 Agent 后才会生效。",
+      grantsUnpublishedSummary: (added, removed) =>
+        `待新增 ${added} 项 · 待移除 ${removed} 项`,
+      grantsPolicySummary: (granted, total) => `已授权 ${granted}/${total} 项`,
+      grantsHighRiskGranted: (count) => `高危 ${count} 项`,
+      grantsGroupLabel: (key, fallback) =>
+        ({
+          list: "有哪些数据库",
+          query: "查业务数据",
+          schema: "看表结构",
+          export: "结果导出",
+          connect: "连接测试",
+          api: "其他",
+          generic: "高危能力",
+          custom: "其他",
+        })[key] ??
+        fallback ??
+        key,
+      grantsGroupSelectAll: "全选本组",
+      grantsGroupClear: "清空本组",
+      grantsPresets: "预设",
+      grantsPresetRead: "只读查询",
+      grantsPresetSchema: "结构分析",
+      grantsPresetFull: "全读",
+      grantsPresetCustom: "自定义",
+      grantsHighRiskTitle: "高危能力",
+      grantsHighRiskDescription:
+        "这些能力可触达系统目录、导出结果或执行通用动作，默认不勾选，勾选时需二次确认。",
+      grantsHighRiskBadge: "高危",
+      grantsMediumRiskBadge: "敏感",
+      grantsHighRiskEmpty: "当前能力目录未标记该 Connector 的高危能力。",
+      grantsMetadataNotice:
+        "接口未返回完整能力元数据，已降级为原始标识与命名空间分组展示。",
+      grantsHighRiskConfirmTitle: "确认授予高危能力？",
+      grantsHighRiskConfirmDescription: (capability, connector) =>
+        `${connector} 的「${capability}」可触达系统目录、导出结果或执行通用动作。`,
+      grantsHighRiskConfirmAction: "仍然授予",
+      grantsMatrixPermissionColumn: "权限项",
+      grantsMatrixSelectAll: (connector) => `全选 ${connector} 的全部能力`,
+      grantsMatrixToggleRow: (capability) =>
+        `为所有 Connector 切换 ${capability}`,
+      grantsMatrixNotSupported: "不支持",
+      grantsSaveDenied: "你没有权限修改该 Agent 的 Connector 授权。",
+      grantsSaveRejected: "服务端拒绝了本次 Connector 授权变更。",
       sandboxTitle: "草稿沙箱",
       sandboxDescription: "使用当前草稿配置启动隔离的内部测试对话。",
       notLive: "尚未上线",
@@ -557,6 +608,8 @@ export const zhCN: Translations = {
       sync: "同步",
       sse: "SSE 流式",
       async: "异步",
+      uploadImage: "上传图片",
+      imageConversation: "带图对话",
       copyExample: "复制 API 示例",
       createKeyTitle: "创建具名 API Key",
       createKeyDescription: "填写一个便于识别此凭据的名称。",
@@ -966,20 +1019,9 @@ export const zhCN: Translations = {
       supportsThinking: "思考模式",
       supportsThinkingDescription:
         "控制调用该模型时是否下发思考参数。关闭后仍可选择思考/专业/超强模式，只是不会下发思考参数。",
-      thinkingProtocolMissingHint:
-        "未选择思考协议，保存后不会下发思考参数；如需下发，请选择 vLLM 模板。",
-      thinkingProviderUnsupportedHint:
-        "当前 provider 不支持思考参数，保存后不会下发；可继续开启，运行时按普通模式处理。",
-      supportsReasoningEffort: "推理力度",
-      supportsReasoningEffortDescription:
-        "向该模型传递推理力度参数（minimal / low / medium / high）。",
-      thinkingProtocol: "思考协议",
-      thinkingProtocolDescription:
-        "控制如何开启服务端的思考模式。需要通过 chat_template_kwargs.enable_thinking 开启思考的部署，请选择「vLLM 模板」。",
-      thinkingProtocolNone: "不发送思考参数",
-      thinkingProtocolQwen: "vLLM 模板（chat_template_kwargs.enable_thinking）",
-      reasoningEffortQwenDisabled:
-        "该协议下由 chat_template_kwargs.enable_thinking 控制思考，推理力度不生效。",
+      supportsVision: "支持读图",
+      supportsVisionDescription:
+        "该模型能直接看图；关闭时收到图片会返回提示。",
       reasoningEffortOverride: "推理深度（全局覆盖）",
       reasoningEffortOverrideDescription:
         "自动时跟随各模式默认值（思考/Pro：低，Ultra：高）；设置后对所有对话生效。",
@@ -1030,7 +1072,8 @@ export const zhCN: Translations = {
         connectSuccessDescription: (count: number) => `发现 ${count} 个工具`,
         connectFailedTitle: (name: string) => `${name} 连接失败`,
         toolList: "工具清单",
-        toolListHint: (count: number) => `共 ${count} 个工具，列表内滚动查看全部`,
+        toolListHint: (count: number) =>
+          `共 ${count} 个工具，列表内滚动查看全部`,
         toolListEmpty: "该 MCP 未提供工具。",
         toolListIdle: "尚未检测，点击「刷新连接」获取工具清单。",
         toolListDisabled: "启用后才能检测连接并获取工具清单。",
@@ -1215,7 +1258,8 @@ export const zhCN: Translations = {
       resetConfirmTitle: "确认重置密码",
       resetConfirmBody: "密码将重置为「{value}」，是否确认？",
       deleteConfirmTitle: "确认删除用户",
-      deleteConfirmBody: "是否确认删除用户 {email}？此操作不可恢复，其名下技能将转交给系统首个 admin。",
+      deleteConfirmBody:
+        "是否确认删除用户 {email}？此操作不可恢复，其名下技能将转交给系统首个 admin。",
       editSamTitle: "修改 SAM 账号",
       editSamDescription: "修改用户 {email} 的域账号。留空则清除绑定。",
       oldSamAccount: "当前 SAM 账号",
@@ -1240,7 +1284,8 @@ export const zhCN: Translations = {
     },
     inviteCodes: {
       title: "邀请码管理",
-      description: "批量生成邀请码，查看使用情况。默认排序：未使用优先，更早创建优先；可在右上方调整排序方式。",
+      description:
+        "批量生成邀请码，查看使用情况。默认排序：未使用优先，更早创建优先；可在右上方调整排序方式。",
       batchCreate: "批量生成",
       countLabel: "生成数量",
       countPlaceholder: "输入正整数（1-500）",

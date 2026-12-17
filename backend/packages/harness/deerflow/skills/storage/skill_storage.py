@@ -78,15 +78,60 @@ class SkillStorage(ABC):
 
     _ALLOWED_SUPPORT_SUBDIRS = frozenset({"skills", "references", "templates", "scripts", "assets"})
 
+    # Skill-root files that carry project instructions rather than the skill
+    # body itself (the body is SKILL.md, which only the edit endpoint writes).
+    # Without this list the editor could not save them at all: ``AGENTS.md`` is
+    # how a skill documents its own working rules and ``README.md`` is the short
+    # human-facing entry point. Both are whitelisted by exact name, so no other
+    # root-level path becomes writable.
+    _ALLOWED_ROOT_FILES = frozenset({"agents.md", "readme.md"})
+
+    def _is_registered_sub_skill(self, skill_dir: Path, candidate: str, *, parent_name: str) -> bool:
+        """Whether ``skill_dir/candidate`` is a sub-skill that declares its own identity.
+
+        Sub-skills legitimately live under ``<skill>/skills/<name>/``, so those
+        writes must keep working. Trust is derived from disk only (never from the
+        request): the directory must exist, stay inside the skill directory, and
+        ship an entry file (``SKILL.md`` or ``README.md``) whose frontmatter
+        declares a ``name`` that differs from the parent skill's.
+        """
+        from deerflow.skills.parser import parse_skill_frontmatter
+
+        name = candidate.strip().strip("/\\")
+        if not name or name in {".", ".."} or "/" in name or "\\" in name:
+            return False
+        resolved_root = skill_dir.resolve()
+        sub_dir = skill_dir / "skills" / name
+        if not sub_dir.is_dir():
+            return False
+        try:
+            sub_dir.resolve().relative_to(resolved_root)
+        except ValueError:
+            return False
+        for entry_name in (SKILL_MD_FILE, "README.md"):
+            entry = sub_dir / entry_name
+            if not entry.is_file():
+                continue
+            try:
+                metadata = parse_skill_frontmatter(entry.read_text(encoding="utf-8"), entry)
+            except Exception:  # noqa: BLE001 - unparseable entries are simply not registered
+                continue
+            declared = metadata.get("name")
+            if isinstance(declared, str) and declared.strip() and declared.strip().casefold() != parent_name.casefold():
+                return True
+        return False
+
     def _resolve_safe_support_path(
         self,
         name: str,
         relative_path: str,
         *,
         require_filename: bool,
+        allow_nested_copy: bool = False,
     ) -> Path:
         """Validate and return the resolved absolute path under an allowed support directory."""
-        skill_dir = self.get_custom_skill_dir(self.validate_skill_name(name)).resolve()
+        normalized_name = self.validate_skill_name(name)
+        skill_dir = self.get_custom_skill_dir(normalized_name).resolve()
         normalized_path = relative_path.replace("\\", "/").strip("/")
         if not normalized_path:
             raise ValueError("Path must not be empty.")
@@ -97,29 +142,123 @@ class SkillStorage(ABC):
             raise ValueError("Path must be relative.")
         if any(part in {"..", ""} for part in relative.parts):
             raise ValueError("Path must not contain parent-directory traversal.")
-        top_level = relative.parts[0] if relative.parts else ""
-        if top_level not in self._ALLOWED_SUPPORT_SUBDIRS:
+        parts = relative.parts
+        if not allow_nested_copy:
+            # ``skills`` is a legitimate support directory (it holds the skill's
+            # sub-skills), so ``skills/<other>/...`` stays writable. A path whose
+            # first segment repeats the skill's own name can only come from a
+            # client prefixing a root-relative path with ``skills/``; accepting it
+            # materialises ``<skill>/skills/<skill>/...`` nested copies.
+            for index in range(len(parts) - 1):
+                if parts[index].casefold() == "skills" and parts[index + 1].casefold() == normalized_name.casefold():
+                    raise ValueError(
+                        f"'{normalized_path}' would create a nested copy of skill '{normalized_name}' "
+                        f"(<skill>/skills/{normalized_name}/...). Write the file relative to the skill root instead."
+                    )
+            if parts[-1].casefold() == SKILL_MD_FILE.casefold():
+                if len(parts) == 1:
+                    raise ValueError(
+                        f"SKILL.md is the skill body: save it through PUT /api/skills/custom/{normalized_name}, "
+                        "not through the support-file path."
+                    )
+                raise ValueError(
+                    f"SKILL.md is only allowed at the skill root; '{normalized_path}' would create a nested copy. "
+                    f"Save the skill body through PUT /api/skills/custom/{normalized_name}."
+                )
+        top_level = parts[0] if parts else ""
+        if allow_nested_copy:
+            # Deletion-only path: pre-existing nested residue must stay removable,
+            # so the write-shape rules below are intentionally skipped.
+            allowed_root = skill_dir
+        elif (
+            len(parts) >= 2
+            and top_level not in self._ALLOWED_SUPPORT_SUBDIRS
+            and self._is_registered_sub_skill(skill_dir, top_level, parent_name=normalized_name)
+        ):
+            # The skill editor addresses sub-skill files without the "skills/"
+            # prefix (``run-eval/README.md``); map them onto the on-disk
+            # sub-skill directory instead of creating a new top-level folder.
+            relative = Path("skills") / relative
+            parts = relative.parts
+            top_level = parts[0]
+            allowed_root = (skill_dir / "skills" / parts[1]).resolve()
+        elif top_level in self._ALLOWED_SUPPORT_SUBDIRS:
+            allowed_root = (skill_dir / top_level).resolve()
+            if top_level == "skills":
+                # ``skills/`` holds sub-skills, so only the container itself
+                # (directory creation) or a path inside a disk-registered
+                # sub-skill is writable. ``skills/foo.md`` and ``skills/docs/x``
+                # are exactly the shapes the nested-copy bug produced.
+                container_only = len(parts) == 1 and not require_filename
+                registered = len(parts) >= 3 and self._is_registered_sub_skill(
+                    skill_dir,
+                    parts[1],
+                    parent_name=normalized_name,
+                )
+                if not (container_only or registered):
+                    raise ValueError(
+                        f"'{normalized_path}' is not inside a registered sub-skill. Sub-skill writes require an existing "
+                        f"'<skill>/skills/<sub>/' directory whose SKILL.md or README.md declares its own 'name' "
+                        f"different from '{normalized_name}'.",
+                    )
+        elif len(parts) == 1 and top_level.casefold() in self._ALLOWED_ROOT_FILES:
+            # Whitelisted skill-root instruction file (AGENTS.md / README.md).
+            allowed_root = skill_dir
+        else:
             raise ValueError(
-                f"Paths must live under one of: {', '.join(sorted(self._ALLOWED_SUPPORT_SUBDIRS))}.",
+                f"Paths must live under one of: {', '.join(sorted(self._ALLOWED_SUPPORT_SUBDIRS))}"
+                f", or the skill-root files {', '.join(sorted(self._ALLOWED_ROOT_FILES))}.",
             )
         target = (skill_dir / relative).resolve()
-        allowed_root = (skill_dir / top_level).resolve()
         try:
             target.relative_to(allowed_root)
         except ValueError as exc:
             raise ValueError("Path must stay within the selected support directory.") from exc
         return target
 
-    def ensure_safe_support_path(self, name: str, relative_path: str) -> Path:
+    def ensure_safe_support_path(
+        self,
+        name: str,
+        relative_path: str,
+        *,
+        allow_nested_copy: bool = False,
+    ) -> Path:
         """Validate and return the resolved absolute path for a support file."""
         normalized_path = relative_path.replace("\\", "/").strip("/")
         if not normalized_path or normalized_path.endswith("/"):
             raise ValueError("Supporting file path must include a filename.")
-        return self._resolve_safe_support_path(name, normalized_path, require_filename=True)
+        return self._resolve_safe_support_path(
+            name,
+            normalized_path,
+            require_filename=True,
+            allow_nested_copy=allow_nested_copy,
+        )
 
-    def ensure_safe_support_dir_path(self, name: str, relative_path: str) -> Path:
+    def canonical_support_relative_path(self, name: str, relative_path: str) -> str:
+        """Validate and return the canonical skill-relative path for a write.
+
+        Sub-skill paths may arrive without the ``skills/`` prefix (the editor
+        strips it); this resolves them onto the real on-disk location so callers
+        write to the validated target instead of the raw request path.
+        """
+        target = self.ensure_safe_support_path(name, relative_path)
+        skill_dir = self.get_custom_skill_dir(self.validate_skill_name(name)).resolve()
+        return target.relative_to(skill_dir).as_posix()
+
+    def ensure_safe_support_dir_path(
+        self,
+        name: str,
+        relative_path: str,
+        *,
+        allow_nested_copy: bool = False,
+    ) -> Path:
         """Validate and return the resolved absolute path for a support directory."""
-        return self._resolve_safe_support_path(name, relative_path, require_filename=False)
+        return self._resolve_safe_support_path(
+            name,
+            relative_path,
+            require_filename=False,
+            allow_nested_copy=allow_nested_copy,
+        )
 
     # ------------------------------------------------------------------
     # Abstract atomic operations (storage-medium specific)
@@ -471,7 +610,9 @@ class SkillStorage(ABC):
         normalized_path = relative_path.replace("\\", "/").strip("/")
         if normalized_path == SKILL_MD_FILE:
             raise ValueError("SKILL.md cannot be deleted.")
-        target = self.ensure_safe_support_path(normalized_name, normalized_path)
+        # Deletion is how existing nested copies get cleaned up, so the
+        # nested-copy guard must not apply here.
+        target = self.ensure_safe_support_path(normalized_name, normalized_path, allow_nested_copy=True)
         if not target.is_file():
             raise FileNotFoundError(
                 f"File '{normalized_path}' not found for skill '{normalized_name}'.",

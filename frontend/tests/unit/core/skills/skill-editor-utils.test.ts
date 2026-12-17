@@ -193,7 +193,10 @@ describe("convertWorkspaceDraftToServerDraft", () => {
 
     expect(serverDraft.files).toEqual({
       "SKILL.md": "name: github-repo-analyzer",
-      "skills/test_root.html": "<root />",
+      // Root-level files stay at the skill root: relocating them under
+      // "skills/" created nested copies. The gateway rejects unsupported
+      // root paths itself.
+      "test_root.html": "<root />",
       "scripts/repo_analyzer.py": "print('x')",
       "skills/evals/test.html": "<html />",
     });

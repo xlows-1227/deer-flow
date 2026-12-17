@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from deerflow.connectors.schemas import capability_matches
 from deerflow.publishing.context import PublishedAgentContext, PublishedSkillMetadata
 from deerflow.publishing.instructions import compose_published_agent_instructions
 from deerflow.skills.parser import parse_allowed_tools, parse_skill_frontmatter
@@ -250,7 +251,9 @@ class PublishedAgentResolver:
             if str(instance.get("status") or "").lower() != "active":
                 continue
             supported = instance.get("supported_capabilities")
-            if not isinstance(supported, (list, tuple, set, frozenset)) or capability not in supported:
+            # Retired capability names in old Release snapshots are still
+            # covered by their replacement (``capability_matches``).
+            if not isinstance(supported, (list, tuple, set, frozenset)) or not capability_matches(capability, supported):
                 continue
             active.append((connector_id, capability))
         return tuple(sorted(set(active)))

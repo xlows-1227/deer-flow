@@ -455,6 +455,60 @@ export const enUS: Translations = {
       disabledConnector: "Inactive Connector",
       grantCapability: "Grant capability",
       revokeCapability: "Revoke capability",
+      grantsViewByConnector: "By Connector",
+      grantsViewByCapability: "By permission",
+      grantsLoading: "Loading Connector capabilities…",
+      grantsLoadError: "Could not load Connector capabilities.",
+      grantsEmptyCapabilities:
+        "This Connector type exposes no grantable capability.",
+      grantsUnpublishedTitle: "Unpublished grant changes",
+      grantsUnpublishedDescription:
+        "The saved draft grants differ from the live Release. Publish the Agent to apply them.",
+      grantsUnpublishedSummary: (added, removed) =>
+        `${added} to add · ${removed} to remove`,
+      grantsPolicySummary: (granted, total) => `${granted}/${total} granted`,
+      grantsHighRiskGranted: (count) => `${count} high-risk`,
+      grantsGroupLabel: (key, fallback) =>
+        ({
+          list: "Which databases",
+          query: "Business data",
+          schema: "Table structure",
+          export: "Result export",
+          connect: "Connection test",
+          api: "Other",
+          generic: "High-risk",
+          custom: "Other",
+        })[key] ??
+        fallback ??
+        key,
+      grantsGroupSelectAll: "Select all",
+      grantsGroupClear: "Clear",
+      grantsPresets: "Presets",
+      grantsPresetRead: "Read-only query",
+      grantsPresetSchema: "Schema analysis",
+      grantsPresetFull: "Full read",
+      grantsPresetCustom: "Custom",
+      grantsHighRiskTitle: "High-risk capabilities",
+      grantsHighRiskDescription:
+        "These capabilities can reach system catalogs, export results, or run generic actions. They stay off until you confirm each one.",
+      grantsHighRiskBadge: "High-risk",
+      grantsMediumRiskBadge: "Sensitive",
+      grantsHighRiskEmpty:
+        "The capability catalog flags no high-risk capability for this Connector.",
+      grantsMetadataNotice:
+        "Capability metadata is incomplete, so raw identifiers and namespace grouping are shown.",
+      grantsHighRiskConfirmTitle: "Grant a high-risk capability?",
+      grantsHighRiskConfirmDescription: (capability, connector) =>
+        `“${capability}” on ${connector} can reach system catalogs, export results, or run generic actions.`,
+      grantsHighRiskConfirmAction: "Grant anyway",
+      grantsMatrixPermissionColumn: "Permission",
+      grantsMatrixSelectAll: (connector) =>
+        `Select every capability of ${connector}`,
+      grantsMatrixToggleRow: (capability) =>
+        `Toggle ${capability} for every Connector`,
+      grantsMatrixNotSupported: "Not supported",
+      grantsSaveDenied: "You are not allowed to change these Connector grants.",
+      grantsSaveRejected: "The server rejected these Connector grants.",
       sandboxTitle: "Draft sandbox",
       sandboxDescription:
         "Launch an isolated internal conversation using the current draft configuration.",
@@ -588,10 +642,12 @@ export const enUS: Translations = {
       conversationCreated:
         "Conversation created; examples now use its conversation_id and your API key",
       conversationHint:
-        "Paste an Agent API key and click \"Create conversation\" — $CONVERSATION_ID and $AGENT_API_KEY in the examples are replaced with real values.",
+        'Paste an Agent API key and click "Create conversation" — $CONVERSATION_ID and $AGENT_API_KEY in the examples are replaced with real values.',
       sync: "Synchronous",
       sse: "SSE stream",
       async: "Asynchronous",
+      uploadImage: "Upload image",
+      imageConversation: "Image conversation",
       copyExample: "Copy API example",
       createKeyTitle: "Create a named API key",
       createKeyDescription: "Enter a recognizable name for this credential.",
@@ -820,7 +876,8 @@ export const enUS: Translations = {
     clickToViewContent: "Click to view file content",
     writeTodos: "Update to-do list",
     skillInstallTooltip: "Install skill and make it available to DeerFlow",
-    toolCallOmitted: (count: number) => `${count} tool call${count === 1 ? "" : "s"} executed`,
+    toolCallOmitted: (count: number) =>
+      `${count} tool call${count === 1 ? "" : "s"} executed`,
     toolCallOmittedDetail: "The following is a summary of internal tool calls",
     expandToolCalls: "Show details",
     collapseToolCalls: "Collapse",
@@ -1013,20 +1070,9 @@ export const enUS: Translations = {
       supportsThinking: "Thinking modes",
       supportsThinkingDescription:
         "Controls whether thinking parameters are sent to this model. Thinking/pro/ultra modes remain selectable when disabled; they just run without thinking parameters.",
-      thinkingProtocolMissingHint:
-        "No thinking protocol selected. Thinking parameters will not be sent after saving; choose the vLLM template to enable them.",
-      thinkingProviderUnsupportedHint:
-        "This provider cannot send thinking parameters. You can keep the switch on; requests will run in normal mode.",
-      supportsReasoningEffort: "Reasoning effort",
-      supportsReasoningEffortDescription:
-        "Pass the reasoning effort parameter (minimal / low / medium / high) to this model.",
-      thinkingProtocol: "Thinking protocol",
-      thinkingProtocolDescription:
-        "How to switch the provider's thinking mode. Choose the vLLM template for deployments that read chat_template_kwargs.enable_thinking.",
-      thinkingProtocolNone: "Do not send thinking parameters",
-      thinkingProtocolQwen: "vLLM template (chat_template_kwargs.enable_thinking)",
-      reasoningEffortQwenDisabled:
-        "This protocol toggles thinking via chat_template_kwargs.enable_thinking, so reasoning effort has no effect.",
+      supportsVision: "Vision input",
+      supportsVisionDescription:
+        "The model can read images directly. When off, an image sent to it returns a notice instead.",
       reasoningEffortOverride: "Reasoning effort override",
       reasoningEffortOverrideDescription:
         "Auto follows each mode's default (Thinking/Pro: low, Ultra: high). Set a value to override it for all chats.",
@@ -1246,7 +1292,8 @@ export const enUS: Translations = {
       oldSamAccount: "Current SAM Account",
       newSamAccount: "New SAM Account",
       samAccountUpdated: "SAM account updated",
-      samAccountUpdateConfirm: "Are you sure you want to change the SAM account to this value?",
+      samAccountUpdateConfirm:
+        "Are you sure you want to change the SAM account to this value?",
       changePasswordTitle: "Change Password",
       changePasswordDescription: "Update your account password.",
       currentPassword: "Current password",
@@ -1275,18 +1322,19 @@ export const enUS: Translations = {
       editSamAccount: "Edit SAM Account",
       deleteUser: "Delete User",
       resetConfirmTitle: "Confirm Password Reset",
-      resetConfirmBody:
-        "The password will be reset to \"{value}\". Confirm?",
+      resetConfirmBody: 'The password will be reset to "{value}". Confirm?',
       deleteConfirmTitle: "Confirm User Deletion",
       deleteConfirmBody:
         "Are you sure you want to delete user {email}? This action cannot be undone; any skills they own will be reassigned to the first system admin.",
       editSamTitle: "Edit SAM Account",
-      editSamDescription: "Change the domain account for user {email}. Leave blank to clear.",
+      editSamDescription:
+        "Change the domain account for user {email}. Leave blank to clear.",
       oldSamAccount: "Current SAM Account",
       newSamAccount: "New SAM Account",
       newSamPlaceholder: "Enter new sAMAccountName",
       editSamConfirmTitle: "Confirm Again",
-      editSamConfirmBody: "Are you sure you want to change this user's SAM account to \"{value}\"?",
+      editSamConfirmBody:
+        'Are you sure you want to change this user\'s SAM account to "{value}"?',
       samUpdated: "SAM account updated",
       confirm: "Confirm",
       cancel: "Cancel",
@@ -1304,7 +1352,8 @@ export const enUS: Translations = {
     },
     inviteCodes: {
       title: "Invite Code Management",
-      description: "Batch-generate invite codes and view usage. Default sort: unused first, earliest created; change it via the sort control above the list.",
+      description:
+        "Batch-generate invite codes and view usage. Default sort: unused first, earliest created; change it via the sort control above the list.",
       batchCreate: "Batch Generate",
       countLabel: "Count",
       countPlaceholder: "Enter a positive integer (1-500)",

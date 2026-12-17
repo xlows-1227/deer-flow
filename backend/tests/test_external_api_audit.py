@@ -99,6 +99,61 @@ def test_oversized_external_request_is_rejected_before_route():
     assert repository.rows[0]["status_code"] == 413
 
 
+def test_upload_route_is_exempt_from_the_256kb_precheck() -> None:
+    """Multipart uploads are capped by uploads.max_file_size, not by audit."""
+    app = FastAPI()
+    repository = AuditRepo()
+    app.state.external_audit_repo = repository
+    app.add_middleware(ExternalAuditMiddleware)
+    seen: list[str] = []
+
+    @app.post("/api/v1/agents/{agent_id}/conversations/{conversation_id}/uploads")
+    async def upload_route(agent_id: str, conversation_id: str):
+        seen.append(conversation_id)
+        return {"ok": True}
+
+    response = TestClient(app).post(
+        "/api/v1/agents/pa_1/conversations/c_1/uploads",
+        headers={"Content-Length": str(2 * 1024 * 1024)},
+        content=b"x",
+    )
+
+    assert response.status_code == 200
+    assert seen == ["c_1"]
+    assert repository.rows[0]["status_code"] == 200
+
+
+def test_run_route_body_limit_follows_public_api_total_bytes(monkeypatch) -> None:
+    """One reflect-able ceiling: public_api.total_bytes, not a second constant."""
+    from app.gateway.external import audit
+
+    monkeypatch.setattr(audit, "_public_api_total_bytes", lambda: 4_000_000)
+
+    run_limit = audit.request_body_limit("/api/v1/agents/pa_1/conversations/c_1/runs/wait")
+    assert run_limit is not None and run_limit > 4_000_000
+
+    app = FastAPI()
+    app.add_middleware(ExternalAuditMiddleware)
+
+    @app.post("/api/v1/agents/{agent_id}/conversations/{conversation_id}/runs/wait")
+    async def wait_route(agent_id: str, conversation_id: str):
+        return {"ok": True}
+
+    response = TestClient(app).post(
+        "/api/v1/agents/pa_1/conversations/c_1/runs/wait",
+        headers={"Content-Length": str(4_000_000)},
+        content=b"{}",
+    )
+    assert response.status_code == 200
+
+
+def test_other_managed_routes_keep_the_prompt_only_limit() -> None:
+    from app.gateway.external import audit
+
+    assert audit.request_body_limit("/api/v1/external/prompt") == audit._MAX_REQUEST_BYTES
+    assert audit.request_body_limit("/api/v1/agents/pa_1/conversations") == audit._MAX_REQUEST_BYTES
+
+
 def test_agent_audit_separates_owner_and_hashed_external_actor():
     class KeyRepo:
         async def verify(self, credential):

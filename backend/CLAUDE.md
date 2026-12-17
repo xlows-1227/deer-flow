@@ -173,23 +173,24 @@ Lead-agent middlewares are assembled in strict append order across `packages/har
 2. **UploadsMiddleware** - Tracks and injects newly uploaded files into conversation
 3. **SandboxMiddleware** - Acquires sandbox, stores `sandbox_id` in state
 4. **DanglingToolCallMiddleware** - Injects placeholder ToolMessages for AIMessage tool_calls that lack responses (e.g., due to user interruption), including raw provider tool-call payloads preserved only in `additional_kwargs["tool_calls"]`
-5. **LLMErrorHandlingMiddleware** - Normalizes provider/model invocation failures into recoverable assistant-facing errors before later middleware/tool stages run
-6. **GuardrailMiddleware** - Pre-tool-call authorization via pluggable `GuardrailProvider` protocol (optional, if `guardrails.enabled` in config). Evaluates each tool call and returns error ToolMessage on deny. Three provider options: built-in `AllowlistProvider` (zero deps), OAP policy providers (e.g. `aport-agent-guardrails`), or custom providers. See [docs/GUARDRAILS.md](docs/GUARDRAILS.md) for setup, usage, and how to implement a provider.
-7. **SandboxAuditMiddleware** - Audits sandboxed shell/file operations for security logging before tool execution continues
-8. **ToolErrorHandlingMiddleware** - Converts tool exceptions into error `ToolMessage`s so the run can continue instead of aborting
-9. **DynamicContextMiddleware** - Injects date and optional owner memory into the first HumanMessage; Published Runs keep date context but force memory off
-10. **SummarizationMiddleware** - Context reduction when approaching token limits (optional, if enabled; disabled for Published Runs)
-11. **TodoListMiddleware** - Task tracking with `write_todos` tool (optional, if plan_mode)
-12. **TitleMiddleware** - Auto-generates thread title after first complete exchange and normalizes structured message content before prompting the title model (disabled for Published Runs)
-13. **MemoryMiddleware** - Queues conversations for async memory update (filters to user + final AI responses; disabled for Published Runs)
-14. **ViewImageMiddleware** - Injects base64 image data before LLM call (conditional on vision support)
-15. **DeferredToolFilterMiddleware** - Hides deferred tool schemas from the bound model until tool search is enabled (optional)
-16. **SubagentLimitMiddleware** - Truncates excess `task` tool calls from model response to enforce `MAX_CONCURRENT_SUBAGENTS` limit (optional, if `subagent_enabled`)
-17. **LoopDetectionMiddleware** - Detects repeated tool-call loops; hard-stop responses clear both structured `tool_calls` and raw provider tool-call metadata before forcing a final text answer
-18. **Custom middleware** - Caller-supplied request/response behavior (optional)
-19. **SafetyFinishReasonMiddleware** - Suppresses tool execution after provider safety termination (optional)
-20. **TokenUsageMiddleware** - Records token usage and enforces the Published per-Run cap after every request-rewriting middleware has produced the final outbound request; mandatory for Published Runs even when optional global tracking is disabled
-21. **ClarificationMiddleware** - Intercepts `ask_clarification` tool calls, interrupts via `Command(goto=END)` (must be last)
+5. **FilePathImageMiddleware** - Materialises this turn's `file_path` image parts into `image_url` data URIs on the outbound request only; registered *before* `LLMErrorHandlingMiddleware` so images are inlined before the request-side content filter runs (conditional on vision support)
+6. **LLMErrorHandlingMiddleware** - Normalizes provider/model invocation failures into recoverable assistant-facing errors before later middleware/tool stages run; also drops non-requestable content blocks (request-only) and fails the run instead of silently dropping a current-turn image
+7. **GuardrailMiddleware** - Pre-tool-call authorization via pluggable `GuardrailProvider` protocol (optional, if `guardrails.enabled` in config). Evaluates each tool call and returns error ToolMessage on deny. Three provider options: built-in `AllowlistProvider` (zero deps), OAP policy providers (e.g. `aport-agent-guardrails`), or custom providers. See [docs/GUARDRAILS.md](docs/GUARDRAILS.md) for setup, usage, and how to implement a provider.
+8. **SandboxAuditMiddleware** - Audits sandboxed shell/file operations for security logging before tool execution continues
+9. **ToolErrorHandlingMiddleware** - Converts tool exceptions into error `ToolMessage`s so the run can continue instead of aborting
+10. **DynamicContextMiddleware** - Injects date and optional owner memory into the first HumanMessage; Published Runs keep date context but force memory off
+11. **SummarizationMiddleware** - Context reduction when approaching token limits (optional, if enabled; disabled for Published Runs)
+12. **TodoListMiddleware** - Task tracking with `write_todos` tool (optional, if plan_mode)
+13. **TitleMiddleware** - Auto-generates thread title after first complete exchange and normalizes structured message content before prompting the title model (disabled for Published Runs)
+14. **MemoryMiddleware** - Queues conversations for async memory update (filters to user + final AI responses; disabled for Published Runs)
+15. **ViewImageMiddleware** - Injects base64 image data before LLM call (conditional on vision support)
+16. **DeferredToolFilterMiddleware** - Hides deferred tool schemas from the bound model until tool search is enabled (optional)
+17. **SubagentLimitMiddleware** - Truncates excess `task` tool calls from model response to enforce `MAX_CONCURRENT_SUBAGENTS` limit (optional, if `subagent_enabled`)
+18. **LoopDetectionMiddleware** - Detects repeated tool-call loops; hard-stop responses clear both structured `tool_calls` and raw provider tool-call metadata before forcing a final text answer
+19. **Custom middleware** - Caller-supplied request/response behavior (optional)
+20. **SafetyFinishReasonMiddleware** - Suppresses tool execution after provider safety termination (optional)
+21. **TokenUsageMiddleware** - Records token usage and enforces the Published per-Run cap after every request-rewriting middleware has produced the final outbound request; mandatory for Published Runs even when optional global tracking is disabled
+22. **ClarificationMiddleware** - Intercepts `ask_clarification` tool calls, interrupts via `Command(goto=END)` (must be last)
 
 ### Configuration System
 
@@ -385,8 +386,9 @@ missing, malformed, cross-owner, or visibility-invalid frozen content fails
 closed. Trusted Connector authority is copied into
 `runtime.context` as exact `(connector_id, capability)` pairs, and Connector
 owner matching never bypasses that published-Release restriction. Database
-table sampling authorizes and audits `database.table.sample` directly rather
-than inheriting `database.query`.
+table sampling is a plain `SELECT * ... LIMIT n`, so it authorizes and audits
+`database.query`; grants and Release snapshots that still name the retired
+`database.table.sample` are canonicalized to `database.query` and keep working.
 
 `build_published_run_config()` is fail-closed: published runs do not install
 `MemoryMiddleware`, do not inject/read/write owner memory, disable subagents and

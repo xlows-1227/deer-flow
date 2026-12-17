@@ -53,16 +53,17 @@ from app.gateway.routers import (
 )
 from deerflow.config import app_config as deerflow_app_config
 from deerflow.config.app_config import apply_logging_level
+from deerflow.config.logging_config import apply_formatter_to_uvicorn, configure_root_logging
 
 AppConfig = deerflow_app_config.AppConfig
 get_app_config = deerflow_app_config.get_app_config
 
 # Default logging; lifespan overrides from config.yaml log_level.
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+# Each line starts with an ISO 8601 timestamp (with the real UTC offset) so
+# run durations can be read from gateway.log; uvicorn's own handlers are
+# stamped too unless they already carry a timestamp.
+configure_root_logging(logging.INFO)
+apply_formatter_to_uvicorn()
 
 logger = logging.getLogger(__name__)
 

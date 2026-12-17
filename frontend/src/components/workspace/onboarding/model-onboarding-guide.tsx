@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { useI18n } from "@/core/i18n/hooks";
@@ -34,6 +34,24 @@ function getTargetRect(id: string): Rect | null {
 }
 
 const pad = 6;
+
+/** Minimum distance kept between a guide overlay and the viewport edge. */
+const VIEWPORT_MARGIN = 12;
+
+/** Keep a top-anchored box fully inside the viewport margins. */
+function clampTop(top: number, height: number): number {
+  const maxTop = window.innerHeight - VIEWPORT_MARGIN - height;
+  return Math.max(VIEWPORT_MARGIN, Math.min(top, Math.max(VIEWPORT_MARGIN, maxTop)));
+}
+
+/** Keep a vertically-centred box fully inside the viewport margins. */
+function clampCenteredTop(centerTop: number, height: number): number {
+  const available = Math.max(0, window.innerHeight - VIEWPORT_MARGIN * 2);
+  const half = Math.min(height, available) / 2;
+  const minTop = VIEWPORT_MARGIN + half;
+  const maxTop = window.innerHeight - VIEWPORT_MARGIN - half;
+  return Math.min(Math.max(centerTop, minTop), Math.max(maxTop, minTop));
+}
 
 function getStepTargetId(step: Step): string {
   switch (step) {
@@ -113,9 +131,20 @@ export function ModelOnboardingGuide({
   const [rect, setRect] = useState<Rect | null>(null);
   const [imgZoomed, setImgZoomed] = useState(false);
   const [mounted, setMounted] = useState(false);
+  // Measured heights keep the guide overlays inside the viewport on short
+  // screens; they are sized by their content, so CSS alone cannot clamp them.
+  const [hintHeight, setHintHeight] = useState(0);
+  const [cardHeight, setCardHeight] = useState(0);
+  const hintRef = useRef<HTMLDivElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   // Portal target only exists on the client
   useEffect(() => setMounted(true), []);
+
+  useLayoutEffect(() => {
+    setHintHeight(hintRef.current?.offsetHeight ?? 0);
+    setCardHeight(cardRef.current?.offsetHeight ?? 0);
+  }, [rect, step, imgZoomed]);
 
   useEffect(() => {
     if (!step) {
@@ -286,9 +315,10 @@ export function ModelOnboardingGuide({
       {/* Hint text (below target) */}
       {rect && (
         <div
+          ref={hintRef}
           className="pointer-events-none fixed z-[9999] max-w-xs rounded-lg bg-red-500 px-3 py-1.5 text-xs text-white shadow-lg"
           style={{
-            top: rect.top + rect.height + pad + 12,
+            top: clampTop(rect.top + rect.height + pad + 12, hintHeight),
             left: Math.min(
               rect.left,
               typeof window !== "undefined" ? window.innerWidth - 240 : rect.left,
@@ -303,16 +333,21 @@ export function ModelOnboardingGuide({
            fall back to LEFT side if not enough space */}
       {step === 4 && rect && (
         <div
+          ref={cardRef}
           data-onboarding-ui=""
-          className="pointer-events-auto fixed z-[9999] max-w-sm rounded-lg bg-white/95 px-4 py-3 text-xs text-gray-700 shadow-xl backdrop-blur-sm dark:bg-gray-800/95 dark:text-gray-200"
+          className="pointer-events-auto fixed z-[9999] max-w-sm overflow-y-auto rounded-lg bg-white/95 px-4 py-3 text-xs text-gray-700 shadow-xl backdrop-blur-sm dark:bg-gray-800/95 dark:text-gray-200"
           style={{
-            top: rect.top + rect.height / 2,
+            top: clampCenteredTop(rect.top + rect.height / 2, cardHeight),
             left:
               typeof window !== "undefined" &&
               rect.left + rect.width + pad + 16 + 320 > window.innerWidth
                 ? Math.max(8, rect.left - 320 - pad - 16)
                 : rect.left + rect.width + pad + 16,
             transform: "translateY(-50%)",
+            maxHeight:
+              typeof window !== "undefined"
+                ? window.innerHeight - VIEWPORT_MARGIN * 2
+                : undefined,
           }}
         >
           <div className="flex flex-col gap-2">

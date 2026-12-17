@@ -4,7 +4,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from deerflow.connectors.errors import ConnectorAuthorizationError
-from deerflow.connectors.schemas import AuthorizationDecision, ConnectorGrant, ConnectorRuntimeContext, DatabasePolicy
+from deerflow.connectors.schemas import (
+    AuthorizationDecision,
+    ConnectorGrant,
+    ConnectorRuntimeContext,
+    DatabasePolicy,
+    capability_matches,
+)
 
 
 def _intersect_optional(left: list[str] | None, right: list[str] | None) -> list[str] | None:
@@ -45,6 +51,10 @@ def merge_connector_policies(*policies: dict[str, Any] | None) -> dict[str, Any]
                 effective[key] = bool(current) and value if isinstance(current, bool) else value
             elif key.endswith("_enabled") and isinstance(value, bool):
                 effective[key] = bool(current) and value if isinstance(current, bool) else value
+            elif key == "require_read_only_account" and isinstance(value, bool):
+                # Sticky: enabling the stricter account gate at any layer cannot
+                # be turned off by a narrower grant override.
+                effective[key] = bool(current) or value if isinstance(current, bool) else value
             elif key == "mode":
                 # Preserve the more restrictive read-only posture if any layer
                 # selected it. Future non-database connectors can use their own
@@ -65,7 +75,9 @@ def merge_database_policies(*policies: dict[str, Any] | DatabasePolicy | None) -
 
 
 def _grant_matches(grant: ConnectorGrant, context: ConnectorRuntimeContext, capability: str) -> bool:
-    if capability not in grant.capabilities:
+    # Legacy capability names (e.g. ``database.table.sample``) are canonicalized
+    # on both sides so older grants keep authorizing their replacement.
+    if not capability_matches(capability, grant.capabilities):
         return False
     if grant.expires_at is not None and grant.expires_at <= datetime.now(UTC):
         return False
@@ -89,16 +101,28 @@ def authorize_connector_action(
     type_policy: dict[str, Any] | None = None,
     runtime_policy: dict[str, Any] | None = None,
     owner_id: str | None = None,
+    allow_owner_bypass: bool = True,
 ) -> AuthorizationDecision:
     if context.connector_capabilities is not None:
         allowed = context.connector_capabilities.get(connector_id or "", [])
-        if capability not in allowed:
+        # Release snapshots written before a capability was retired still grant
+        # its replacement; canonicalization keeps the old Release working.
+        if not capability_matches(capability, allowed):
             raise ConnectorAuthorizationError(
-                f"Published runtime is not granted capability {capability} on connector {connector_id}",
+                f"未授权：当前发布版本未授予连接器 {connector_id} 的能力 {capability}。"
+                "请在 Studio 为该 Agent 勾选此能力并重新发布后再使用。",
                 recoverable=True,
             )
+        # The Release/draft capability map is trusted, server-side authority
+        # ("exact connector/capability pairs"). It already narrows the call, so
+        # it is authoritative and does not additionally require a grant row.
+        return AuthorizationDecision(
+            allow=True,
+            effective_policy=merge_connector_policies(system_policy, type_policy, connector_policy, runtime_policy),
+            reason="release capability map matched",
+        )
 
-    if owner_id and context.user_id == owner_id:
+    if allow_owner_bypass and owner_id and context.user_id == owner_id:
         return AuthorizationDecision(
             allow=True,
             effective_policy=merge_connector_policies(system_policy, type_policy, connector_policy, runtime_policy),
@@ -107,7 +131,11 @@ def authorize_connector_action(
 
     matching_grants = [grant for grant in grants if _grant_matches(grant, context, capability)]
     if not matching_grants:
-        raise ConnectorAuthorizationError(f"Current context is not granted capability {capability}", recoverable=True)
+        raise ConnectorAuthorizationError(
+            f"未授权：当前上下文缺少连接器 {connector_id or ''} 的能力 {capability}。"
+            "请让连接器所有者为当前用户 / Skill / Agent 添加包含该能力的授权。",
+            recoverable=True,
+        )
 
     if len(matching_grants) == 1:
         grant = matching_grants[0]

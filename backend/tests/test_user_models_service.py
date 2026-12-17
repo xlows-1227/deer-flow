@@ -100,8 +100,9 @@ def test_to_model_config_maps_provider_to_use():
     assert config.model == "gpt-4o"
     assert config.base_url == "https://example.com/v1"
     assert config.api_key == "sk-test"
-    # supports_thinking defaults to True for a row that does not declare it.
-    assert config.max_tokens == 16384
+    # supports_thinking defaults to the table default (False), so an undeclared
+    # row gets the plain output budget.
+    assert config.max_tokens == 8192
 
 
 def test_to_model_config_maps_gaia_to_openai_use():
@@ -118,8 +119,9 @@ def test_to_model_config_maps_gaia_to_openai_use():
     assert config.model == "yumcode-pro"
     assert config.base_url == "http://api.llm.prd.yumc.local/v1"
     assert config.api_key == "sk-gaia"
-    assert config.max_tokens == 16384
-    assert config.supports_thinking is True
+    assert config.max_tokens == 8192
+    assert config.supports_thinking is False
+    # reasoning effort is derived from the provider, not from stored values.
     assert config.supports_reasoning_effort is True
 
 
@@ -133,25 +135,20 @@ async def test_user_model_service_persists_capability_flags(user_model_service):
             provider="openai",
             model="gpt-4o",
             supports_thinking=False,
-            supports_reasoning_effort=False,
         ),
     )
 
     assert created.supports_thinking is False
-    assert created.supports_reasoning_effort is False
+    assert created.supports_reasoning_effort is True
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].supports_thinking is False
-    assert configs[0].supports_reasoning_effort is False
+    assert configs[0].supports_reasoning_effort is True
 
     updated = await service.update_model(
         "user-a",
         created.id,
-        UserModelUpdateRequest(
-            supports_thinking=True,
-            supports_reasoning_effort=True,
-            thinking_protocol="qwen",
-        ),
+        UserModelUpdateRequest(supports_thinking=True),
     )
     assert updated.supports_thinking is True
     assert updated.supports_reasoning_effort is True
@@ -170,21 +167,23 @@ def test_to_model_config_defaults_to_no_thinking_settings():
     assert config.when_thinking_disabled is None
 
 
-def test_to_model_config_qwen_protocol_emits_chat_template_kwargs():
+def test_to_model_config_derives_qwen_protocol_for_openai_family():
+    """The OpenAI family always gets the vLLM switch; the stored column is ignored."""
     row = {
         "name": "yumcode-pro",
         "provider": "gaia",
         "model": "qwen3.6-27b",
         "base_url": "http://api.llm.prd.yumc.local/v1",
         "api_key_ref": ModelSecretStore().encrypt_api_key("sk-gaia"),
-        "thinking_protocol": "qwen",
+        "supports_thinking": True,
+        "thinking_protocol": "none",
     }
     config = to_model_config(row, secret_store=ModelSecretStore())
     assert config.when_thinking_enabled == {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
     assert config.when_thinking_disabled == {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
 
 
-def test_to_model_config_qwen_protocol_skips_when_thinking_disabled():
+def test_to_model_config_skips_thinking_settings_when_disabled():
     row = {
         "name": "yumcode-pro",
         "provider": "gaia",
@@ -199,8 +198,49 @@ def test_to_model_config_qwen_protocol_skips_when_thinking_disabled():
     assert config.when_thinking_disabled is None
 
 
+def test_to_model_config_anthropic_legacy_protocol_is_ignored(caplog):
+    """A legacy anthropic row with thinking_protocol="qwen" must not warn.
+
+    anthropic has no chat_template_kwargs switch, so no thinking settings are
+    emitted; this is the derived behaviour, not a misconfiguration, therefore
+    it is logged at debug level only.
+    """
+    row = {
+        "name": "legacy-claude",
+        "provider": "anthropic",
+        "model": "claude-3-5-sonnet-20241022",
+        "api_key_ref": ModelSecretStore().encrypt_api_key("sk-ant"),
+        "thinking_protocol": "qwen",
+        "supports_thinking": True,
+    }
+    with caplog.at_level("WARNING", logger="deerflow.user_models.service"):
+        config = to_model_config(row, secret_store=ModelSecretStore())
+
+    assert config.use == "langchain_anthropic:ChatAnthropic"
+    assert config.when_thinking_enabled is None
+    assert config.when_thinking_disabled is None
+    assert config.supports_thinking is True
+    assert config.supports_reasoning_effort is False
+    assert [record for record in caplog.records if record.name == "deerflow.user_models.service"] == []
+
+
+def test_to_model_config_passes_supports_vision():
+    row = {
+        "name": "vision-model",
+        "provider": "gaia",
+        "model": "qwen3.6-vl",
+        "api_key_ref": ModelSecretStore().encrypt_api_key("sk-gaia"),
+        "supports_vision": True,
+    }
+    assert to_model_config(row, secret_store=ModelSecretStore()).supports_vision is True
+
+    row["supports_vision"] = False
+    assert to_model_config(row, secret_store=ModelSecretStore()).supports_vision is False
+
+
 @pytest.mark.asyncio
-async def test_thinking_protocol_persists_and_survives_partial_update(user_model_service):
+async def test_legacy_thinking_protocol_payload_is_ignored(user_model_service):
+    """Old clients may still send thinking_protocol; it must be accepted and ignored."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
@@ -213,31 +253,26 @@ async def test_thinking_protocol_persists_and_survives_partial_update(user_model
             thinking_protocol="qwen",
         ),
     )
+    # The response reports the derived protocol, not the stored column.
     assert created.thinking_protocol == "qwen"
 
-    configs = await service.list_model_configs("user-a")
-    assert configs[0].when_thinking_enabled is not None
-
-    renamed = await service.update_model(
-        "user-a",
-        created.id,
-        UserModelUpdateRequest(display_name="Renamed"),
-    )
-    assert renamed.thinking_protocol == "qwen"
-
+    # A legacy "none" on an OpenAI-family row must not disable the derived switch.
     cleared = await service.update_model(
         "user-a",
         created.id,
         UserModelUpdateRequest(thinking_protocol="none"),
     )
-    assert cleared.thinking_protocol == "none"
+    assert cleared.thinking_protocol == "qwen"
+
     configs = await service.list_model_configs("user-a")
-    assert configs[0].when_thinking_enabled is None
+    assert configs[0].when_thinking_enabled == {
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}
+    }
 
 
 @pytest.mark.asyncio
-async def test_create_anthropic_model_keeps_capabilities_and_returns_warnings(user_model_service):
-    """anthropic cannot send thinking/effort params, but the user's choice is kept."""
+async def test_create_anthropic_model_ignores_capability_payload(user_model_service):
+    """anthropic cannot send effort params; the payload is ignored without warnings."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
@@ -247,24 +282,25 @@ async def test_create_anthropic_model_keeps_capabilities_and_returns_warnings(us
             model="claude-3-5-sonnet-20241022",
             supports_thinking=True,
             supports_reasoning_effort=True,
+            thinking_protocol="qwen",
         ),
     )
 
     assert created.supports_thinking is True
-    assert created.supports_reasoning_effort is True
-    assert len(created.capability_warnings) == 2
-    assert any("不支持思考参数" in warning for warning in created.capability_warnings)
-    assert any("reasoning_effort" in warning for warning in created.capability_warnings)
+    # Derived from the provider: anthropic never accepts reasoning_effort.
+    assert created.supports_reasoning_effort is False
+    assert created.thinking_protocol == "none"
+    assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].supports_thinking is True
-    assert configs[0].supports_reasoning_effort is True
+    assert configs[0].supports_reasoning_effort is False
     assert configs[0].when_thinking_enabled is None
 
 
 @pytest.mark.asyncio
-async def test_create_openai_qwen_protocol_keeps_thinking_capabilities(user_model_service):
-    """OpenAI-compatible provider + qwen protocol can genuinely send thinking params."""
+async def test_create_openai_model_sends_thinking_without_protocol_choice(user_model_service):
+    """OpenAI-compatible providers derive the qwen switch on their own."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
@@ -274,14 +310,12 @@ async def test_create_openai_qwen_protocol_keeps_thinking_capabilities(user_mode
             model="qwen3.6-27b",
             base_url="https://example.com/v1",
             api_key="sk-test",
-            thinking_protocol="qwen",
-            supports_thinking=True,
-            supports_reasoning_effort=True,
         ),
     )
 
     assert created.supports_thinking is True
     assert created.supports_reasoning_effort is True
+    assert created.thinking_protocol == "qwen"
     assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
@@ -313,48 +347,78 @@ async def test_create_defaults_follow_provider_capability(user_model_service):
 
     assert anthropic.supports_thinking is False
     assert anthropic.supports_reasoning_effort is False
-    # Defaults were already off, so nothing needed normalizing.
     assert anthropic.capability_warnings == []
-    # openai 兼容但不带可用协议时，thinking 发不出去，默认关闭；effort 仍可用。
-    assert openai.supports_thinking is False
+    assert openai.supports_thinking is True
     assert openai.supports_reasoning_effort is True
     assert openai.capability_warnings == []
 
 
 @pytest.mark.asyncio
-async def test_update_anthropic_model_keeps_flags_and_returns_warning(user_model_service):
-    """Saving true flags for anthropic persists them and returns a warning."""
+async def test_update_anthropic_model_derives_effort_and_warns_nothing(user_model_service):
+    """Switching to anthropic must drop the effort capability instead of warning."""
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
         UserModelCreateRequest(
             name="my-claude",
-            provider="anthropic",
-            model="claude-3-5-sonnet-20241022",
+            provider="openai",
+            model="gpt-4o",
         ),
     )
-    assert created.supports_thinking is False
+    assert created.supports_reasoning_effort is True
 
     updated = await service.update_model(
         "user-a",
         created.id,
-        UserModelUpdateRequest(supports_thinking=True, supports_reasoning_effort=True),
+        UserModelUpdateRequest(
+            provider="anthropic",
+            supports_thinking=True,
+            supports_reasoning_effort=True,
+        ),
     )
 
     assert updated.supports_thinking is True
-    assert updated.supports_reasoning_effort is True
-    assert any("不支持思考参数" in warning for warning in updated.capability_warnings)
-    assert any("reasoning_effort" in warning for warning in updated.capability_warnings)
+    assert updated.supports_reasoning_effort is False
+    assert updated.thinking_protocol == "none"
+    assert updated.capability_warnings == []
 
 
 @pytest.mark.asyncio
-async def test_create_gaia_without_protocol_keeps_thinking_and_warns(user_model_service):
-    """Gaia + protocol none keeps the user's thinking choice but warns it is not sent."""
+async def test_create_and_update_support_vision_flag(user_model_service):
     service, _secret_store = user_model_service
     created = await service.create_model(
         "user-a",
         UserModelCreateRequest(
-            name="gaia-no-protocol",
+            name="vision-model",
+            provider="gaia",
+            model="qwen3.6-vl",
+            base_url="http://api.llm.prd.yumc.local/v1",
+            supports_vision=True,
+        ),
+    )
+    assert created.supports_vision is True
+
+    configs = await service.list_model_configs("user-a")
+    assert configs[0].supports_vision is True
+
+    updated = await service.update_model(
+        "user-a",
+        created.id,
+        UserModelUpdateRequest(supports_vision=False),
+    )
+    assert updated.supports_vision is False
+    configs = await service.list_model_configs("user-a")
+    assert configs[0].supports_vision is False
+
+
+@pytest.mark.asyncio
+async def test_gaia_thinking_choice_is_delivered_without_warnings(user_model_service):
+    """Gaia always derives the vLLM switch, so enabling thinking now really sends it."""
+    service, _secret_store = user_model_service
+    created = await service.create_model(
+        "user-a",
+        UserModelCreateRequest(
+            name="gaia-thinking",
             provider="gaia",
             model="DeepSeek-V4-Flash-QSmart",
             base_url="http://api.llm.prd.yumc.local/v1",
@@ -364,11 +428,11 @@ async def test_create_gaia_without_protocol_keeps_thinking_and_warns(user_model_
     )
 
     assert created.supports_thinking is True
-    assert any("未选择思考协议" in warning for warning in created.capability_warnings)
+    assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].supports_thinking is True
-    assert configs[0].when_thinking_enabled is None
+    assert configs[0].when_thinking_enabled is not None
 
 
 def test_merge_model_configs_appends_and_overrides_by_name():

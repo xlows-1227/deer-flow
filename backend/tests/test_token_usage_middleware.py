@@ -149,6 +149,28 @@ class TestTokenUsageMiddleware:
         assert 0 < bounded.model_settings["max_tokens"] <= 100
         assert any("token preflight fallback" in record.message for record in caplog.records)
 
+    def test_published_run_charges_images_a_fixed_cost_not_their_base64(self):
+        """A 1 MB inline image must not be charged as ~350k prompt tokens."""
+        middleware = TokenUsageMiddleware(max_tokens_per_run=80_000)
+        payload = "A" * (1024 * 1024)
+        request = _ModelRequest(
+            model=_BrokenTokenizerModel(),
+            messages=[
+                HumanMessage(
+                    content=[
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{payload}"}},
+                    ]
+                )
+            ],
+            tools=[],
+            model_settings={},
+        )
+
+        bounded = middleware.wrap_model_call(request, lambda value: value)
+
+        assert bounded.model_settings["max_tokens"] > 0
+
     def test_published_run_heuristic_still_exhausts_when_input_too_large(self):
         middleware = TokenUsageMiddleware(max_tokens_per_run=5)
         request = _ModelRequest(

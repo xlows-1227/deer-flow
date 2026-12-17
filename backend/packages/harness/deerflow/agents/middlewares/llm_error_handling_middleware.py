@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, override
 
 from langchain.agents import AgentState
@@ -18,7 +19,7 @@ from langchain.agents.middleware.types import (
     ModelRequest,
     ModelResponse,
 )
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.empty_assistant_guard import (
@@ -33,6 +34,7 @@ from deerflow.agents.middlewares.token_usage_middleware import (
     PublishedRunTokenLimitError,
 )
 from deerflow.config.app_config import AppConfig
+from deerflow.config.paths import VIEWABLE_IMAGE_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -93,10 +95,15 @@ _AUTH_PATTERNS = (
 
 # Anthropic Messages API 请求侧允许的 content block 类型。白名单之外的类型
 # （典型是 input_json_delta / text_delta 这类流式事件）不允许回传到 provider。
+#
+# ``image_url`` 是 LangChain 的跨协议图片块：``ChatAnthropic._get_request_payload()``
+# 会把它正确翻译成 ``{"type": "image", "source": {"type": "base64", ...}}``，
+# 因此这里必须放行，否则本轮图片会在请求侧被静默丢弃。
 _ALLOWED_ANTHROPIC_CONTENT_BLOCK_TYPES = frozenset(
     {
         "text",
         "image",
+        "image_url",
         "document",
         "tool_use",
         "tool_result",
@@ -104,6 +111,9 @@ _ALLOWED_ANTHROPIC_CONTENT_BLOCK_TYPES = frozenset(
         "redacted_thinking",
     }
 )
+# 图像类内容块一旦被丢弃，模型就没有收到用户发的图。这种情况不允许静默降级
+# （否则会出现 HTTP 200 + “没看到图” 的假成功），必须让本次 run 失败。
+_IMAGE_CONTENT_BLOCK_TYPES = frozenset({"image", "image_url", "file_path"})
 # 流式响应事件块在任何 provider 的请求体里都非法，无条件丢弃。
 _STREAM_EVENT_CONTENT_BLOCK_TYPES = frozenset(
     {
@@ -130,6 +140,10 @@ LLM_AUTH_ERROR_TEXT = "当前模型账户认证失败，请检查 API Key 是否
 LLM_BUSY_ERROR_TEXT = "服务暂时繁忙，请稍后重试。"
 LLM_GENERIC_ERROR_TEXT = "抱歉，服务暂时不可用，请稍后重试。"
 LLM_CIRCUIT_BREAKER_TEXT = "服务连续失败过多，熔断器已触发，请稍后再试。"
+LLM_IMAGE_BLOCK_DROPPED_TEXT = (
+    "本次请求中的图片没有真正发送给模型（图片内容块被协议层丢弃），"
+    "为避免返回未看到图片的错误结果，本次运行已终止。请重试；若持续出现请联系管理员。"
+)
 LLM_PUBLIC_ERROR_TEXTS = frozenset(
     {
         LLM_QUOTA_ERROR_TEXT,
@@ -137,6 +151,7 @@ LLM_PUBLIC_ERROR_TEXTS = frozenset(
         LLM_BUSY_ERROR_TEXT,
         LLM_GENERIC_ERROR_TEXT,
         LLM_CIRCUIT_BREAKER_TEXT,
+        LLM_IMAGE_BLOCK_DROPPED_TEXT,
     }
 )
 
@@ -360,20 +375,47 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return False
 
     @staticmethod
+    def _current_turn_index(messages: Any) -> int | None:
+        """Return the index of the human message that belongs to the current turn.
+
+        Mirrors ``FilePathImageMiddleware`` / ``VisionCapabilityMiddleware``:
+        the last ``HumanMessage`` that is not the injected dynamic-context
+        reminder.  Historical turns legitimately keep ``file_path`` references
+        (they are re-read on demand via ``view_image``), so only blocks dropped
+        from *this* turn mean the user's fresh image never reached the model.
+        """
+        for index in range(len(messages) - 1, -1, -1):
+            candidate = messages[index]
+            if not isinstance(candidate, HumanMessage):
+                continue
+            kwargs = getattr(candidate, "additional_kwargs", None) or {}
+            if kwargs.get("dynamic_context_reminder"):
+                continue
+            return index
+        return None
+
+    @staticmethod
     def _drop_unrequestable_content_blocks(
         messages: Any,
         *,
         anthropic: bool,
-    ) -> tuple[list[Any], Counter[str], list[int]]:
+        current_turn_index: int | None = None,
+    ) -> tuple[list[Any], Counter[str], list[int], Counter[str]]:
         """Drop content blocks that must never be replayed in a request.
 
         Streaming events (``input_json_delta`` and friends) are always invalid.
         For Anthropic models every block outside the request-side whitelist is
         dropped as well.  Messages are copied, so the caller's list — and the
         checkpoint it came from — is never mutated.
+
+        Returns the cleaned messages plus three diagnostics: per-type drop
+        counts, the affected message indices, and — separately — the image
+        blocks dropped from the *current turn*, which callers must treat as a
+        hard failure instead of a silent downgrade.
         """
         dropped: Counter[str] = Counter()
         dropped_indices: list[int] = []
+        dropped_current_turn_images: Counter[str] = Counter()
         cleaned: list[Any] = []
         for index, message in enumerate(messages):
             content = getattr(message, "content", None)
@@ -392,6 +434,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 )
                 if unrequestable:
                     dropped[block_type] += 1
+                    if index == current_turn_index and _is_image_block(block, block_type):
+                        dropped_current_turn_images[block_type] += 1
                     if not dropped_indices or dropped_indices[-1] != index:
                         dropped_indices.append(index)
                     continue
@@ -401,7 +445,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 continue
             copy = getattr(message, "model_copy", None)
             cleaned.append(copy(update={"content": kept}) if callable(copy) else message)
-        return cleaned, dropped, dropped_indices
+        return cleaned, dropped, dropped_indices, dropped_current_turn_images
 
     @staticmethod
     def _filter_request_messages(request: ModelRequest) -> ModelRequest:
@@ -416,6 +460,10 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         The stored history keeps everything, which is what lets an already
         poisoned thread send again without deleting any message.
+
+        Dropping an *image* block from the current turn is never silent: the
+        run fails instead, because a 200 response from a model that never saw
+        the attachment is worse than an explicit error.
         """
         messages = getattr(request, "messages", None)
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -426,10 +474,11 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         if hasattr(context, "get"):
             thread_id = context.get("thread_id")
         anthropic = LLMErrorHandlingMiddleware._request_targets_anthropic(request)
-        cleaned, dropped, dropped_indices = (
+        cleaned, dropped, dropped_indices, dropped_turn_images = (
             LLMErrorHandlingMiddleware._drop_unrequestable_content_blocks(
                 messages,
                 anthropic=anthropic,
+                current_turn_index=LLMErrorHandlingMiddleware._current_turn_index(messages),
             )
         )
         if dropped:
@@ -443,6 +492,17 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 dropped_indices,
                 len(messages),
                 anthropic,
+            )
+        if dropped_turn_images:
+            logger.error(
+                "Image content block(s) from the current turn would not reach the model "
+                "(types=%s anthropic=%s); failing the run instead of sending a "
+                "request the model cannot see the image in.",
+                dict(sorted(dropped_turn_images.items())),
+                anthropic,
+            )
+            raise LLMCallFailedError(
+                LLM_IMAGE_BLOCK_DROPPED_TEXT, reason="image_block_dropped"
             )
         filtered = drop_unactionable_assistant_messages(
             cleaned,
@@ -754,6 +814,20 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
 def _matches_any(detail: str, patterns: tuple[str, ...]) -> bool:
     return any(pattern in detail for pattern in patterns)
+
+
+def _is_image_block(block: Any, block_type: Any) -> bool:
+    """Return True when a content block carries image payload for the model."""
+    if not isinstance(block_type, str) or block_type not in _IMAGE_CONTENT_BLOCK_TYPES:
+        return False
+    if block_type != "file_path":
+        return True
+    if not isinstance(block, dict):
+        return False
+    # ``file_path`` only counts as an image when the reference points at one;
+    # other attachments are ordinary sandbox references.
+    suffix = Path(str(block.get("path") or "")).suffix.lower()
+    return suffix in VIEWABLE_IMAGE_EXTENSIONS
 
 
 def _usage_value(usage: dict[str, Any], *keys: str) -> Any:

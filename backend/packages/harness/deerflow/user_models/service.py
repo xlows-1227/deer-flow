@@ -20,8 +20,11 @@ from deerflow.user_models.secrets import ModelSecretStore
 
 logger = logging.getLogger(__name__)
 
+_CHAT_OPENAI_USE = "langchain_openai:ChatOpenAI"
+
 # Wire format per thinking protocol: (enabled settings, disabled settings).
 # Only providers using langchain_openai:ChatOpenAI accept `extra_body`.
+# The protocol itself is derived from the provider, never chosen by the user.
 _THINKING_PROTOCOL_SETTINGS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
     "qwen": (
         {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}},
@@ -29,76 +32,31 @@ _THINKING_PROTOCOL_SETTINGS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = 
     ),
 }
 
-# 保存时若 provider/协议组合无法下发对应参数，保留用户选择，只返回提示；
-# 实际是否发送由 create_chat_model 决定。
-THINKING_UNSUPPORTED_WARNING = "当前 provider 不支持思考参数，运行时不会下发思考参数。"
-THINKING_PROTOCOL_MISSING_WARNING = (
-    "未选择思考协议，运行时不会下发思考参数；如需下发，请选择 vLLM 模板。"
-)
-REASONING_EFFORT_UNSUPPORTED_WARNING = (
-    "当前 provider 不支持 reasoning_effort 参数，运行时不会下发该参数。"
-)
 
-
-def _provider_use_is_openai_compatible(provider: str) -> bool:
+def _provider_uses_chat_openai(provider: str) -> bool:
     """Whether the provider uses ``langchain_openai:ChatOpenAI``.
 
     Only this family accepts the ``extra_body`` / ``reasoning_effort`` fields
     that user models rely on to turn thinking on and off.
     """
-    return PROVIDER_USE_MAP.get(provider) == "langchain_openai:ChatOpenAI"
+    return PROVIDER_USE_MAP.get(provider) == _CHAT_OPENAI_USE
 
 
-def _can_send_thinking(provider: str, thinking_protocol: str) -> bool:
-    """Thinking needs both an OpenAI-compatible provider and a protocol mapping."""
-    return (
-        _provider_use_is_openai_compatible(provider)
-        and thinking_protocol in _THINKING_PROTOCOL_SETTINGS
-    )
+def derive_thinking_protocol(provider: str) -> str:
+    """Return the thinking wire format implied by the provider.
 
-
-def _can_send_reasoning_effort(provider: str) -> bool:
-    """``reasoning_effort`` is dropped for the Anthropic family."""
-    return _provider_use_is_openai_compatible(provider)
-
-
-def _normalize_capability_flags(
-    provider: str,
-    thinking_protocol: str,
-    supports_thinking: bool,
-    supports_reasoning_effort: bool,
-    *,
-    name: str,
-) -> tuple[bool, bool, list[str]]:
-    """Keep user-selected capability flags and explain when they cannot be sent.
-
-    The UI is allowed to enable any mode; the model factory is responsible for
-    dropping parameters the provider/protocol cannot honor. This helper only
-    produces user-facing warnings so the choice is not changed silently.
+    The protocol used to be a user-selectable field, which let rows store a
+    combination the provider could never honour (e.g. anthropic + qwen) and
+    then fail silently. It is now a provider property: OpenAI-compatible
+    gateways get the vLLM/Qwen ``enable_thinking`` switch, every other family
+    keeps the provider defaults.
     """
-    warnings: list[str] = []
-    if supports_thinking and not _can_send_thinking(provider, thinking_protocol):
-        warnings.append(
-            THINKING_PROTOCOL_MISSING_WARNING
-            if _provider_use_is_openai_compatible(provider)
-            else THINKING_UNSUPPORTED_WARNING
-        )
-        logger.warning(
-            "User model %r: provider %r with thinking_protocol %r cannot send "
-            "thinking parameters; the request will run in non-thinking mode.",
-            name,
-            provider,
-            thinking_protocol,
-        )
-    if supports_reasoning_effort and not _can_send_reasoning_effort(provider):
-        warnings.append(REASONING_EFFORT_UNSUPPORTED_WARNING)
-        logger.warning(
-            "User model %r: provider %r drops reasoning_effort; "
-            "the parameter will not be sent.",
-            name,
-            provider,
-        )
-    return supports_thinking, supports_reasoning_effort, warnings
+    return "qwen" if _provider_uses_chat_openai(provider) else "none"
+
+
+def derive_supports_reasoning_effort(provider: str) -> bool:
+    """Whether ``reasoning_effort`` can reach the provider at all."""
+    return _provider_uses_chat_openai(provider)
 
 
 class UserModelValidationError(ValueError):
@@ -149,18 +107,22 @@ def _apply_default_max_tokens(kwargs: dict[str, Any], *, supports_thinking: bool
 
 
 def _record_from_row(row: dict[str, Any]) -> UserModelRecord:
+    provider = row["provider"]
     return UserModelRecord(
         id=row["id"],
         user_id=row["user_id"],
         name=row["name"],
         display_name=row.get("display_name"),
-        provider=row["provider"],
+        provider=provider,
         model=row["model"],
         base_url=row.get("base_url"),
         enabled=bool(row.get("enabled", True)),
         supports_thinking=bool(row.get("supports_thinking", False)),
-        supports_reasoning_effort=bool(row.get("supports_reasoning_effort", False)),
-        thinking_protocol=row.get("thinking_protocol") or "none",
+        # Derived capabilities are reported as they will behave at runtime
+        # instead of echoing whatever a legacy row happens to store.
+        supports_reasoning_effort=derive_supports_reasoning_effort(provider),
+        supports_vision=bool(row.get("supports_vision", False)),
+        thinking_protocol=derive_thinking_protocol(provider),
         has_api_key=bool(row.get("api_key_ref")),
         api_key_last_four=row.get("api_key_last_four"),
         created_at=row.get("created_at").isoformat() if row.get("created_at") else None,
@@ -193,44 +155,46 @@ def to_model_config(row: dict[str, Any], *, secret_store: ModelSecretStore | Non
     # get the same default so TokenUsageMiddleware can min(remaining, cap).
     # Thinking models receive a larger budget because reasoning tokens and the
     # answer share the same completion cap.
-    supports_thinking = bool(row.get("supports_thinking", True))
+    # Default matches the column default (false): an undeclared row is not
+    # allowed to send thinking parameters.
+    supports_thinking = bool(row.get("supports_thinking", False))
     _apply_default_max_tokens(kwargs, supports_thinking=supports_thinking)
 
     kwargs["supports_thinking"] = supports_thinking
-    kwargs["supports_reasoning_effort"] = bool(row.get("supports_reasoning_effort", True))
+    # `reasoning_effort` is only deliverable on the ChatOpenAI family; the
+    # legacy column is not authoritative for this capability.
+    kwargs["supports_reasoning_effort"] = derive_supports_reasoning_effort(provider)
+    kwargs["supports_vision"] = bool(row.get("supports_vision", False))
 
     supported_efforts = _normalize_supported_reasoning_efforts(row.get("supported_reasoning_efforts"))
     if supported_efforts:
         kwargs["supported_reasoning_efforts"] = supported_efforts
 
-    protocol = row.get("thinking_protocol") or "none"
-    protocol_settings = _THINKING_PROTOCOL_SETTINGS.get(protocol)
-    if protocol_settings is not None:
-        if not supports_thinking:
-            _warn_protocol_conflict(row["name"], protocol)
-        elif PROVIDER_USE_MAP[provider] != "langchain_openai:ChatOpenAI":
-            logger.warning(
-                "User model %r has thinking_protocol=%r but provider %r does not use ChatOpenAI; "
-                "thinking parameters will not be sent.",
-                row["name"],
-                protocol,
-                provider,
-            )
-        else:
-            enabled_settings, disabled_settings = protocol_settings
-            kwargs["when_thinking_enabled"] = enabled_settings
-            kwargs["when_thinking_disabled"] = disabled_settings
+    # The thinking wire format follows the provider (see
+    # `derive_thinking_protocol`); the stored `thinking_protocol` column is
+    # ignored so a legacy row cannot produce an unsendable combination.
+    protocol_settings = _THINKING_PROTOCOL_SETTINGS.get(derive_thinking_protocol(provider))
+    if protocol_settings is None:
+        # e.g. Anthropic: thinking is a native `thinking` field that per-user
+        # models do not configure, so there is nothing to send. This is the
+        # expected behaviour, not a misconfiguration.
+        logger.debug(
+            "User model %r: provider %r has no chat_template_kwargs thinking switch; "
+            "no thinking parameters will be sent.",
+            row["name"],
+            provider,
+        )
+    elif not supports_thinking:
+        logger.debug(
+            "User model %r: thinking is disabled; no thinking parameters will be sent.",
+            row["name"],
+        )
+    else:
+        enabled_settings, disabled_settings = protocol_settings
+        kwargs["when_thinking_enabled"] = enabled_settings
+        kwargs["when_thinking_disabled"] = disabled_settings
 
     return ModelConfig(**kwargs)
-
-
-def _warn_protocol_conflict(name: str, protocol: str) -> None:
-    logger.warning(
-        "User model %r has thinking_protocol=%r but supports_thinking is false; "
-        "no thinking parameters will be sent to the provider.",
-        name,
-        protocol,
-    )
 
 
 class UserModelService:
@@ -244,24 +208,13 @@ class UserModelService:
 
     async def create_model(self, user_id: str, payload: UserModelCreateRequest) -> UserModelRecord:
         name = payload.name.strip()
-        # 未显式声明能力时，默认值按 provider/协议组合的真实能力决定，
-        # 避免新模型默认打开一个发不出去的开关。
-        can_send_thinking = _can_send_thinking(payload.provider, payload.thinking_protocol)
-        can_send_effort = _can_send_reasoning_effort(payload.provider)
+        # 未显式声明「支持思考」时，默认值按 provider 的真实能力决定，
+        # 避免新模型默认打开一个发不出去的开关。推理力度与思考协议由
+        # provider 推导，请求里的旧字段一律忽略。
         supports_thinking = (
-            payload.supports_thinking if payload.supports_thinking is not None else can_send_thinking
-        )
-        supports_reasoning_effort = (
-            payload.supports_reasoning_effort
-            if payload.supports_reasoning_effort is not None
-            else can_send_effort
-        )
-        supports_thinking, supports_reasoning_effort, warnings = _normalize_capability_flags(
-            payload.provider,
-            payload.thinking_protocol,
-            supports_thinking,
-            supports_reasoning_effort,
-            name=name,
+            payload.supports_thinking
+            if payload.supports_thinking is not None
+            else _provider_uses_chat_openai(payload.provider)
         )
         values: dict[str, Any] = {
             "user_id": user_id,
@@ -272,21 +225,19 @@ class UserModelService:
             "base_url": (payload.base_url or DEFAULT_BASE_URLS[payload.provider]).strip() or None,
             "enabled": payload.enabled,
             "supports_thinking": supports_thinking,
-            "supports_reasoning_effort": supports_reasoning_effort,
-            "thinking_protocol": payload.thinking_protocol,
+            "supports_reasoning_effort": derive_supports_reasoning_effort(payload.provider),
+            "supports_vision": bool(payload.supports_vision),
         }
         api_key = (payload.api_key or "").strip()
         if api_key:
             values["api_key_ref"] = self._secrets.encrypt_api_key(api_key)
             values["api_key_last_four"] = _last_four(api_key)
-        if values["thinking_protocol"] != "none" and not values["supports_thinking"]:
-            _warn_protocol_conflict(values["name"], values["thinking_protocol"])
         try:
             row = await self._repo.create(values)
         except ValueError as exc:
             raise UserModelValidationError(str(exc)) from exc
         invalidate_user_model_cache(user_id)
-        return _record_from_row(row).model_copy(update={"capability_warnings": warnings})
+        return _record_from_row(row)
 
     async def update_model(self, user_id: str, model_id: str, payload: UserModelUpdateRequest) -> UserModelRecord:
         existing = await self._repo.get(model_id, user_id=user_id)
@@ -306,43 +257,15 @@ class UserModelService:
             values["base_url"] = payload.base_url.strip() or None
         if payload.enabled is not None:
             values["enabled"] = payload.enabled
-        if payload.thinking_protocol is not None:
-            values["thinking_protocol"] = payload.thinking_protocol
 
-        # 保留用户选择的能力开关；provider/协议无法下发时只返回警告，
-        # 实际参数发送由 create_chat_model 决定。
+        # 「支持思考」仍是用户开关；推理力度与思考协议由 provider 推导，
+        # 请求里的旧字段一律忽略（老客户端不会 400）。
+        if payload.supports_thinking is not None:
+            values["supports_thinking"] = payload.supports_thinking
+        if payload.supports_vision is not None:
+            values["supports_vision"] = payload.supports_vision
         provider = str(values.get("provider") or existing["provider"])
-        effective_name = str(values.get("name") or existing["name"])
-        effective_protocol = str(
-            values.get("thinking_protocol") or existing.get("thinking_protocol") or "none"
-        )
-        effective_thinking = (
-            payload.supports_thinking
-            if payload.supports_thinking is not None
-            else bool(existing.get("supports_thinking", False))
-        )
-        effective_effort = (
-            payload.supports_reasoning_effort
-            if payload.supports_reasoning_effort is not None
-            else bool(existing.get("supports_reasoning_effort", False))
-        )
-        supports_thinking, supports_reasoning_effort, warnings = _normalize_capability_flags(
-            provider,
-            effective_protocol,
-            effective_thinking,
-            effective_effort,
-            name=effective_name,
-        )
-        values["supports_thinking"] = supports_thinking
-        values["supports_reasoning_effort"] = supports_reasoning_effort
-
-        if values.get("thinking_protocol", existing.get("thinking_protocol") or "none") != "none" and not values[
-            "supports_thinking"
-        ]:
-            _warn_protocol_conflict(
-                effective_name,
-                str(values.get("thinking_protocol") or existing.get("thinking_protocol") or "none"),
-            )
+        values["supports_reasoning_effort"] = derive_supports_reasoning_effort(provider)
 
         api_key = payload.api_key
         if api_key is not None:
@@ -359,7 +282,7 @@ class UserModelService:
         if row is None:
             raise UserModelNotFoundError(f"Model {model_id!r} not found")
         invalidate_user_model_cache(user_id)
-        return _record_from_row(row).model_copy(update={"capability_warnings": warnings})
+        return _record_from_row(row)
 
     async def learn_supported_reasoning_efforts(
         self,

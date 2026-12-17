@@ -27,12 +27,17 @@ class UserModelRow(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     supports_thinking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     supports_reasoning_effort: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Whether the model accepts image inputs directly. Off by default: a
+    # text-only model must not be handed images it would silently drop.
+    supports_vision: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # JSON array of effort labels the target model accepts (e.g. ["low","medium","xhigh"]).
     # NULL means "not declared" and lets the factory fall back to protocol defaults.
     supported_reasoning_efforts: Mapped[str | None] = mapped_column(Text)
-    # How DeerFlow should tell the provider to switch thinking on/off.
+    # Legacy: how DeerFlow tells the provider to switch thinking on/off.
     # "none" keeps the provider defaults; "qwen" sends
     # extra_body.chat_template_kwargs.enable_thinking (vLLM / Qwen template).
+    # The wire format is now derived from the provider — the stored value is
+    # kept for compatibility only and is not read as the source of truth.
     thinking_protocol: Mapped[str] = mapped_column(String(32), nullable=False, default="none", server_default="none")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now, onupdate=_now)
