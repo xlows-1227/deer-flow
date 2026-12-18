@@ -9,27 +9,22 @@ ARG BASE_IMAGE=enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-o
 FROM ${BASE_IMAGE}
 
 USER root
+ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
+ARG PIP_TRUSTED_HOST=mirrors.aliyun.com
 
-# System deps: Graphviz rendering, CJK/emoji fonts for PPT and charts
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    graphviz \
-    fontconfig \
-    fonts-noto-cjk \
-    fonts-noto-color-emoji \
-    && rm -rf /var/lib/apt/lists/*
+USER root
 
-# Python packages — split layers so enhancing deps can rebuild without reinstalling base
-# PIP_INDEX_URL is optional: pass --build-arg when the default PyPI index is slow
-# or unreachable from the build host, e.g.
-#   docker build --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ ...
-ARG PIP_INDEX_URL=
+ENV PIP_PROGRESS_BAR=off \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10 \
+    CI=1
+
 COPY requirements-base.txt /tmp/requirements-base.txt
 COPY requirements-enhanced.txt /tmp/requirements-enhanced.txt
-RUN PIP_ARGS=""; \
-    if [ -n "$PIP_INDEX_URL" ]; then PIP_ARGS="--index-url $PIP_INDEX_URL --timeout 60"; fi; \
-    pip install --no-cache-dir $PIP_ARGS -r /tmp/requirements-base.txt \
-    && pip install --no-cache-dir $PIP_ARGS -r /tmp/requirements-enhanced.txt \
-    && rm /tmp/requirements-*.txt
-
-# Do not set USER gem here: upstream entrypoint creates the gem user at runtime.
-# Leaving the image default user lets /opt/gem/run.sh bootstrap correctly.
+RUN pip install --no-cache-dir --progress-bar off -v \
+        -i "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        -r /tmp/requirements-base.txt \
+    && pip install --no-cache-dir --progress-bar off -v \
+        -i "${PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}" \
+        -r /tmp/requirements-enhanced.txt
