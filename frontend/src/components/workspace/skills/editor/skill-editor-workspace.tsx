@@ -46,6 +46,8 @@ import {
   draftPathExists,
   findWorkspaceSkillMdPath,
   getCurrentDirectory,
+  getLocallyEditedPaths,
+  markLocalFileEdited,
   readLocalFileContent,
   remapPathUnderPrefix,
   removeLocalDirectory,
@@ -132,6 +134,20 @@ function getSkillNameFromDraft(draft: SkillLocalDraft, fallback: string) {
   const content = skillMdPath ? draft.files[skillMdPath] : "";
   const parsed = parseSkillMarkdown(content ?? "");
   return parsed.name?.trim() ?? draft.skillName ?? fallback;
+}
+
+/**
+ * Editor paths live under `skills/<skillName>/...` after reorganization, while
+ * thread imports are keyed by the pre-reorganization path `skills/...`. Map the
+ * local-edit markers back so imports can recognise them.
+ */
+function toImportSpacePath(path: string, skillName: string | null | undefined) {
+  const normalized = path.replace(/\\/g, "/");
+  if (!skillName) return normalized;
+  const prefix = `skills/${skillName}/`;
+  return normalized.startsWith(prefix)
+    ? `skills/${normalized.slice(prefix.length)}`
+    : normalized;
 }
 
 function remapPathToSkillFolder(
@@ -870,8 +886,28 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
         return [];
       }
       try {
-        const preservePaths = new Set(
-          openTabsRef.current.filter((tab) => tab.dirty).map((tab) => tab.path),
+        const draftSkillName = draftRef.current.skillName ?? skillName;
+        // `dirty` only covers unsaved tabs; once saved the tab is clean again,
+        // so local ownership is tracked by the draft's edited-path markers.
+        const preservePaths = new Set<string>();
+        for (const tab of openTabsRef.current) {
+          if (tab.dirty) {
+            preservePaths.add(toImportSpacePath(tab.path, draftSkillName));
+          }
+        }
+        for (const path of getLocallyEditedPaths(draftRef.current)) {
+          preservePaths.add(toImportSpacePath(path, draftSkillName));
+        }
+        // Tabs are keyed by the reorganized path, so map them back before
+        // deciding whether an import may refresh their content.
+        const preservedTabPaths = new Set(
+          openTabsRef.current
+            .filter(
+              (tab) =>
+                tab.dirty ||
+                preservePaths.has(toImportSpacePath(tab.path, draftSkillName)),
+            )
+            .map((tab) => tab.path),
         );
         const result = await importThreadOutputsIntoDraft({
           threadId,
@@ -885,6 +921,11 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
           },
         });
         if (result.importedPaths.length === 0 && !result.didScrub) return [];
+        if (result.truncatedPaths.length > 0) {
+          toast.warning(
+            `以下文件超过 5MB，仅导入前 256KB：${result.truncatedPaths.join("、")}`,
+          );
+        }
         const organizedDraft = normalizeSkillEditorDraft(
           result.draft,
           skillName,
@@ -907,7 +948,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
         }
         setOpenTabs((current) =>
           current.map((tab) => {
-            if (tab.dirty || preservePaths.has(tab.path)) return tab;
+            if (tab.dirty || preservedTabPaths.has(tab.path)) return tab;
             const nextPath = remapPathToSkillFolder(
               tab.path,
               result.draft.skillName,
@@ -977,10 +1018,26 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
     }
   }
 
+  function handleChangeContent(path: string, content: string) {
+    setOpenTabs((current) =>
+      current.map((tab) =>
+        tab.path === path ? { ...tab, content, dirty: true } : tab,
+      ),
+    );
+    // Persist the ownership marker immediately: `dirty` disappears as soon as
+    // the user saves, but the local copy must keep winning over thread imports.
+    setDraft((current) => markLocalFileEdited(current, path));
+  }
+
   function handleSaveFile(path: string) {
     const tab = openTabs.find((item) => item.path === path);
     if (!tab) return;
-    setDraft((current) => updateLocalFileContent(current, path, tab.content));
+    setDraft((current) =>
+      markLocalFileEdited(
+        updateLocalFileContent(current, path, tab.content),
+        path,
+      ),
+    );
     setOpenTabs((current) =>
       current.map((item) =>
         item.path === path ? { ...item, dirty: false } : item,
@@ -998,7 +1055,9 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
   }
 
   async function handleCreateFile(path: string) {
-    setDraft((current) => addLocalFile(current, path, ""));
+    setDraft((current) =>
+      markLocalFileEdited(addLocalFile(current, path), path),
+    );
     setExpandedPaths((current) => {
       const next = new Set(current);
       expandPathAncestors([path]).forEach((item) => next.add(item));
@@ -1038,7 +1097,10 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
     setDraft((current) => {
       let next = current;
       for (const entry of textEntries) {
-        next = addLocalFile(next, entry.path, entry.content);
+        next = markLocalFileEdited(
+          addLocalFile(next, entry.path, entry.content),
+          entry.path,
+        );
       }
       return next;
     });
@@ -1377,15 +1439,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
                         activePath={activeTabPath}
                         onSelectTab={setActiveTabPath}
                         onCloseTab={handleCloseTab}
-                        onChangeContent={(path, content) =>
-                          setOpenTabs((current) =>
-                            current.map((tab) =>
-                              tab.path === path
-                                ? { ...tab, content, dirty: true }
-                                : tab,
-                            ),
-                          )
-                        }
+                        onChangeContent={handleChangeContent}
                         onSave={handleSaveFile}
                         onRefresh={handleRefreshFile}
                       />

@@ -98,6 +98,10 @@ def apply_formatter_to_uvicorn() -> None:
             formatter = handler.formatter
             if isinstance(formatter, PrefixedFormatter):
                 continue
-            if formatter is not None and "asctime" in (formatter._fmt or ""):
+            # A custom formatter may not call ``Formatter.__init__``, so ``_fmt``
+            # can be missing. This runs at import time, where an AttributeError
+            # would abort startup — probe defensively instead.
+            fmt = getattr(formatter, "_fmt", None)
+            if isinstance(fmt, str) and "asctime" in fmt:
                 continue
             handler.setFormatter(PrefixedFormatter(formatter))

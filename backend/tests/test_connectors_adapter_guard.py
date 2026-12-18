@@ -10,8 +10,14 @@ from deerflow.connectors.errors import (
     ConnectorSqlReadOnlyAccountError,
     ConnectorSqlReadOnlyPrivilegeParseError,
     ConnectorSqlReadOnlySessionError,
+    ConnectorValidationError,
 )
-from deerflow.connectors.schemas import ConnectorCredentialRef, ConnectorInstance, DatabasePolicy
+from deerflow.connectors.schemas import (
+    ConnectorCredentialRef,
+    ConnectorInstance,
+    ConnectorRuntimeContext,
+    DatabasePolicy,
+)
 
 
 class _FakeConnection:
@@ -78,6 +84,32 @@ async def test_privilege_probe_reports_write_access():
 
 
 @pytest.mark.asyncio
+async def test_privilege_probe_uses_the_same_parser_as_the_gate():
+    adapter = MySQLConnectorAdapter()
+
+    # ``FILE`` is a write privilege: substring matching on "ALL PRIVILEGES" /
+    # "INSERT" ... used to classify this account as read-only.
+    file_grant = await adapter.probe_account_privileges(
+        _FakeConnection(grants=[["GRANT SELECT, FILE ON *.* TO 'app'@'%'"]])
+    )
+    # A table whose name contains "update" is not a write privilege; the old
+    # substring probe reported "granted" here.
+    update_log = await adapter.probe_account_privileges(
+        _FakeConnection(grants=[["GRANT SELECT ON `update_log`.* TO 'app'@'%'"]])
+    )
+    elevated = await adapter.probe_account_privileges(
+        _FakeConnection(grants=[["GRANT SELECT, PROCESS ON *.* TO 'app'@'%'"]])
+    )
+
+    assert file_grant["write_access"] == "granted"
+    assert "FILE" in file_grant["markers"]
+    assert update_log["write_access"] == "read_only"
+    assert elevated["write_access"] == "unknown"
+    assert elevated["elevated"] == ["PROCESS"]
+
+
+
+@pytest.mark.asyncio
 async def test_starrocks_default_mode_skips_the_unsupported_session_statement():
     conn = _FakeConnection(grants=[["GRANT ALL PRIVILEGES ON `orders`.* TO 'rw'@'%'"]])
 
@@ -135,6 +167,95 @@ async def test_mysql_optional_gate_still_sets_the_session_and_then_checks_the_ac
     assert conn.statements[0] == "SET SESSION TRANSACTION READ ONLY"
     assert conn.committed is True
     assert any(statement.startswith("SHOW GRANTS") for statement in conn.statements)
+
+
+@pytest.mark.asyncio
+async def test_account_gate_rejects_elevated_privileges():
+    conn = _FakeConnection(grants=[["GRANT SELECT, PROCESS ON *.* TO 'ro'@'%'"]])
+
+    with pytest.raises(ConnectorSqlReadOnlyAccountError) as denied:
+        await MySQLConnectorAdapter().assert_read_only_account(conn)
+
+    assert denied.value.code == "connector.sql.read_only_account_not_read_only"
+    assert "PROCESS" in denied.value.message
+
+
+def test_account_privileges_engine_defaults_the_gate_to_on():
+    # StarRocks has no read-only transaction, so the account gate must be the
+    # default rather than an opt-in.
+    bare = ConnectorInstance(
+        id="conn_bare",
+        name="bare",
+        type="starrocks",
+        config={"host": "db", "query_port": 9030, "database": "orders"},
+        credential=ConnectorCredentialRef(provider="inline"),
+        default_policy={},
+    )
+
+    assert StarRocksConnectorAdapter()._require_read_only_account(bare) is True
+    assert MySQLConnectorAdapter()._require_read_only_account(bare) is False
+
+
+class _Rows:
+    def __init__(self, rows) -> None:
+        self._rows = rows
+
+    def keys(self) -> list[str]:
+        return ["v"]
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _QueryConnection(_FakeConnection):
+    def __init__(self, rows, *, grants=None) -> None:
+        super().__init__(grants=grants)
+        self.rows = rows
+        self.driver_sql: list[str] = []
+
+    async def exec_driver_sql(self, sql):
+        self.driver_sql.append(sql)
+        return _Rows(self.rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", ["SELECT ':foo'", "SELECT 'x:abc' AS v", "SELECT '?', ':b' FROM t"])
+async def test_bound_parameter_lookalikes_are_executed_verbatim(sql: str):
+    conn = _QueryConnection(rows=[["ok"]])
+    adapter = MySQLConnectorAdapter(engine_factory=lambda url: _FakeEngine(conn))
+
+    result = await adapter.query(
+        _instance(type_name="mysql", require_read_only_account=False),
+        sql,
+        DatabasePolicy(),
+        ConnectorRuntimeContext(user_id="u1"),
+        secrets={"url": "mysql+asyncmy://u:p@db/orders"},
+    )
+
+    assert result.rows == [["ok"]]
+    # ``exec_driver_sql`` bypasses SQLAlchemy's ``:name`` bind-parameter parsing.
+    assert conn.driver_sql == [sql]
+    # Only the read-only session statement goes through ``execute``.
+    assert conn.statements == ["SET SESSION TRANSACTION READ ONLY"]
+
+
+@pytest.mark.asyncio
+async def test_execute_refuses_the_raw_query_capability():
+    # ``execute()`` must never become a second, guard-free path to raw SQL.
+    adapter = MySQLConnectorAdapter()
+
+    with pytest.raises(ConnectorValidationError) as denied:
+        await adapter.execute(
+            _instance(type_name="mysql", require_read_only_account=False),
+            "database.query",
+            {"sql": "SELECT * FROM orders"},
+            DatabasePolicy(),
+            ConnectorRuntimeContext(user_id="u1"),
+            secrets={"url": "mysql+asyncmy://u:p@db/orders"},
+        )
+
+    assert "query_database" in denied.value.message
+
 
 
 class _FakeEngine:

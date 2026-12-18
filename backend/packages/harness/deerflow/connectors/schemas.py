@@ -83,8 +83,8 @@ class ConnectorTypeDefinition(BaseModel):
     # How this engine enforces read-only execution:
     # - ``session_transaction``: SET SESSION TRANSACTION READ ONLY must succeed.
     # - ``account_privileges``: engine has no usable read-only transaction; the
-    #   SQL guard is the primary control and account privileges can optionally be
-    #   enforced with ``require_read_only_account``.
+    #   SQL guard is the primary control and ``require_read_only_account``
+    #   defaults to ON for these engines (the account is the only guarantee).
     read_only_enforcement: Literal["session_transaction", "account_privileges"] | None = None
     config_schema: dict[str, Any] = Field(default_factory=dict)
     credential_schema: dict[str, Any] = Field(default_factory=dict)
@@ -113,11 +113,15 @@ class DatabasePolicy(BaseModel):
     max_rows: int = Field(default=10000, ge=1)
     statement_timeout_ms: int = Field(default=30000, ge=1)
     allow_multi_statement: bool = False
+    # Row bound. Sticky-OR during merge (a narrower layer cannot disable it), and
+    # an explicit oversized LIMIT is shrunk to ``max_rows`` by the SQL guard.
     require_limit: bool = True
-    # Optional stricter gate. When true, a writable (or unparseable) database
-    # account is rejected even though the SQL guard already only allows SELECT.
-    # Default false: writable accounts may run SELECT; the test response reports
-    # the account's write access as a warning.
+    # Stricter account gate. When true, a writable (or unparseable, or elevated)
+    # database account is rejected even though the SQL guard already only allows
+    # SELECT. Registry default: false for engines with a real read-only session
+    # (MySQL), true for ``account_privileges`` engines (StarRocks) where the
+    # account is the only database-level guarantee. The merge is sticky-OR, so
+    # this can only be turned on, never off from a narrower layer.
     require_read_only_account: bool = False
     # PII masking is NOT implemented. The old ``pii_policy`` field was removed
     # instead of being kept as a switch that nothing reads.
@@ -218,6 +222,10 @@ class SqlAnalysis(BaseModel):
     business_tables: list[str] = Field(default_factory=list)
     system_catalog_tables: list[str] = Field(default_factory=list)
     has_limit: bool = False
+    # ``(start, end, rows)`` source span of every numeric LIMIT literal, so an
+    # explicit huge LIMIT (``LIMIT 18446744073709551615``) can be shrunk to
+    # ``max_rows`` without re-rendering the statement.
+    limit_spans: list[tuple[int, int, int]] = Field(default_factory=list)
 
 
 class SqlSafetyResult(BaseModel):

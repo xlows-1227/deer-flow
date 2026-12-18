@@ -39,6 +39,7 @@ from app.gateway.external.agent_serialization import (
 from app.gateway.external.attachments import (
     AttachmentBudgetError,
     AttachmentRejectedError,
+    MessageUsage,
     count_image_parts,
     prepare_message_content,
 )
@@ -156,7 +157,14 @@ _MAX_MESSAGE_BYTES = 4_000_000  # 4 MB — covers images as data URIs or long te
 
 
 def _content_part_sizes(part: Any) -> int:
-    """Upper-bound byte size estimate for a single multimodal part."""
+    """Upper-bound byte size estimate for a single multimodal part.
+
+    This runs at *schema validation* time, where neither the uploads directory
+    nor the owning user is known, so a ``file_path`` part can only be estimated
+    by its reference. The real (base64) payload sizes are accounted for later in
+    :func:`app.gateway.external.attachments.prepare_message_content`, which
+    reports them through ``MessageUsage``; quota decisions use those numbers.
+    """
     if isinstance(part, TextContentPart):
         return len(part.text.encode("utf-8"))
     if isinstance(part, ImageUrlContentPart):
@@ -761,25 +769,29 @@ def _quota_request_key(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _message_byte_cap(
+def _enforce_input_budget(
     *,
     quota: Any,
-    app_config: AppConfig | None,
-    message_content: Any,
-) -> int:
-    """Size ceiling for one run message.
+    body: AgentRunCreateRequest,
+    usage: MessageUsage | None,
+) -> None:
+    """Judge prompt text and attachments against their own ceilings.
 
-    Text-only turns keep the Agent-level ``max_input_bytes`` quota. An inline
-    image turn is bounded by the same budget the attachment validator uses
-    (``public_api.total_bytes``) so the two limits cannot contradict each
-    other — otherwise a legal 1 MB image would be rejected as ``input_too_large``
-    even though ``image_bytes`` allows 4 MB.
+    Text is bounded by the Agent-level ``max_input_bytes`` quota; attachments
+    are bounded by the ``public_api`` budgets, which
+    ``prepare_message_content`` already enforced on the *real* payload sizes
+    (base64 for images). A single shared switch would let either category lift
+    the other's ceiling — a caller that tightens ``max_input_bytes`` must still
+    be protected even though the message also carries an image.
     """
+    text_bytes = usage.text if usage is not None else body.message_utf8_bytes()
     text_cap = int(getattr(quota, "max_input_bytes", 0) or 0)
-    if count_image_parts(message_content) <= 0:
-        return text_cap
-    budget = getattr(app_config, "public_api", None) or PublicApiConfig()
-    return max(text_cap, int(getattr(budget, "total_bytes", 0)))
+    if text_cap > 0 and text_bytes > text_cap:
+        logger.warning(
+            "public API run rejected: prompt text exceeds max_input_bytes",
+            extra={"text_bytes": text_bytes, "max_input_bytes": text_cap},
+        )
+        raise HTTPException(status_code=413, detail={"code": "input_too_large"})
 
 
 async def _reserve_quota(
@@ -789,16 +801,9 @@ async def _reserve_quota(
     body: AgentRunCreateRequest,
     operation: str,
     run_id: str,
-    app_config: AppConfig | None = None,
-    message_content: Any = None,
+    usage: MessageUsage | None = None,
 ) -> Reservation:
-    quota = context.effective_quota
-    if body.message_utf8_bytes() > _message_byte_cap(
-        quota=quota,
-        app_config=app_config,
-        message_content=message_content,
-    ):
-        raise HTTPException(status_code=413, detail={"code": "input_too_large"})
+    _enforce_input_budget(quota=context.effective_quota, body=body, usage=usage)
     try:
         return await ledger.reserve(
             context,
@@ -899,13 +904,15 @@ async def _prepare_attachments(
     conversation: Any,
     owner_user_id: str,
     app_config: AppConfig | None,
+    usage: MessageUsage | None = None,
 ) -> Any:
     """Resolve ``file_path`` parts and enforce the four attachment budgets.
 
     Runs before the idempotency claim so a rejected reference never burns a
     caller's ``Idempotency-Key``. Image parts are validated here and
     materialised to ``data:`` URIs only at the model boundary, so the persisted
-    history keeps a reference instead of base64.
+    history keeps a reference instead of base64. The real byte usage charged
+    against the budgets is reported through *usage*.
     """
     thread_id = conversation["thread_id"] if isinstance(conversation, dict) else getattr(conversation, "thread_id", None)
     uploads_dir = get_paths().sandbox_uploads_dir(str(thread_id), user_id=owner_user_id) if thread_id else None
@@ -915,6 +922,7 @@ async def _prepare_attachments(
             body.message_as_graph_input(),
             uploads_dir=uploads_dir,
             budget=budget,
+            usage=usage,
         )
     except AttachmentBudgetError as exc:
         raise HTTPException(
@@ -945,6 +953,21 @@ def _vision_unsupported_error(*, model_name: str, image_parts: int) -> HTTPExcep
     )
 
 
+def _model_unavailable_error(*, model_name: str) -> HTTPException:
+    """The published model was deleted/disabled: a lifecycle error, not a capability one."""
+    return HTTPException(
+        status_code=404,
+        detail={
+            "code": "model_unavailable",
+            "message": (
+                f"当前模型 '{model_name}' 已被删除或禁用，本次请求无法执行。"
+                "请由 Agent 所有者改用可用模型后重试。"
+            ),
+            "model": model_name,
+        },
+    )
+
+
 def _ensure_model_supports_images(
     message_content: Any,
     *,
@@ -961,6 +984,15 @@ def _ensure_model_supports_images(
         # nothing to validate against.
         return
     model_config = get_model_config(model_name)
+    if model_config is None:
+        # A deleted/disabled model is a lifecycle problem, not a capability
+        # one: reporting ``vision_not_supported`` would send the caller chasing
+        # the wrong fix and leak a misleading ``supports_vision=false``.
+        logger.warning(
+            "public API run rejected: published model is unavailable",
+            extra={"model": model_name, "error_code": "model_unavailable", "image_parts": image_parts},
+        )
+        raise _model_unavailable_error(model_name=model_name)
     supports_vision = bool(getattr(model_config, "supports_vision", False))
     logger.info(
         "public API run attachment capabilities",
@@ -1005,11 +1037,23 @@ async def _start_public_run(
     if conversation["status"] != "active":
         raise HTTPException(status_code=409, detail={"code": "conversation_closed"})
 
+    message_usage = MessageUsage()
     message_content = await _prepare_attachments(
         body,
         conversation=conversation,
         owner_user_id=scope.owner_user_id,
         app_config=app_config,
+        usage=message_usage,
+    )
+    logger.info(
+        "public API run message size",
+        extra={
+            "agent_id": agent_id,
+            "text_bytes": message_usage.text,
+            "image_bytes": message_usage.image,
+            "video_bytes": message_usage.video,
+            "total_bytes": message_usage.total,
+        },
     )
 
     context = await _resolve_context(
@@ -1057,8 +1101,7 @@ async def _start_public_run(
             body=body,
             operation=operation,
             run_id=run_id,
-            app_config=app_config,
-            message_content=message_content,
+            usage=message_usage,
         )
     except Exception:
         if claimed and idempotency_key is not None:

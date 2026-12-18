@@ -37,7 +37,6 @@ class UserModelRecord(BaseModel):
     # Legacy column, kept for wire compatibility only. The value is derived
     # from the provider, so the persisted column is no longer authoritative.
     thinking_protocol: ThinkingProtocol = "none"
-    capability_warnings: list[str] = Field(default_factory=list)
     has_api_key: bool = False
     api_key_last_four: str | None = None
     created_at: str | None = None

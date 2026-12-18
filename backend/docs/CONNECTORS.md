@@ -232,7 +232,11 @@ Database connectors are read-only. SQL is validated with an AST parser
   `COALESCE`, `IFNULL`, `CAST`, common string/date/JSON functions, window
   functions, ...). Unknown/UDF calls such as `myfunc()` are rejected so a stored
   function body cannot perform DML; side-effecting built-ins (`LOAD_FILE`,
-  `SLEEP`, `BENCHMARK`, `GET_LOCK`, ...) are never allowed;
+  `SLEEP`, `BENCHMARK`, `GET_LOCK`, ...) are never allowed. The call target must
+  be a plain identifier: a quoted name (`` `SLEEP`(5) ``, `` `pwn`(1) ``) or a
+  schema-qualified call (`evil.pwn(1)`, `` `evil`.`pwn`(1) ``) is rejected with
+  `connector.sql.function_not_allowed`, because `sqlglot` drops backticks and the
+  qualifier from the AST;
 - `INSERT` / `UPDATE` / `DELETE` / `MERGE` are rejected with
   `connector.sql.write_disabled` (`allow_write=false`), and DDL with
   `connector.sql.ddl_disabled` (`allow_ddl=false`);
@@ -249,10 +253,16 @@ Stable error codes (HTTP 400): `connector.sql.unparseable`,
 
 Queries are bounded by `max_rows`, `statement_timeout_ms`, and result truncation
 rules. When a top-level `LIMIT` is missing one is appended; a `LIMIT` that only
-exists inside a subquery does not count.
+exists inside a subquery does not count. An explicit oversized `LIMIT` (including
+MySQL's "no limit" idiom `LIMIT 18446744073709551615`) is shrunk to `max_rows` by
+the AST guard, and a top-level `LIMIT` that is not a numeric constant is rejected.
+`require_limit` only ever tightens: the policy merge is sticky-OR, so no instance
+or grant override can switch the row bound off.
 
 Before validation/execution, SQL comments are stripped (`--`, `#`, `/* ... */`)
 while preserving comment-like text inside quoted string/identifier literals.
+Whitespace is collapsed only outside quotes, so a literal such as `'a  b'` reaches
+the database byte-for-byte unchanged.
 
 ### Read-only enforcement per engine
 
@@ -263,27 +273,39 @@ declared as `read_only_enforcement` on the connector type:
 | Engine | `read_only_enforcement` | Query-time behaviour |
 | --- | --- | --- |
 | `mysql` | `session_transaction` | Executes `SET SESSION TRANSACTION READ ONLY` and commits before the `SELECT`. If the statement fails, the query is rejected with `connector.sql.read_only_session_failed`. |
-| `starrocks` | `account_privileges` | Does **not** execute `SET SESSION TRANSACTION READ ONLY` (StarRocks does not support it; its `transaction_read_only` variable is a documented no-op). The SQL guard remains the primary control; queries are not rejected because of the missing transaction statement. Enable `require_read_only_account` for an account-level gate. |
+| `starrocks` | `account_privileges` | Does **not** execute `SET SESSION TRANSACTION READ ONLY` (StarRocks does not support it; its `transaction_read_only` variable is a documented no-op). The SQL guard remains the primary control, so the account-level gate defaults to **on** for this engine (`require_read_only_account: true`). |
 
-### Optional read-only account gate
+### Read-only account gate
 
-Set `require_read_only_account: true` in the connector `default_policy` (default
-`false`) to additionally require the database account itself to be read-only.
+`require_read_only_account` requires the database account itself to be read-only.
+The default is the safest posture of the merged layers: `false` for engines with
+a real read-only session (`mysql`), `true` for `account_privileges` engines
+(`starrocks`), where the account is the only database-level guarantee. The merge
+is sticky-OR, so the switch can be turned on but never off from a narrower
+instance/grant layer.
+
 When enabled, every query runs `SHOW GRANTS` (falling back to
 `SHOW GRANTS FOR CURRENT_USER`) before the `SELECT`:
 
 - any write privilege (`INSERT`/`UPDATE`/`DELETE`/`CREATE`/`DROP`/`ALTER`/
-  `TRUNCATE`/`LOAD`/`GRANT OPTION`/`ALL PRIVILEGES`/...) → rejected with
+  `TRUNCATE`/`LOAD`/`FILE`/`GRANT OPTION`/`ALL PRIVILEGES`/...) → rejected with
   `connector.sql.read_only_account_not_read_only`;
+- an "elevated" privilege (`PROCESS` exposes other sessions' SQL, `LOCK TABLES`
+  can block production writers, `REPLICATION SLAVE`/`REPLICATION REPLICA` can read
+  the binlog) → rejected with the same code;
 - role grant, unknown privilege, empty output, or `SHOW GRANTS` failure →
   rejected with `connector.sql.read_only_privileges_unparseable` (fail-closed).
+
+The parser is shared with the connection-test probe (`privileges.assess_grant_lines`),
+so `GRANT SELECT, FILE ON *.*` counts as writable while a grant on a table that
+happens to be named `update_log` counts as read-only.
 
 There is **no cache**: the check runs on every query, so a DBA revoking
 privileges takes effect on the next query. This costs one extra round trip per
 query and is only paid when the switch is on.
 
-When the switch is off (default), a writable account may still run `SELECT`; the
-connection test reports `write_access: granted` plus a plain-language hint and
+When the switch is off (MySQL default), a writable account may still run `SELECT`;
+the connection test reports `write_access: granted` plus a plain-language hint and
 does not block queries or saving.
 
 ### Connection test privilege report

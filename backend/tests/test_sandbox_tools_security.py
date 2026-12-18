@@ -1341,10 +1341,12 @@ def test_file_operation_lock_memory_cleanup() -> None:
     assert lock_key not in _FILE_OPERATION_LOCKS
 
 
-def test_bash_tool_rebuilds_sandbox_once_after_connection_error(monkeypatch) -> None:
+def test_bash_tool_does_not_replay_a_command_after_connection_error(monkeypatch) -> None:
+    """D3: a `bash` call must never be re-executed on the rebuilt sandbox."""
     from deerflow.sandbox.exceptions import SandboxUnavailableError
 
     attempts: list[str] = []
+    recovered: list[str] = []
 
     class DeadSandbox:
         id = "sandbox-dead"
@@ -1360,6 +1362,10 @@ def test_bash_tool_rebuilds_sandbox_once_after_connection_error(monkeypatch) -> 
             attempts.append("rebuilt")
             return "recovered-output"
 
+    def recover(sandbox_id: str):
+        recovered.append(sandbox_id)
+        return RebuiltSandbox()
+
     runtime = SimpleNamespace(
         state={"sandbox": {"sandbox_id": "sandbox-dead"}},
         context={"thread_id": "thread-1"},
@@ -1368,15 +1374,235 @@ def test_bash_tool_rebuilds_sandbox_once_after_connection_error(monkeypatch) -> 
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: DeadSandbox())
     monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
     monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
-    monkeypatch.setattr(
-        "deerflow.sandbox.tools.get_sandbox_provider",
-        lambda: SimpleNamespace(recover=lambda sandbox_id: RebuiltSandbox()),
-    )
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace(recover=recover))
 
     result = bash_tool.func(runtime=runtime, description="run", command="echo hi")
 
-    assert result == "recovered-output"
+    assert result.startswith("Error: ")
+    assert "not replayed" in result
+    assert "not idempotent" in result
+    # The command ran at most once, and the container was still healed so the
+    # next tool call finds a live sandbox.
+    assert attempts == ["dead"]
+    assert recovered == ["sandbox-dead"]
+
+
+def test_bash_tool_reports_unknown_outcome_for_a_timeout(monkeypatch) -> None:
+    """A timeout means the command may have run: the error must say so."""
+    import httpx
+
+    class SlowSandbox:
+        id = "sandbox-slow"
+
+        def execute_command(self, command: str) -> str:
+            raise httpx.ReadTimeout("timed out")
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-slow"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: SlowSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace(recover=lambda sandbox_id: None))
+
+    result = bash_tool.func(runtime=runtime, description="run", command="sleep 5")
+
+    assert result.startswith("Error: ")
+    assert "outcome is unknown" in result
+
+
+def test_write_file_append_is_not_replayed_after_connection_error(monkeypatch) -> None:
+    """D3: appending twice after a rebuild duplicates the appended content."""
+    from deerflow.sandbox.exceptions import SandboxUnavailableError
+
+    writes: list[str] = []
+
+    class DeadSandbox:
+        id = "sandbox-dead"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            writes.append(content)
+            raise SandboxUnavailableError("connection reset", sandbox_id=self.id)
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-dead"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: DeadSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr(
+        "deerflow.sandbox.tools.get_sandbox_provider",
+        lambda: SimpleNamespace(recover=lambda sandbox_id: SimpleNamespace(id=sandbox_id, write_file=lambda *a, **k: None)),
+    )
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="append once",
+        path="/mnt/user-data/workspace/log.txt",
+        content="line\n",
+        append=True,
+    )
+
+    assert result.startswith("Error: ")
+    assert "not replayed" in result
+    assert writes == ["line\n"]
+
+
+def test_write_file_overwrite_still_retries_once_after_connection_error(monkeypatch) -> None:
+    """Full overwrites are idempotent and keep the transparent retry."""
+    from deerflow.sandbox.exceptions import SandboxUnavailableError
+
+    attempts: list[str] = []
+
+    class DeadSandbox:
+        id = "sandbox-dead"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            attempts.append("dead")
+            raise SandboxUnavailableError("connection refused", sandbox_id=self.id)
+
+    class RebuiltSandbox:
+        id = "sandbox-dead"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            attempts.append("rebuilt")
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-dead"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: DeadSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace(recover=lambda sandbox_id: RebuiltSandbox()))
+
+    result = write_file_tool.func(runtime=runtime, description="overwrite", path="/mnt/user-data/workspace/out.txt", content="body")
+
+    assert result == "OK"
     assert attempts == ["dead", "rebuilt"]
+
+
+def test_str_replace_writes_to_the_rebuilt_sandbox(monkeypatch) -> None:
+    """D2: after the read rebuilds the container, the write must follow it."""
+
+    from deerflow.sandbox.exceptions import SandboxUnavailableError
+
+    class DeadSandbox:
+        id = "sandbox-1"
+
+        def read_file(self, path: str) -> str:
+            raise SandboxUnavailableError("connection refused", sandbox_id=self.id)
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            raise AssertionError("the stale handle must never be written to")
+
+    class RebuiltSandbox:
+        def __init__(self) -> None:
+            self.id = "sandbox-1"
+            self.content = "alpha\nbeta\n"
+            self.writes: list[str] = []
+
+        def read_file(self, path: str) -> str:
+            return self.content
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            self.writes.append(content)
+            self.content = content
+
+    rebuilt = RebuiltSandbox()
+    current = {"handle": DeadSandbox()}
+
+    def recover(sandbox_id: str):
+        current["handle"] = rebuilt
+        return rebuilt
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-1"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: current["handle"])
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace(recover=recover))
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="replace on rebuilt sandbox",
+        path="/mnt/user-data/workspace/shared.txt",
+        old_str="alpha",
+        new_str="ALPHA",
+    )
+
+    assert result == "OK"
+    assert rebuilt.writes == ["ALPHA\nbeta\n"]
+    assert rebuilt.content == "ALPHA\nbeta\n"
+
+
+def test_str_replace_redoes_read_modify_write_when_the_sandbox_changes(monkeypatch) -> None:
+    """D2: a container swap between read and write triggers a full redo."""
+
+    class StableSandbox:
+        def __init__(self, sandbox_id: str, content: str) -> None:
+            self.id = sandbox_id
+            self.content = content
+            self.reads = 0
+            self.writes: list[str] = []
+
+        def read_file(self, path: str) -> str:
+            self.reads += 1
+            return self.content
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            self.writes.append(content)
+            self.content = content
+
+    old = StableSandbox("sandbox-1", "alpha\n")
+    new = StableSandbox("sandbox-1", "alpha\nbeta\n")
+    # One lookup for the initial sandbox handle, then per attempt: current
+    # handle + the post-read probe that notices the swap.
+    handles = [old, old, new, new, new]
+
+    def ensure(runtime):
+        return handles.pop(0)
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-1"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", ensure)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace())
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="replace while the container is swapped",
+        path="/mnt/user-data/workspace/shared.txt",
+        old_str="alpha",
+        new_str="ALPHA",
+    )
+
+    assert result == "OK"
+    assert old.reads == 1
+    assert old.writes == []
+    assert new.reads == 1
+    assert new.writes == ["ALPHA\nbeta\n"]
+    assert new.content == "ALPHA\nbeta\n"
+
+
+def test_str_replace_does_not_report_success_on_an_empty_read(monkeypatch) -> None:
+    class EmptySandbox:
+        id = "sandbox-empty"
+
+        def read_file(self, path: str) -> str:
+            return ""
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            raise AssertionError("nothing to write")
+
+    runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sandbox-empty"}}, context={"thread_id": "thread-1"}, config={})
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: EmptySandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: SimpleNamespace())
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="replace in an empty file",
+        path="/mnt/user-data/workspace/empty.txt",
+        old_str="alpha",
+        new_str="ALPHA",
+    )
+
+    assert result.startswith("Error: ")
+    assert "empty or unreadable" in result
 
 
 def test_bash_tool_reports_unavailable_when_rebuild_fails(monkeypatch) -> None:
@@ -1405,7 +1631,7 @@ def test_bash_tool_reports_unavailable_when_rebuild_fails(monkeypatch) -> None:
 
     assert result.startswith("Error: ")
     assert "unavailable" in result.lower()
-    assert "could not be rebuilt" in result
+    assert "not replayed" in result
 
 # ---------- skill writes route through gateway skill storage ----------
 

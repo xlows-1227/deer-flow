@@ -8,6 +8,8 @@ import {
   createRequestGate,
   importThreadOutputsIntoDraft,
   isImportableSandboxPath,
+  MAX_IMPORT_TEXT_BYTES,
+  MAX_IMPORT_TEXT_KEEP_BYTES,
   sandboxPathToWorkspacePath,
   scrubPollutedMountPathsFromDraft,
 } from "@/components/workspace/skills/ai-create/skill-thread-import";
@@ -223,6 +225,104 @@ describe("importThreadOutputsIntoDraft", () => {
     });
 
     expect(loadArtifactContent).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("importThreadOutputsIntoDraft local-edit protection", () => {
+  const base = {
+    threadId: "thread-guard",
+    messages: [],
+    artifacts: [],
+    binaries: [],
+  };
+
+  function mockSandboxFile(size: number, modified_at = 100) {
+    vi.mocked(fetchSandboxFiles).mockResolvedValue({
+      files: [
+        {
+          path: "/mnt/user-data/workspace/main.py",
+          name: "main.py",
+          size,
+          modified_at,
+          source: "workspace",
+        },
+      ],
+      count: 1,
+    });
+  }
+
+  test("refetches when the body changed but modified_at did not", async () => {
+    mockSandboxFile(8);
+    vi.mocked(loadArtifactContent).mockResolvedValueOnce({
+      content: "print(1)",
+      url: "http://localhost/artifacts/main.py",
+    });
+
+    const first = await importThreadOutputsIntoDraft({
+      ...base,
+      draft: createEmptyLocalDraft(),
+      options: { replaceExisting: true },
+    });
+    expect(first.draft.files["skills/main.py"]).toBe("print(1)");
+
+    // Same mtime, different size => the cached body must not be replayed.
+    mockSandboxFile(9);
+    vi.mocked(loadArtifactContent).mockResolvedValueOnce({
+      content: "print(22)",
+      url: "http://localhost/artifacts/main.py",
+    });
+
+    const second = await importThreadOutputsIntoDraft({
+      ...base,
+      draft: first.draft,
+      options: { replaceExisting: true },
+    });
+
+    expect(loadArtifactContent).toHaveBeenCalledTimes(2);
+    expect(second.draft.files["skills/main.py"]).toBe("print(22)");
+  });
+
+  test("keeps locally edited files even when replaceExisting is set", async () => {
+    mockSandboxFile(14);
+    vi.mocked(loadArtifactContent).mockResolvedValue({
+      content: "server-version",
+      url: "http://localhost/artifacts/main.py",
+    });
+
+    const result = await importThreadOutputsIntoDraft({
+      ...base,
+      draft: {
+        ...createEmptyLocalDraft(),
+        files: { "skills/main.py": "local-edit" },
+        editedPaths: ["skills/main.py"],
+      },
+      options: {
+        replaceExisting: true,
+        preservePaths: new Set(["skills/main.py"]),
+      },
+    });
+
+    expect(result.draft.files["skills/main.py"]).toBe("local-edit");
+    expect(result.importedPaths).not.toContain("skills/main.py");
+  });
+
+  test("cuts oversized text files and reports them", async () => {
+    mockSandboxFile(MAX_IMPORT_TEXT_BYTES + 10);
+    vi.mocked(loadArtifactContent).mockResolvedValue({
+      content: "a".repeat(MAX_IMPORT_TEXT_BYTES + 10),
+      url: "http://localhost/artifacts/main.py",
+    });
+
+    const result = await importThreadOutputsIntoDraft({
+      ...base,
+      draft: createEmptyLocalDraft(),
+      options: { replaceExisting: true },
+    });
+
+    expect(result.truncatedPaths).toEqual(["skills/main.py"]);
+    expect(
+      new TextEncoder().encode(result.draft.files["skills/main.py"]).length,
+    ).toBeLessThanOrEqual(MAX_IMPORT_TEXT_KEEP_BYTES);
   });
 });
 

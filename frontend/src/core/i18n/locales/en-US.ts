@@ -643,6 +643,10 @@ export const enUS: Translations = {
         "Conversation created; examples now use its conversation_id and your API key",
       conversationHint:
         'Paste an Agent API key and click "Create conversation" — $CONVERSATION_ID and $AGENT_API_KEY in the examples are replaced with real values.',
+      metadataHint:
+        "metadata is the only entry point for conversation attributes: it is written when the conversation is created and cannot be added during a run",
+      attributesToolHint:
+        "For a skill to read these attributes it needs the get_conversation_attributes tool. The server enables it as a base tool for every skill by default, so skills do not need to declare it in allowed-tools.",
       sync: "Synchronous",
       sse: "SSE stream",
       async: "Asynchronous",
@@ -853,6 +857,40 @@ export const enUS: Translations = {
     chats: "Chats",
     newChat: "New chat",
     untitled: "Untitled",
+  },
+
+  // Skills management page
+  skillsPage: {
+    title: "Skill management",
+    description: "Browse, search, and enable the Agent Skills DeerFlow can call.",
+    newSkill: "New skill",
+    quickCreate: "Quick create",
+    chatCreate: "Create with chat",
+    uploadZip: "Upload ZIP",
+    totalSkills: "Total skills",
+    enabledSkills: "Enabled",
+    filterAll: "All",
+    searchPlaceholder: "Search skill name or description",
+    loading: "Loading skills...",
+    loadFailed: "Failed to load",
+    emptyTitle: "No matching skills",
+    emptyDescription:
+      "Adjust your search, or create a custom skill from a chat.",
+    ownerManagedHint:
+      "This skill is managed by its owner; you can only view and use it",
+    unscanned: "Not scanned",
+    unscannedHint: "The model is unavailable; a background scan will retry",
+    securityFailed: "Security check failed",
+    securityFailedHint:
+      "The security check failed, so this skill is not injected into chats",
+    securityOverridden: "Manually approved",
+    securityOverriddenHint:
+      "Manually approved by the skill owner or an administrator",
+    actionsLabel: (name: string) => `Actions for ${name}`,
+    deleteConfirm: (name: string) =>
+      `Delete the custom skill "${name}"? History is kept on the backend, but the current skill files will be removed.`,
+    deleteSuccess: "Skill deleted",
+    deleteFailed: "Failed to delete skill",
   },
 
   // Tool calls

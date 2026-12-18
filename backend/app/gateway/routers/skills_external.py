@@ -39,14 +39,14 @@ import json
 import logging
 import zipfile
 from pathlib import Path
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.gateway.skill_sign import verify_sign
 from deerflow.skills import Skill
+from deerflow.skills.grants import SkillGrant
 from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 from deerflow.skills.types import SkillCategory
 
@@ -118,6 +118,7 @@ async def _resolve_user_uuid(psid: str) -> str | None:
             sf = get_session_factory()
             if sf is not None:
                 import sqlalchemy as sa
+
                 from deerflow.persistence.user.model import UserRow
 
                 async with sf() as session:
@@ -194,32 +195,61 @@ def _read_custom_skill_owner_id(skill_dir: Path) -> str | None:
         return None
 
 
-async def _get_shared_skill_names(user_uuid: str) -> set[str]:
-    """Return skill names shared with the given user via skill_shares table."""
+async def _get_shared_skill_grants(user_uuid: str) -> list[SkillGrant]:
+    """Return the share grants that are still valid for ``user_uuid``.
+
+    This deliberately reuses ``app.gateway.skill_access.load_shared_skill_grants``
+    — the Gateway's single source of truth — instead of re-deriving sharing
+    from skill names.  A ``skill_shares`` row only grants access while the
+    directory still belongs to the recorded owner, so a stale row (owner
+    transferred or ``.owners`` hand-edited) yields nothing here, exactly like
+    the UI and the run path.
+    """
+    if not user_uuid:
+        return []
     try:
+        from app.gateway.skill_access import load_shared_skill_grants
+        from deerflow.config import get_app_config
         from deerflow.persistence.engine import get_session_factory
+        from deerflow.persistence.skill_share.store import SkillShareRepository
 
         sf = get_session_factory()
         if sf is None:
-            logger.warning("_get_shared_skill_names: no session factory available")
-            return set()
-        from deerflow.persistence.skill_share.store import SkillShareRepository
-
+            logger.warning("_get_shared_skill_grants: no session factory available")
+            return []
         repo = SkillShareRepository(sf)
-        # Try exact match first
-        names = await repo.list_skill_names_shared_with_user(user_uuid)
-        if not names and user_uuid != user_uuid.lower():
-            # Fallback: try lowercased user_id
-            names = await repo.list_skill_names_shared_with_user(user_uuid.lower())
-        logger.info(
-            "_get_shared_skill_names: user_uuid=%s, shared_skill_names=%s",
-            user_uuid,
-            names,
+        grants = await load_shared_skill_grants(
+            config=get_app_config(),
+            user_id=user_uuid,
+            share_repo=repo,
         )
-        return names
+        if not grants and user_uuid != user_uuid.lower():
+            # Accounts are stored lower-case in some deployments; retry once
+            # with the normalised id instead of returning nothing.
+            grants = await load_shared_skill_grants(
+                config=get_app_config(),
+                user_id=user_uuid.lower(),
+                share_repo=repo,
+            )
+        logger.info(
+            "_get_shared_skill_grants: user_uuid=%s, granted_skill_names=%s",
+            user_uuid,
+            [grant.skill_name for grant in grants],
+        )
+        return grants
     except Exception:
         logger.warning("Failed to query shared skills for user %s", user_uuid, exc_info=True)
-        return set()
+        return []
+
+
+async def _get_shared_skill_names(user_uuid: str) -> set[str]:
+    """Return skill names shared with the given user via skill_shares table."""
+    return {grant.skill_name for grant in await _get_shared_skill_grants(user_uuid)}
+
+
+def _same_user_id(left: str | None, right: str | None) -> bool:
+    """Compare two user identifiers the way the auth tables store them."""
+    return bool(left and right and left.casefold() == right.casefold())
 
 
 async def _filter_skills_for_psid(psid: str) -> list[Skill]:
@@ -227,7 +257,7 @@ async def _filter_skills_for_psid(psid: str) -> list[Skill]:
     storage = _get_storage_no_isolation()
     all_skills = storage.load_skills(enabled_only=True)
 
-    # Fetch skill names shared with this user
+    # Fetch skill grants shared with this user (owner-consistency verified).
     shared_names: set[str] = set()
     if user_uuid:
         shared_names = await _get_shared_skill_names(user_uuid)
@@ -238,7 +268,7 @@ async def _filter_skills_for_psid(psid: str) -> list[Skill]:
             visible.append(skill)
         elif skill.category == SkillCategory.CUSTOM:
             owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-            if owner_id and user_uuid and owner_id == user_uuid:
+            if _same_user_id(owner_id, user_uuid):
                 visible.append(skill)
             elif skill.name in shared_names:
                 visible.append(skill)
@@ -256,9 +286,9 @@ async def _skill_accessible_to_psid(skill_id: str, psid: str) -> Skill | None:
         return skill
     # Custom skill: check ownership
     owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-    if owner_id and user_uuid and owner_id == user_uuid:
+    if _same_user_id(owner_id, user_uuid):
         return skill
-    # Check if shared with this user
+    # Check if genuinely shared with this user (owner-consistency verified)
     if user_uuid:
         shared_names = await _get_shared_skill_names(user_uuid)
         if skill_id in shared_names:
@@ -277,7 +307,7 @@ async def _is_skill_owned_by_psid(skill_id: str, psid: str) -> bool:
     if skill is None or skill.category != SkillCategory.CUSTOM:
         return False
     owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-    return bool(owner_id and owner_id == user_uuid)
+    return _same_user_id(owner_id, user_uuid)
 
 
 def _get_request_id(request: Request) -> str | None:
@@ -443,7 +473,8 @@ async def get_skill_detail(
 ) -> ExternalSkillDetailResponse:
     psid = _require_psid(psid)
     _verify_sign(psid, sign)
-    user_uuid = await _require_existing_user(psid)
+    # 401 before any lookup so a non-existent account cannot probe skills.
+    await _require_existing_user(psid)
     skill = await _skill_accessible_to_psid(skill_id, psid)
     if skill is None:
         raise HTTPException(
@@ -508,7 +539,8 @@ async def download_skill(
 ):
     psid = _require_psid(psid)
     _verify_sign(psid, sign)
-    user_uuid = await _require_existing_user(psid)
+    # 401 before any lookup so a non-existent account cannot probe skills.
+    await _require_existing_user(psid)
     skill = await _skill_accessible_to_psid(skill_id, psid)
     if skill is None:
         raise HTTPException(

@@ -91,10 +91,16 @@ DEFAULT_RESTART_FAILURE_WINDOW_SECONDS = 600
 DEFAULT_RESTART_COOLDOWN_SECONDS = 300
 # Browser metrics files grow without bound inside the container; removing them
 # once per cold start is best-effort and never blocks startup. The target is a
-# directory of ~4MB .pma files, so it needs -r. stderr is merged into stdout and
-# a marker is echoed only on success, so a failed cleanup is logged instead of
-# being swallowed.
-BROWSER_METRICS_CLEANUP_COMMAND = "rm -rf ~/.config/browser/BrowserMetrics 2>&1 && echo BROWSER_METRICS_CLEANED"
+# directory of ~4MB .pma files. It may also be a tmpfs mount point, where
+# `rm -rf <dir>` empties the directory and then fails with EBUSY on rmdir; the
+# command therefore deletes the *contents* and treats "directory is empty" as
+# success. stderr is merged into stdout and a marker is echoed only on success,
+# so a failed cleanup is logged instead of being swallowed.
+BROWSER_METRICS_CLEANUP_COMMAND = (
+    "mkdir -p ~/.config/browser/BrowserMetrics && "
+    "find ~/.config/browser/BrowserMetrics -mindepth 1 -delete 2>&1 && "
+    "echo BROWSER_METRICS_CLEANED"
+)
 BROWSER_METRICS_CLEANUP_MARKER = "BROWSER_METRICS_CLEANED"
 # Successful container probes are cached for this long. The tool fast path pays
 # at most one `docker inspect` + one HTTP probe per sandbox per window.

@@ -51,9 +51,13 @@ def merge_connector_policies(*policies: dict[str, Any] | None) -> dict[str, Any]
                 effective[key] = bool(current) and value if isinstance(current, bool) else value
             elif key.endswith("_enabled") and isinstance(value, bool):
                 effective[key] = bool(current) and value if isinstance(current, bool) else value
-            elif key == "require_read_only_account" and isinstance(value, bool):
-                # Sticky: enabling the stricter account gate at any layer cannot
-                # be turned off by a narrower grant override.
+            elif key in ("require_read_only_account", "require_limit") and isinstance(value, bool):
+                # Sticky: both switches only ever tighten. Enabling them at any
+                # layer cannot be turned off by a narrower grant override, so a
+                # grant cannot re-open the row bound or the account gate. Since
+                # the base DatabasePolicy defaults both to a value that is safe
+                # (require_limit=True), the merged result is the safest posture
+                # of every layer.
                 effective[key] = bool(current) or value if isinstance(current, bool) else value
             elif key == "mode":
                 # Preserve the more restrictive read-only posture if any layer

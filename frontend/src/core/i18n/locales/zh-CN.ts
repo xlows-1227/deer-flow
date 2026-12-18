@@ -605,6 +605,10 @@ export const zhCN: Translations = {
         "对话已创建，示例中的 CONVERSATION_ID 与 API Key 已自动替换",
       conversationHint:
         "填入 Agent API Key 并点击“创建对话”，示例中的 $CONVERSATION_ID 与 $AGENT_API_KEY 将自动替换为真实值。",
+      metadataHint:
+        "metadata 是会话属性的唯一入口：只在创建对话时写入，运行时无法再补充",
+      attributesToolHint:
+        "技能要读到这些会话属性，需要 get_conversation_attributes 工具；服务端基础工具默认已对技能放开，技能无需在 allowed-tools 里声明它。",
       sync: "同步",
       sse: "SSE 流式",
       async: "异步",
@@ -810,6 +814,36 @@ export const zhCN: Translations = {
     chats: "对话",
     newChat: "新对话",
     untitled: "未命名",
+  },
+
+  // Skills management page
+  skillsPage: {
+    title: "Skill 管理",
+    description: "浏览、搜索并启用 DeerFlow 可调用的 Agent Skills。",
+    newSkill: "新建 Skill",
+    quickCreate: "快速",
+    chatCreate: "Chat 创建",
+    uploadZip: "上传 ZIP",
+    totalSkills: "总 Skill",
+    enabledSkills: "已启用",
+    filterAll: "全部",
+    searchPlaceholder: "搜索 Skill 名称或说明",
+    loading: "加载 Skill 中...",
+    loadFailed: "加载失败",
+    emptyTitle: "没有找到匹配的 Skill",
+    emptyDescription: "调整搜索条件，或从聊天页创建一个自定义 Skill。",
+    ownerManagedHint: "该技能由所有者管理，你只能查看和使用",
+    unscanned: "未安检",
+    unscannedHint: "模型暂不可用，将在后台自动补扫",
+    securityFailed: "安检失败",
+    securityFailedHint: "模型安检未通过，当前 Skill 不会注入对话",
+    securityOverridden: "已人工放行",
+    securityOverriddenHint: "已由技能所有者或管理员人工放行",
+    actionsLabel: (name: string) => `${name} 操作`,
+    deleteConfirm: (name: string) =>
+      `确定删除自定义 Skill「${name}」吗？后端会保留历史记录，但当前 Skill 文件会被移除。`,
+    deleteSuccess: "Skill 已删除",
+    deleteFailed: "删除 Skill 失败",
   },
 
   // Tool calls
@@ -1020,8 +1054,7 @@ export const zhCN: Translations = {
       supportsThinkingDescription:
         "控制调用该模型时是否下发思考参数。关闭后仍可选择思考/专业/超强模式，只是不会下发思考参数。",
       supportsVision: "支持读图",
-      supportsVisionDescription:
-        "该模型能直接看图；关闭时收到图片会返回提示。",
+      supportsVisionDescription: "该模型能直接看图；关闭时收到图片会返回提示。",
       reasoningEffortOverride: "推理深度（全局覆盖）",
       reasoningEffortOverrideDescription:
         "自动时跟随各模式默认值（思考/Pro：低，Ultra：高）；设置后对所有对话生效。",

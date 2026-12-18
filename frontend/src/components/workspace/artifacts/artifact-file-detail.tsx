@@ -51,7 +51,7 @@ import { urlOfArtifact } from "@/core/artifacts/utils";
 import { useI18n } from "@/core/i18n/hooks";
 import { findToolCallResult } from "@/core/messages/utils";
 import { installSkill } from "@/core/skills/api";
-import { streamdownPlugins } from "@/core/streamdown";
+import { untrustedMarkdownPlugins } from "@/core/streamdown";
 import { checkCodeFile, getFileName } from "@/core/utils/files";
 import { env } from "@/env";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -382,7 +382,7 @@ export function ArtifactFileDetail({
           <div className="max-h-[calc(95vh-60px)] overflow-auto p-4">
             {language === "markdown" && zoomViewMode === "preview" && (
               <Streamdown
-                {...streamdownPlugins}
+                {...untrustedMarkdownPlugins}
                 components={{ a: ArtifactLink }}
               >
                 {visibleContent ?? ""}
@@ -515,7 +515,7 @@ export function ArtifactFilePreview({
       <div className="size-full px-4">
         <Streamdown
           className="size-full"
-          {...streamdownPlugins}
+          {...untrustedMarkdownPlugins}
           components={{ a: ArtifactLink }}
         >
           {content ?? ""}

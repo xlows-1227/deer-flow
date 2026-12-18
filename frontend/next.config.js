@@ -19,6 +19,65 @@ const withNextra = nextra({
   codeHighlight: process.env.NODE_ENV !== "development",
 });
 
+const isDev = process.env.NODE_ENV === "development";
+
+function envOrigin(envKey) {
+  const value = process.env[envKey]?.trim();
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Defense in depth for rendered markdown. The primary fix is dropping
+ * `rehype-raw` (see src/core/streamdown/plugins.ts); CSP additionally blocks
+ * plugin/object embedding and keeps scripts limited to same-origin bundles.
+ *
+ * `script-src` keeps `'unsafe-inline'` because the App Router emits inline
+ * bootstrap scripts and this config sets no nonce. Dev additionally needs
+ * `'unsafe-eval'` (webpack eval devtool) and the HMR websocket.
+ */
+function buildContentSecurityPolicy() {
+  const scriptSources = ["'self'", "'unsafe-inline'"];
+  const connectSources = [
+    "'self'",
+    "https:",
+    "wss:",
+    // Backends may be configured on another origin instead of `/api` rewrites.
+    envOrigin("NEXT_PUBLIC_BACKEND_BASE_URL"),
+    envOrigin("NEXT_PUBLIC_LANGGRAPH_BASE_URL"),
+    envOrigin("DEER_FLOW_INTERNAL_GATEWAY_BASE_URL"),
+  ].filter(Boolean);
+  const imageSources = ["'self'", "data:", "blob:", "https:"];
+
+  if (isDev) {
+    scriptSources.push("'unsafe-eval'");
+    connectSources.push("ws:", "http:");
+    imageSources.push("http:");
+  }
+
+  return [
+    "default-src 'self'",
+    `script-src ${scriptSources.join(" ")}`,
+    // Tailwind and Next inject inline <style> tags.
+    "style-src 'self' 'unsafe-inline'",
+    `img-src ${imageSources.join(" ")}`,
+    "font-src 'self' data:",
+    "media-src 'self' blob: data:",
+    `connect-src ${connectSources.join(" ")}`,
+    // HTML previews are srcdoc/blob documents created by the app itself.
+    "frame-src 'self' blob: data: about:",
+    "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+  ].join("; ");
+}
+
 /** @type {import("next").NextConfig} */
 const config = {
   // Pin the workspace root so Next.js doesn't pick up stray lockfiles
@@ -53,6 +112,19 @@ const config = {
       config.output.chunkLoadTimeout = 600_000;
     }
     return config;
+  },
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          {
+            key: "Content-Security-Policy",
+            value: buildContentSecurityPolicy(),
+          },
+        ],
+      },
+    ];
   },
   async rewrites() {
     const rewrites = [];

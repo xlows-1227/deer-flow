@@ -139,14 +139,33 @@ def resolve_granted_skills(grants: Any, *, app_config: Any | None = None) -> lis
 
 
 def _is_globally_enabled(skill_name: str) -> bool:
-    """Read the live enable state for a custom skill (mirrors ``load_skills``)."""
-    try:
-        from deerflow.config.extensions_config import ExtensionsConfig
+    """Read the live enable state for a custom skill (mirrors ``load_skills``).
 
-        return bool(ExtensionsConfig.from_file().is_skill_enabled(skill_name, SkillCategory.CUSTOM))
-    except Exception:  # noqa: BLE001 - a broken config must not hide every grant
-        logger.warning("Failed to read enable state for skill %s", skill_name, exc_info=True)
-        return True
+    A *missing* extensions config means "no overrides", which is the documented
+    default (custom skills are enabled); a *corrupt* one must not silently keep
+    every grant alive, so it is treated as ``disabled`` and reported.
+    """
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    try:
+        config = ExtensionsConfig.from_file()
+    except ValueError:
+        # ``from_file`` raises ValueError for invalid JSON — a damaged config
+        # cannot be trusted to grant anything.
+        logger.error(
+            "Extensions config is corrupt; treating shared skill %s as disabled until it is fixed",
+            skill_name,
+            exc_info=True,
+        )
+        return False
+    except Exception:  # noqa: BLE001 - unreadable config must fail closed too
+        logger.warning(
+            "Failed to read enable state for shared skill %s; treating it as disabled",
+            skill_name,
+            exc_info=True,
+        )
+        return False
+    return bool(config.is_skill_enabled(skill_name, SkillCategory.CUSTOM))
 
 
 __all__ = [

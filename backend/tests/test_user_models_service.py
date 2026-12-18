@@ -290,7 +290,6 @@ async def test_create_anthropic_model_ignores_capability_payload(user_model_serv
     # Derived from the provider: anthropic never accepts reasoning_effort.
     assert created.supports_reasoning_effort is False
     assert created.thinking_protocol == "none"
-    assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].supports_thinking is True
@@ -316,7 +315,6 @@ async def test_create_openai_model_sends_thinking_without_protocol_choice(user_m
     assert created.supports_thinking is True
     assert created.supports_reasoning_effort is True
     assert created.thinking_protocol == "qwen"
-    assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].when_thinking_enabled == {
@@ -347,10 +345,8 @@ async def test_create_defaults_follow_provider_capability(user_model_service):
 
     assert anthropic.supports_thinking is False
     assert anthropic.supports_reasoning_effort is False
-    assert anthropic.capability_warnings == []
     assert openai.supports_thinking is True
     assert openai.supports_reasoning_effort is True
-    assert openai.capability_warnings == []
 
 
 @pytest.mark.asyncio
@@ -380,7 +376,6 @@ async def test_update_anthropic_model_derives_effort_and_warns_nothing(user_mode
     assert updated.supports_thinking is True
     assert updated.supports_reasoning_effort is False
     assert updated.thinking_protocol == "none"
-    assert updated.capability_warnings == []
 
 
 @pytest.mark.asyncio
@@ -428,7 +423,6 @@ async def test_gaia_thinking_choice_is_delivered_without_warnings(user_model_ser
     )
 
     assert created.supports_thinking is True
-    assert created.capability_warnings == []
 
     configs = await service.list_model_configs("user-a")
     assert configs[0].supports_thinking is True

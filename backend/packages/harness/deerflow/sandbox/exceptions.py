@@ -32,6 +32,17 @@ _CONNECTION_ERROR_MARKERS = (
     "errno 113",
 )
 
+# Markers of a failure that happened *after* the request was sent: the sandbox
+# may have started (and even finished) the operation, so its effect is unknown.
+_OUTCOME_UNKNOWN_MARKERS = (
+    "read timed out",
+    "write timed out",
+    "read timeout",
+    "write timeout",
+    "timed out",
+    "timeout",
+)
+
 
 def is_sandbox_connection_error(exc: BaseException) -> bool:
     """Return whether ``exc`` means the sandbox endpoint itself is unavailable.
@@ -77,6 +88,60 @@ def is_sandbox_connection_error(exc: BaseException) -> bool:
 
     message = str(exc).lower()
     return any(marker in message for marker in _CONNECTION_ERROR_MARKERS)
+
+
+def is_sandbox_outcome_unknown(exc: BaseException) -> bool:
+    """Return whether ``exc`` left the sandbox operation's outcome unknown.
+
+    A read/write timeout means the request may already have reached the sandbox
+    and started running: replaying it could execute a command twice or append
+    the same content twice. Failures that happen while *establishing* the
+    connection (refused, DNS, connect timeout) are provably "never executed"
+    and can be retried safely, so they must not be reported as ambiguous.
+    """
+    if isinstance(exc, SandboxUnavailableError):
+        # Already classified by the layer that raised it.
+        return bool(exc.details.get("outcome_unknown"))
+
+    message = str(exc).lower()
+    if any(marker in message for marker in ("connect timeout", "connecttimeout", "connection refused", "name resolution")):
+        return False
+
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - httpx is a runtime dependency
+        httpx = None  # type: ignore[assignment]
+    if httpx is not None:
+        if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+            return False
+        if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout)):
+            return True
+
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - requests is a runtime dependency
+        requests = None  # type: ignore[assignment]
+    if requests is not None:
+        if isinstance(exc, requests.exceptions.ConnectTimeout):
+            return False
+        if isinstance(exc, requests.exceptions.Timeout):
+            return True
+
+    if isinstance(exc, TimeoutError):
+        # A bare timeout carries no information about whether the request was
+        # sent, so callers must assume the worst case.
+        return True
+
+    return any(marker in message for marker in _OUTCOME_UNKNOWN_MARKERS)
+
+
+def is_sandbox_retry_safe(exc: BaseException) -> bool:
+    """Return whether a failed sandbox call is safe to replay.
+
+    Only failures where the request provably never reached the sandbox qualify;
+    anything else may already have applied its effect.
+    """
+    return is_sandbox_connection_error(exc) and not is_sandbox_outcome_unknown(exc)
 
 
 class SandboxError(Exception):
@@ -155,17 +220,36 @@ class SandboxUnavailableError(SandboxRuntimeError):
     This is deliberately distinct from business failures: the tool layer may
     rebuild the sandbox once and retry the operation, while callers must never
     render it as an empty listing or as command output.
+
+    ``details["outcome_unknown"]`` tells the caller whether the failed call may
+    already have taken effect: when it is true a blind retry can duplicate a
+    command execution or an appended write, so the retry decision belongs to
+    the caller. ``details["operation"]`` names the operation that failed.
     """
 
-    def __init__(self, message: str = "Sandbox is unavailable", sandbox_id: str | None = None, reason: str | None = None):
+    def __init__(
+        self,
+        message: str = "Sandbox is unavailable",
+        sandbox_id: str | None = None,
+        reason: str | None = None,
+        *,
+        operation: str | None = None,
+        outcome_unknown: bool | None = None,
+    ):
         details = {}
         if sandbox_id:
             details["sandbox_id"] = sandbox_id
         if reason:
             details["reason"] = reason
+        if operation:
+            details["operation"] = operation
+        if outcome_unknown is not None:
+            details["outcome_unknown"] = outcome_unknown
         super().__init__(message, details)
         self.sandbox_id = sandbox_id
         self.reason = reason
+        self.operation = operation
+        self.outcome_unknown = outcome_unknown
 
 
 class SandboxQuotaExceededError(SandboxRuntimeError):

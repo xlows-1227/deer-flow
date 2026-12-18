@@ -58,11 +58,25 @@ class AttachmentRejectedError(Exception):
 
 
 @dataclass
-class _Usage:
+class MessageUsage:
+    """Effective byte usage of one message, in model-bound representation.
+
+    ``text`` is UTF-8 prompt text, ``image`` / ``video`` are the materialised
+    payload sizes (base64 for images) and ``total`` is the sum across every
+    part. A ``file_path`` image therefore contributes its real payload size to
+    ``image``/``total`` instead of the length of its reference — quota and
+    budget decisions must not be made on the reference length.
+    """
+
     text: int = 0
     image: int = 0
     video: int = 0
     total: int = 0
+
+    @property
+    def attachments(self) -> int:
+        """Bytes contributed by attachments (everything that is not text)."""
+        return max(0, self.total - self.text)
 
 
 _BUDGET_FIELD_BY_KIND = {
@@ -168,6 +182,7 @@ async def prepare_message_content(
     *,
     uploads_dir: Path | None,
     budget: PublicApiConfig,
+    usage: MessageUsage | None = None,
 ) -> Any:
     """Validate ``file_path`` references and enforce the attachment budgets.
 
@@ -175,6 +190,10 @@ async def prepare_message_content(
         content: ``message_as_graph_input()`` output (string or part list).
         uploads_dir: Owner-scoped uploads directory of the target thread.
         budget: Per-request attachment budgets.
+        usage: Optional out-parameter receiving the real byte usage that was
+            charged against ``budget``. Callers that also enforce a separate
+            prompt quota need these numbers, because the request schema can
+            only estimate a ``file_path`` part by its reference length.
 
     Returns:
         The content with every ``file_path`` part canonicalised to the stable
@@ -185,14 +204,16 @@ async def prepare_message_content(
         AttachmentBudgetError: a part exceeded its budget.
         AttachmentRejectedError: a reference is unsafe, missing or not an image.
     """
+    usage = MessageUsage() if usage is None else usage
     if isinstance(content, str):
         size = len(content.encode("utf-8"))
+        usage.text += size
+        usage.total += size
         _enforce_budget("text", size, size, size, budget)
         return content
     if not isinstance(content, list):
         return content
 
-    usage = _Usage()
     prepared: list[Any] = []
     for part in content:
         if not isinstance(part, dict):
@@ -240,7 +261,7 @@ def _prepare_file_path_part(
     *,
     uploads_dir: Path | None,
     budget: PublicApiConfig,
-    usage: _Usage,
+    usage: MessageUsage,
 ) -> dict[str, Any]:
     raw_path = str(part.get("path") or "")
     if uploads_dir is None:

@@ -78,8 +78,10 @@ import {
   draftPathExists,
   findWorkspaceSkillMdPath,
   getCurrentDirectory,
+  getLocallyEditedPaths,
   isLocalDraftEmpty,
   loadLocalDraft,
+  markLocalFileEdited,
   mergeServerEntriesIntoDraft,
   publishLocalDraft,
   readLocalFileContent,
@@ -499,9 +501,15 @@ export function SkillAiCreateWorkspace({
       }
 
       try {
-        const preservePaths = new Set(
-          openTabsRef.current.filter((tab) => tab.dirty).map((tab) => tab.path),
+        // Unsaved tabs (`dirty`) plus everything the user already edited or
+        // saved. A saved tab is no longer dirty, so only the draft markers can
+        // keep the imported thread output from replacing local work.
+        const preservePaths = new Set<string>(
+          getLocallyEditedPaths(localDraftRef.current),
         );
+        for (const tab of openTabsRef.current) {
+          if (tab.dirty) preservePaths.add(tab.path);
+        }
         const result = await importThreadOutputsIntoDraft({
           threadId,
           messages: currentThread.messages,
@@ -515,6 +523,11 @@ export function SkillAiCreateWorkspace({
         });
         if (result.importedPaths.length === 0 && !result.didScrub) {
           return [];
+        }
+        if (result.truncatedPaths.length > 0) {
+          toast.warning(
+            `以下文件超过 5MB，仅导入前 256KB：${result.truncatedPaths.join("、")}`,
+          );
         }
 
         setLocalDraft(result.draft);
@@ -659,6 +672,7 @@ export function SkillAiCreateWorkspace({
         tab.path === path ? { ...tab, content, dirty: true } : tab,
       ),
     );
+    setLocalDraft((current) => markLocalFileEdited(current, path));
   }, []);
 
   const handleSaveFile = useCallback(
@@ -667,7 +681,10 @@ export function SkillAiCreateWorkspace({
       if (!tab) return;
 
       setLocalDraft((current) =>
-        updateLocalFileContent(current, path, tab.content),
+        markLocalFileEdited(
+          updateLocalFileContent(current, path, tab.content),
+          path,
+        ),
       );
       setOpenTabs((current) =>
         current.map((item) =>
@@ -962,7 +979,10 @@ export function SkillAiCreateWorkspace({
           displayName: settingsName,
           descriptionZh: settingsDescription,
         });
-        next = updateLocalFileContent(next, skillMdPath, nextContent);
+        next = markLocalFileEdited(
+          updateLocalFileContent(next, skillMdPath, nextContent),
+          skillMdPath,
+        );
       }
       return next;
     });
@@ -1011,13 +1031,13 @@ export function SkillAiCreateWorkspace({
   // 发布前提：未发布过 + SKILL.md 存在 + AI 流式响应已结束
   // （AI 还在处理时发布，会导致技能文件不完整）
   const canComplete =
-    !hasPublished &&
-    workspaceSkillMdPath !== null &&
-    !thread.isLoading;
+    !hasPublished && workspaceSkillMdPath !== null && !thread.isLoading;
 
   const handleCreateFile = useCallback(
     async (path: string) => {
-      setLocalDraft((current) => addLocalFile(current, path, ""));
+      setLocalDraft((current) =>
+        markLocalFileEdited(addLocalFile(current, path), path),
+      );
       setExpandedPaths((current) => {
         const next = new Set(current);
         expandPathAncestors([path]).forEach((item) => next.add(item));
@@ -1227,7 +1247,10 @@ export function SkillAiCreateWorkspace({
         files: { ...localDraftRef.current.files },
       };
       for (const entry of textEntries) {
-        nextDraft = addLocalFile(nextDraft, entry.path, entry.content);
+        nextDraft = markLocalFileEdited(
+          addLocalFile(nextDraft, entry.path, entry.content),
+          entry.path,
+        );
       }
       localDraftRef.current = nextDraft;
       setLocalDraft(nextDraft);

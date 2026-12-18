@@ -59,7 +59,7 @@ from deerflow.config.agents_config import (
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.models import create_chat_model
-from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
+from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools, resolve_base_allowed_tools
 from deerflow.skills.types import Skill
 from deerflow.tracing import build_tracing_callbacks
 
@@ -828,6 +828,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
         else []
     )
     skills_signature = _skills_cache_signature(skills_for_tool_policy)
+    base_allowed_tools = resolve_base_allowed_tools(resolved_app_config)
 
     try:
         from deerflow.runtime.user_context import get_effective_user_id
@@ -861,6 +862,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
         _enabled_skills_state_fingerprint(),
         bool(getattr(model_config, "supports_vision", False)),
         skills_signature,
+        tuple(sorted(base_allowed_tools)),
         runtime_cache_key,
         id(create_agent),
         id(create_chat_model),
@@ -873,7 +875,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
     if is_bootstrap:
         # Special bootstrap agent with minimal prompt for initial custom agent creation flow
         tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config) + [setup_agent]
-        filtered_tools = filter_tools_by_skill_allowed_tools(tools, skills_for_tool_policy)
+        filtered_tools = filter_tools_by_skill_allowed_tools(tools, skills_for_tool_policy, base_allowed_tools=base_allowed_tools)
         cache_key = (
             *base_cache_key,
             _tool_cache_signature(filtered_tools),
@@ -914,7 +916,7 @@ def _make_lead_agent(config: RunnableConfig, *, app_config: AppConfig):
             subagent_enabled=subagent_enabled,
             app_config=resolved_app_config,
         )
-    filtered_tools = filter_tools_by_skill_allowed_tools(tools + extra_tools, skills_for_tool_policy)
+    filtered_tools = filter_tools_by_skill_allowed_tools(tools + extra_tools, skills_for_tool_policy, base_allowed_tools=base_allowed_tools)
     cache_key = (
         *base_cache_key,
         _tool_cache_signature(filtered_tools),

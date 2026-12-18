@@ -127,7 +127,6 @@ class SkillStorage(ABC):
         relative_path: str,
         *,
         require_filename: bool,
-        allow_nested_copy: bool = False,
     ) -> Path:
         """Validate and return the resolved absolute path under an allowed support directory."""
         normalized_name = self.validate_skill_name(name)
@@ -143,34 +142,29 @@ class SkillStorage(ABC):
         if any(part in {"..", ""} for part in relative.parts):
             raise ValueError("Path must not contain parent-directory traversal.")
         parts = relative.parts
-        if not allow_nested_copy:
-            # ``skills`` is a legitimate support directory (it holds the skill's
-            # sub-skills), so ``skills/<other>/...`` stays writable. A path whose
-            # first segment repeats the skill's own name can only come from a
-            # client prefixing a root-relative path with ``skills/``; accepting it
-            # materialises ``<skill>/skills/<skill>/...`` nested copies.
-            for index in range(len(parts) - 1):
-                if parts[index].casefold() == "skills" and parts[index + 1].casefold() == normalized_name.casefold():
-                    raise ValueError(
-                        f"'{normalized_path}' would create a nested copy of skill '{normalized_name}' "
-                        f"(<skill>/skills/{normalized_name}/...). Write the file relative to the skill root instead."
-                    )
-            if parts[-1].casefold() == SKILL_MD_FILE.casefold():
-                if len(parts) == 1:
-                    raise ValueError(
-                        f"SKILL.md is the skill body: save it through PUT /api/skills/custom/{normalized_name}, "
-                        "not through the support-file path."
-                    )
+        # ``skills`` is a legitimate support directory (it holds the skill's
+        # sub-skills), so ``skills/<other>/...`` stays writable. A path whose
+        # first segment repeats the skill's own name can only come from a
+        # client prefixing a root-relative path with ``skills/``; accepting it
+        # materialises ``<skill>/skills/<skill>/...`` nested copies.
+        for index in range(len(parts) - 1):
+            if parts[index].casefold() == "skills" and parts[index + 1].casefold() == normalized_name.casefold():
                 raise ValueError(
-                    f"SKILL.md is only allowed at the skill root; '{normalized_path}' would create a nested copy. "
-                    f"Save the skill body through PUT /api/skills/custom/{normalized_name}."
+                    f"'{normalized_path}' would create a nested copy of skill '{normalized_name}' "
+                    f"(<skill>/skills/{normalized_name}/...). Write the file relative to the skill root instead."
                 )
+        if parts[-1].casefold() == SKILL_MD_FILE.casefold():
+            if len(parts) == 1:
+                raise ValueError(
+                    f"SKILL.md is the skill body: save it through PUT /api/skills/custom/{normalized_name}, "
+                    "not through the support-file path."
+                )
+            raise ValueError(
+                f"SKILL.md is only allowed at the skill root; '{normalized_path}' would create a nested copy. "
+                f"Save the skill body through PUT /api/skills/custom/{normalized_name}."
+            )
         top_level = parts[0] if parts else ""
-        if allow_nested_copy:
-            # Deletion-only path: pre-existing nested residue must stay removable,
-            # so the write-shape rules below are intentionally skipped.
-            allowed_root = skill_dir
-        elif (
+        if (
             len(parts) >= 2
             and top_level not in self._ALLOWED_SUPPORT_SUBDIRS
             and self._is_registered_sub_skill(skill_dir, top_level, parent_name=normalized_name)
@@ -220,10 +214,14 @@ class SkillStorage(ABC):
         self,
         name: str,
         relative_path: str,
-        *,
-        allow_nested_copy: bool = False,
     ) -> Path:
-        """Validate and return the resolved absolute path for a support file."""
+        """Validate and return the resolved absolute path for a *write* target.
+
+        Only accepts the shapes the editor may create; nested copies of the
+        skill itself stay rejected.  Deletion has its own entry point
+        (:meth:`ensure_deletable_support_path`) so cleaning up legacy residue
+        never widens what may be written.
+        """
         normalized_path = relative_path.replace("\\", "/").strip("/")
         if not normalized_path or normalized_path.endswith("/"):
             raise ValueError("Supporting file path must include a filename.")
@@ -231,7 +229,6 @@ class SkillStorage(ABC):
             name,
             normalized_path,
             require_filename=True,
-            allow_nested_copy=allow_nested_copy,
         )
 
     def canonical_support_relative_path(self, name: str, relative_path: str) -> str:
@@ -249,16 +246,41 @@ class SkillStorage(ABC):
         self,
         name: str,
         relative_path: str,
-        *,
-        allow_nested_copy: bool = False,
     ) -> Path:
         """Validate and return the resolved absolute path for a support directory."""
         return self._resolve_safe_support_path(
             name,
             relative_path,
             require_filename=False,
-            allow_nested_copy=allow_nested_copy,
         )
+
+    def ensure_deletable_support_path(self, name: str, relative_path: str) -> Path:
+        """Resolve a path that may be *deleted* under ``custom/<name>/``.
+
+        Deletion is the only operation that must reach legacy nested residue
+        (``<skill>/skills/<skill>/...``) produced by older clients, so it skips
+        the write-shape allow-list.  Every containment guard still applies, and
+        nothing here grants write access: the returned path is only used to
+        unlink an existing file.
+        """
+        normalized_name = self.validate_skill_name(name)
+        skill_dir = self.get_custom_skill_dir(normalized_name).resolve()
+        normalized_path = relative_path.replace("\\", "/").strip("/")
+        if not normalized_path or normalized_path.endswith("/"):
+            raise ValueError("Supporting file path must include a filename.")
+        relative = Path(normalized_path)
+        if relative.is_absolute():
+            raise ValueError("Path must be relative.")
+        if any(part in {"..", ""} for part in relative.parts):
+            raise ValueError("Path must not contain parent-directory traversal.")
+        if relative.parts[-1].casefold() == SKILL_MD_FILE.casefold() and len(relative.parts) == 1:
+            raise ValueError("SKILL.md cannot be deleted.")
+        target = (skill_dir / relative).resolve()
+        try:
+            target.relative_to(skill_dir)
+        except ValueError as exc:
+            raise ValueError("Path must stay within the skill directory.") from exc
+        return target
 
     # ------------------------------------------------------------------
     # Abstract atomic operations (storage-medium specific)
@@ -531,17 +553,35 @@ class SkillStorage(ABC):
             return
         raise FileNotFoundError(f"Custom skill '{name}' not found.")
 
-    def list_custom_skill_files(self, name: str) -> list[dict[str, str | int | None]]:
+    def _can_access_custom_skill_dir(self, skill_dir: Path) -> bool:
+        """Whether the *current caller scope* may read/write ``skill_dir``.
+
+        Backends that scope custom skills per caller (``LocalSkillStorage``)
+        override this so every flow in the base class inherits the same gate.
+        Backends without caller scoping have no identity to check and keep
+        their existing filtering.
+        """
+        return True
+
+    def list_custom_skill_files(self, name: str, *, shared_read: bool = False) -> list[dict[str, str | int | None]]:
         """Return a flat list of files and directories under custom/<name>/.
 
         Each entry contains ``path`` (relative), ``type`` (``file`` | ``directory``),
         and ``size`` (bytes, files only).
+
+        The ownership gate lives here — not in the HTTP layer — so every
+        backend inherits it and a new caller cannot accidentally expose another
+        user's file tree.  ``shared_read`` may only be set by a caller that has
+        *already* proven a read grant (share row, admin) for this skill; it
+        never comes from a request field.
         """
         import os
 
         normalized_name = self.validate_skill_name(name)
         skill_dir = self.get_custom_skill_dir(normalized_name)
-        if not skill_dir.exists():
+        if not skill_dir.exists() or not (shared_read or self._can_access_custom_skill_dir(skill_dir)):
+            # Uniform "not found": never let a caller tell "someone else's"
+            # apart from "does not exist".
             raise FileNotFoundError(f"Custom skill '{normalized_name}' not found.")
 
         entries: list[dict[str, str | int | None]] = []
@@ -610,9 +650,9 @@ class SkillStorage(ABC):
         normalized_path = relative_path.replace("\\", "/").strip("/")
         if normalized_path == SKILL_MD_FILE:
             raise ValueError("SKILL.md cannot be deleted.")
-        # Deletion is how existing nested copies get cleaned up, so the
-        # nested-copy guard must not apply here.
-        target = self.ensure_safe_support_path(normalized_name, normalized_path, allow_nested_copy=True)
+        # Deletion is how existing nested copies get cleaned up, so it goes
+        # through the delete-only resolver instead of the write allow-list.
+        target = self.ensure_deletable_support_path(normalized_name, normalized_path)
         if not target.is_file():
             raise FileNotFoundError(
                 f"File '{normalized_path}' not found for skill '{normalized_name}'.",

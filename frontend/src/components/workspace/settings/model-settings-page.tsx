@@ -132,7 +132,6 @@ export function ModelSettingsPage({
   const [saving, setSaving] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [form, setForm] = useState<ModelForm>(emptyForm);
-  const [formWarnings, setFormWarnings] = useState<string[]>([]);
 
   const refreshModels = useCallback(async () => {
     setLoading(true);
@@ -160,7 +159,6 @@ export function ModelSettingsPage({
 
   const openCreateDialog = () => {
     setForm(emptyForm);
-    setFormWarnings([]);
     setDialogOpen(true);
     if (step === 3) {
       window.dispatchEvent(new Event("onboarding:advance"));
@@ -169,7 +167,6 @@ export function ModelSettingsPage({
 
   const openEditDialog = (model: CustomModel) => {
     setForm(formFromModel(model));
-    setFormWarnings([]);
     setDialogOpen(true);
   };
 
@@ -189,10 +186,9 @@ export function ModelSettingsPage({
     setSaving(true);
     try {
       const wasCreating = !form.id;
-      let saved: CustomModel;
       if (form.id) {
         const apiKey = buildApiKeyUpdateValue(form.apiKey, form.hasStoredKey);
-        saved = await updateCustomModel(form.id, {
+        await updateCustomModel(form.id, {
           name,
           provider: form.provider,
           model: modelId,
@@ -203,7 +199,7 @@ export function ModelSettingsPage({
           ...(apiKey !== undefined ? { api_key: apiKey } : {}),
         });
       } else {
-        saved = await createCustomModel({
+        await createCustomModel({
           name,
           provider: form.provider,
           model: modelId,
@@ -215,27 +211,12 @@ export function ModelSettingsPage({
         });
       }
 
-      const warnings = saved.capability_warnings ?? [];
-      if (warnings.length > 0) {
-        // Keep the dialog open so the user can adjust the protocol without
-        // losing the saved capability choice.
-        setFormWarnings(warnings);
-        setForm((current) => ({
-          ...current,
-          id: saved.id,
-          hasStoredKey: saved.has_api_key,
-          apiKey: saved.has_api_key ? MASKED_API_KEY : current.apiKey,
-        }));
-        toast.warning(warnings.join("；"));
-      } else {
-        setFormWarnings([]);
-        toast.success(
-          wasCreating
-            ? t.settings.models.createSuccess
-            : t.settings.models.updateSuccess,
-        );
-        setDialogOpen(false);
-      }
+      toast.success(
+        wasCreating
+          ? t.settings.models.createSuccess
+          : t.settings.models.updateSuccess,
+      );
+      setDialogOpen(false);
 
       // Sync onboarding state based on provider changes
       if (!wasCreating) {
@@ -629,20 +610,11 @@ export function ModelSettingsPage({
           </div>
           </div>
 
-          {formWarnings.length > 0 && (
-            <div className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700">
-              {formWarnings.map((warning) => (
-                <p key={warning}>{warning}</p>
-              ))}
-            </div>
-          )}
-
           <DialogFooter>
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => {
-                  setFormWarnings([]);
                   setDialogOpen(false);
                   // If the guide is active, canceling means the user is
                   // abandoning model setup — exit the guide too so it does

@@ -1139,17 +1139,23 @@ def test_worker_maps_typed_llm_failure_to_public_message() -> None:
 
 
 def test_worker_maps_forced_skill_rejection_to_actionable_message() -> None:
-    """A7: paths bypassing the Gateway 422 (scheduled/IM/resume) get a usable hint."""
+    """A7: paths bypassing the Gateway 422 (scheduled/IM/resume) get a usable hint.
+
+    ``_forced_skill_rejection_message`` now distinguishes the four runtime
+    rejection reasons (agent whitelist / another owner / disabled / unknown),
+    so the assertion pins the reason-specific sentence instead of the single
+    generic one that used to cover all of them.
+    """
     from deerflow.runtime.runs.worker import _friendly_error_message
 
     message = _friendly_error_message(
         ValueError("Forced skill 'allot-agent-data-analysis' is not enabled. Enable it on the Skills page, then retry.")
     )
 
-    assert "所选技能当前不可用" in message
+    assert "所选技能已被停用" in message
     assert "Forced skill" not in message
 
-    assert "所选技能当前不可用" in _friendly_error_message(
+    assert "所选技能不存在" in _friendly_error_message(
         ValueError("Forced skill 'other-skill' is not available: it was not found.")
     )
 

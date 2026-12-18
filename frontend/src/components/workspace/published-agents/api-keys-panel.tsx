@@ -170,7 +170,8 @@ export function ApiKeysPanel({
       create: `curl --request POST "${baseUrl}${conversationsUrl}" \\
   --header "Authorization: Bearer ${bearerKey}" \\
   --header "Content-Type: application/json" \\
-  --data '{"metadata": {}}'`,
+  --data '{"metadata": {"biz_no": "B-2024-0001", "creator_name": "Jane Doe"}}'
+# ${t.publishedAgents.integrations.metadataHint}`,
       sync: `curl --request POST "${baseUrl}${runsUrl}/wait" \\
   --header "Authorization: Bearer ${bearerKey}" \\
   --header "Content-Type: application/json" \\
@@ -197,10 +198,11 @@ curl --request POST "${baseUrl}${uploadsUrl}" \\
     {"type":"file_path","path":"photo.png","name":"photo.png"}
   ]}'
 # message 传数组即可带图：text 与 file_path 共存，text 段不可为空（单张图 = 一个 file_path 段，多张就并列多段）
-# path 填上一步返回的 files[].filename，或原样填 files[].path；也可用 {"type":"image_url","image_url":{"url":"https://…"}} 传公网图片或 data: URI
+# path 填上一步返回的 files[].filename，或原样填 files[].path（推荐：先上传再按 file_path 引用）
+# 备选 {"type":"image_url","image_url":{"url":"https://…"}} 只适合公网 http(s) 图片：url 有 5000 字符上限，不要用 data: URI 内联截图（约 3.7KB 原图即超限）
 # 该对话所属 Agent 的模型需支持图片识别，否则返回 422 vision_not_supported`,
     }),
-    [baseUrl, bearerKey, conversationsUrl, runsUrl, uploadsUrl],
+    [baseUrl, bearerKey, conversationsUrl, runsUrl, uploadsUrl, t],
   );
 
   async function submitCreateConversation() {
@@ -638,6 +640,9 @@ curl --request POST "${baseUrl}${uploadsUrl}" \\
                 />
               );
             })()}
+            <p className="text-muted-foreground text-xs leading-5">
+              {t.publishedAgents.integrations.attributesToolHint}
+            </p>
           </div>
         </CardContent>
       </Card>

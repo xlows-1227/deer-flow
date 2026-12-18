@@ -136,8 +136,35 @@ const KNOWN_SVG_TAGS = new Set([
   "feimagel", "feturbulence",
 ]);
 
+/**
+ * Browser-known tags that must still never reach the DOM. `iframe srcdoc`
+ * executes its inline script in a child context that React's "scripts inside
+ * components never run" rule does not cover; the rest either load external
+ * content (`object`/`embed`/`link`/`meta`/`base`) or swallow interaction
+ * (`form`/`input`/`button`/`textarea`). Treating them as unknown downgrades
+ * them to visible text via {@link escapeUnknownNode}.
+ */
+const DENIED_HTML_TAGS = new Set([
+  "iframe",
+  "object",
+  "embed",
+  "script",
+  "style",
+  "form",
+  "input",
+  "button",
+  "textarea",
+  "meta",
+  "link",
+  "base",
+]);
+
 function isKnownTag(tagName: string, inSvg: boolean): boolean {
   const lower = tagName.toLowerCase();
+  // Applies inside <svg> too: <svg><script> has the same execution semantics.
+  if (DENIED_HTML_TAGS.has(lower)) {
+    return false;
+  }
   if (inSvg) {
     return KNOWN_SVG_TAGS.has(lower) || KNOWN_HTML_TAGS.has(lower);
   }
@@ -188,14 +215,14 @@ function escapeUnknownNode(
   return el;
 }
 
-/**
- * Rehype plugin that escapes unrecognized HTML/SVG tags (e.g.
+/** Rehype plugin that escapes unrecognized HTML/SVG tags (e.g.
  * LLM-hallucinated tags like `<path>`, `<query>`, `<ls>`, `<glob>`,
  * `<pattern>`, `<description>`) by converting them back to text nodes so
  * they render as visible text instead of unknown DOM elements. Known HTML
- * tags are always preserved; known SVG tags are only preserved when inside
- * an `<svg>` ancestor, so a stray `<path>` outside an `<svg>` is escaped
- * while a real SVG `<path>` renders normally. Must run AFTER rehype-raw.
+ * tags are preserved except for the execution/embedding tags in
+ * DENIED_HTML_TAGS; known SVG tags are only preserved when inside an `<svg>`
+ * ancestor, so a stray `<path>` outside an `<svg>` is escaped while a real
+ * SVG `<path>` renders normally. Must run AFTER rehype-raw.
  */
 export function rehypeEscapeUnknownTags() {
   return (tree: Root) => {

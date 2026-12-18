@@ -23,7 +23,7 @@ from deerflow.agents.thread_state import SandboxState, ThreadDataState, ThreadSt
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.models import create_chat_model
-from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools
+from deerflow.skills.tool_policy import filter_tools_by_skill_allowed_tools, resolve_base_allowed_tools
 from deerflow.skills.types import Skill
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.token_collector import SubagentTokenCollector
@@ -370,7 +370,11 @@ class SubagentExecutor:
         return all_skills
 
     def _apply_skill_allowed_tools(self, skills: list[Skill]) -> list[BaseTool]:
-        return filter_tools_by_skill_allowed_tools(self._base_tools, skills)
+        return filter_tools_by_skill_allowed_tools(
+            self._base_tools,
+            skills,
+            base_allowed_tools=resolve_base_allowed_tools(self.app_config),
+        )
 
     async def _load_skill_messages(self, skills: list[Skill]) -> list[SystemMessage]:
         """Load skill content as conversation items based on config.skills.
@@ -492,6 +496,12 @@ class SubagentExecutor:
             if self.thread_id:
                 run_config["configurable"] = {"thread_id": self.thread_id}
                 context["thread_id"] = self.thread_id
+            # Run-scoped id: middlewares key per-run state (loop windows, todo
+            # pending queues) by ``(thread_id, run_id)``. Without it every
+            # subagent execution in a thread collapses into the shared
+            # "default" run bucket, sharing state with its parent run and with
+            # sibling subagents.
+            context["run_id"] = result.task_id
             if self.app_config is not None:
                 context["app_config"] = self.app_config
 

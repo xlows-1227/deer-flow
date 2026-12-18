@@ -490,6 +490,54 @@ class TestAsyncExecutionPath:
         assert result.completed_at is not None
 
     @pytest.mark.anyio
+    async def test_aexecute_passes_a_run_scoped_run_id(self, classes, base_config, mock_agent, msg):
+        """Middleware state is keyed by (thread_id, run_id); subagents need own run_id."""
+        SubagentExecutor = classes["SubagentExecutor"]
+
+        final_state = {"messages": [msg.human("Do something"), msg.ai("done", "msg-1")]}
+        captured: dict = {}
+
+        async def capturing_astream(state, **kwargs):
+            captured.update(kwargs)
+            yield final_state
+
+        mock_agent.astream = capturing_astream
+
+        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread", trace_id="test-trace")
+
+        with patch.object(executor, "_create_agent", return_value=mock_agent):
+            result = await executor._aexecute("Do something")
+
+        context = captured["context"]
+        assert context["thread_id"] == "test-thread"
+        assert context["run_id"] == result.task_id
+        assert context["run_id"] != "default"
+
+    @pytest.mark.anyio
+    async def test_aexecute_uses_the_supplied_task_id_as_run_id(self, classes, base_config, mock_agent, msg):
+        """Background executions keep their caller-provided task id as run id."""
+        SubagentExecutor = classes["SubagentExecutor"]
+        SubagentResult = classes["SubagentResult"]
+        SubagentStatus = classes["SubagentStatus"]
+
+        final_state = {"messages": [msg.human("Do something"), msg.ai("done", "msg-1")]}
+        captured: dict = {}
+
+        async def capturing_astream(state, **kwargs):
+            captured.update(kwargs)
+            yield final_state
+
+        mock_agent.astream = capturing_astream
+        holder = SubagentResult(task_id="task-abc", trace_id="test-trace", status=SubagentStatus.RUNNING, started_at=None)
+
+        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread", trace_id="test-trace")
+
+        with patch.object(executor, "_create_agent", return_value=mock_agent):
+            await executor._aexecute("Do something", result_holder=holder)
+
+        assert captured["context"]["run_id"] == "task-abc"
+
+    @pytest.mark.anyio
     async def test_aexecute_collects_ai_messages(self, classes, base_config, mock_agent, msg):
         """Test that AI messages are collected during streaming."""
         SubagentExecutor = classes["SubagentExecutor"]

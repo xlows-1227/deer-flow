@@ -280,7 +280,9 @@ async def _skill_manage_impl(
             await _to_thread(skill_storage.ensure_custom_skill_is_editable, name)
             if path is None:
                 raise ValueError("path is required for remove_file.")
-            target = await _to_thread(skill_storage.ensure_safe_support_path, name, path)
+            # Delete-only resolver: lets the agent clean up legacy nested
+            # residue without widening the write allow-list.
+            target = await _to_thread(skill_storage.ensure_deletable_support_path, name, path)
             if not await _to_thread(target.exists):
                 raise FileNotFoundError(f"Supporting file '{path}' not found for skill '{name}'.")
             prev_content = await _to_thread(target.read_text, encoding="utf-8")

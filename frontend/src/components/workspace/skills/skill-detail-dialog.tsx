@@ -38,7 +38,7 @@ import type {
   SkillSecurityReport,
 } from "@/core/skills/type";
 import type { SkillSecurityWarning } from "@/core/skills/type";
-import { streamdownPlugins } from "@/core/streamdown";
+import { untrustedMarkdownPlugins } from "@/core/streamdown";
 import { cn } from "@/lib/utils";
 
 function prepareSkillPreviewContent(content: string) {
@@ -523,7 +523,7 @@ export function SkillDetailDialog({
                     <div className="mx-auto w-full max-w-3xl">
                       {previewContent ? (
                         <Streamdown
-                          {...streamdownPlugins}
+                          {...untrustedMarkdownPlugins}
                           className={cn(
                             "size-full text-sm leading-relaxed text-gray-800",
                             "[&>*:first-child]:mt-0 [&>*:last-child]:mb-0",

@@ -45,7 +45,7 @@ import type {
   MemoryProfileItem,
   UserMemory,
 } from "@/core/memory/types";
-import { streamdownPlugins } from "@/core/streamdown/plugins";
+import { untrustedMarkdownPlugins } from "@/core/streamdown/plugins";
 import { formatTimeAgo } from "@/core/utils/datetime";
 
 import { SettingsSection } from "./settings-section";
@@ -551,7 +551,7 @@ export function MemorySettingsPage() {
               <div className="min-w-0 rounded-lg border p-4">
                 <Streamdown
                   className="size-full min-w-0 [overflow-wrap:anywhere] [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
-                  {...streamdownPlugins}
+                  {...untrustedMarkdownPlugins}
                 >
                   {profileMarkdown}
                 </Streamdown>
@@ -562,7 +562,7 @@ export function MemorySettingsPage() {
               <div className="min-w-0 rounded-lg border p-4">
                 <Streamdown
                   className="size-full min-w-0 [overflow-wrap:anywhere] [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
-                  {...streamdownPlugins}
+                  {...untrustedMarkdownPlugins}
                 >
                   {dailyMarkdown}
                 </Streamdown>

@@ -461,9 +461,13 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         The stored history keeps everything, which is what lets an already
         poisoned thread send again without deleting any message.
 
-        Dropping an *image* block from the current turn is never silent: the
-        run fails instead, because a 200 response from a model that never saw
-        the attachment is worse than an explicit error.
+        Dropping an *image* block from the current turn is never silent. When the
+        model is known to lack vision the block is replaced with the same
+        readable capability notice ``VisionCapabilityMiddleware`` emits, so both
+        protocols answer identically instead of failing the run; for a model
+        that should have seen the image the run fails, because a 200 response
+        from a model that never saw the attachment is worse than an explicit
+        error.
         """
         messages = getattr(request, "messages", None)
         if not isinstance(messages, (list, tuple)) or not messages:
@@ -474,11 +478,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         if hasattr(context, "get"):
             thread_id = context.get("thread_id")
         anthropic = LLMErrorHandlingMiddleware._request_targets_anthropic(request)
+        current_turn_index = LLMErrorHandlingMiddleware._current_turn_index(messages)
         cleaned, dropped, dropped_indices, dropped_turn_images = (
             LLMErrorHandlingMiddleware._drop_unrequestable_content_blocks(
                 messages,
                 anthropic=anthropic,
-                current_turn_index=LLMErrorHandlingMiddleware._current_turn_index(messages),
+                current_turn_index=current_turn_index,
             )
         )
         if dropped:
@@ -494,16 +499,34 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 anthropic,
             )
         if dropped_turn_images:
-            logger.error(
-                "Image content block(s) from the current turn would not reach the model "
-                "(types=%s anthropic=%s); failing the run instead of sending a "
-                "request the model cannot see the image in.",
-                dict(sorted(dropped_turn_images.items())),
-                anthropic,
+            notice = _vision_notice(
+                context if hasattr(context, "get") else None,
+                image_parts=sum(dropped_turn_images.values()),
             )
-            raise LLMCallFailedError(
-                LLM_IMAGE_BLOCK_DROPPED_TEXT, reason="image_block_dropped"
-            )
+            if notice is not None:
+                # A model without vision must produce the same readable answer
+                # on every protocol: replace the undeliverable image with the
+                # in-band capability notice instead of failing the run, so
+                # Anthropic and OpenAI-compatible requests behave identically.
+                logger.warning(
+                    "Image content block(s) from the current turn cannot be sent by "
+                    "this protocol (types=%s anthropic=%s) and the model has no vision "
+                    "support; replaced with an explicit capability notice.",
+                    dict(sorted(dropped_turn_images.items())),
+                    anthropic,
+                )
+                cleaned = _append_vision_notice(cleaned, index=current_turn_index, text=notice)
+            else:
+                logger.error(
+                    "Image content block(s) from the current turn would not reach the model "
+                    "(types=%s anthropic=%s); failing the run instead of sending a "
+                    "request the model cannot see the image in.",
+                    dict(sorted(dropped_turn_images.items())),
+                    anthropic,
+                )
+                raise LLMCallFailedError(
+                    LLM_IMAGE_BLOCK_DROPPED_TEXT, reason="image_block_dropped"
+                )
         filtered = drop_unactionable_assistant_messages(
             cleaned,
             thread_id=str(thread_id) if thread_id else None,
@@ -828,6 +851,39 @@ def _is_image_block(block: Any, block_type: Any) -> bool:
     # other attachments are ordinary sandbox references.
     suffix = Path(str(block.get("path") or "")).suffix.lower()
     return suffix in VIEWABLE_IMAGE_EXTENSIONS
+
+
+def _vision_notice(context: Any, *, image_parts: int) -> str | None:
+    """Return the in-band capability notice for a vision-less model, if known.
+
+    ``None`` means "not known to lack vision". In that case an undeliverable
+    image block is a real defect — the model would answer without ever seeing
+    the user's image — so the caller must fail the run instead of degrading it.
+    """
+    if not hasattr(context, "get") or context.get("supports_vision") is not False:
+        return None
+    from deerflow.agents.middlewares.vision_capability_middleware import (
+        vision_unsupported_notice,
+    )
+
+    return vision_unsupported_notice(context.get("model_name"), image_parts)
+
+
+def _append_vision_notice(messages: list[Any], *, index: int | None, text: str) -> list[Any]:
+    """Return *messages* with a text notice appended to the turn at *index*.
+
+    The caller's messages (and the checkpoint they came from) are never mutated.
+    """
+    if index is None or not 0 <= index < len(messages):
+        return messages
+    message = messages[index]
+    content = getattr(message, "content", None)
+    copy = getattr(message, "model_copy", None)
+    if not isinstance(content, list) or not callable(copy):
+        return messages
+    updated = list(messages)
+    updated[index] = copy(update={"content": [*content, {"type": "text", "text": text}]})
+    return updated
 
 
 def _usage_value(usage: dict[str, Any], *keys: str) -> Any:

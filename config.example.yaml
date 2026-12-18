@@ -684,6 +684,14 @@ sandbox:
 #   # Recommended: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest (works on both x86_64 and arm64)
 #   # image: enterprise-public-cn-beijing.cr.volces.com/vefaas-public/all-in-one-sandbox:latest
 #
+#   # Locally built image with the preinstalled enhanced Python layer
+#   # (docker/sandbox/requirements-{base,enhanced}.txt). It includes offline OCR
+#   # (rapidocr-onnxruntime) for the image-reading skill, so sandboxes never run
+#   # `pip install` at runtime. Build it first with `make build-sandbox`; behind a
+#   # slow/blocked PyPI index add
+#   # `--build-arg PIP_INDEX_URL=<mirror>` to the docker build command.
+#   # image: deer-flow-sandbox:enhanced
+#
 #   # Base port for sandbox containers (default: 8080)
 #   # port: 8080
 #
@@ -902,6 +910,20 @@ skills:
   # This is used by the agent to access skills in both local and Docker sandbox
   # Default: /mnt/skills
   container_path: /mnt/skills
+
+  # System-level base tools that stay available even when a skill declares a
+  # restrictive `allowed-tools` list. They are unioned with the skill
+  # declarations (base tools ∪ skill allowed-tools) and are still bounded by
+  # the Agent/user tool configuration.
+  # - `get_conversation_attributes` is the only way a skill can read the
+  #   attributes passed in `metadata` when an External API conversation is
+  #   created, so it is enabled by default for every skill.
+  # - Add more tool names here to widen the base set for your deployment.
+  # - Omitted or empty: the built-in default (`get_conversation_attributes`)
+  #   is still applied, so an incomplete config never disables every tool.
+  # - Skills that omit `allowed-tools` stay unrestricted, exactly as before.
+  base_allowed_tools:
+    - get_conversation_attributes
 
 # Note: To restrict which skills are loaded for a specific custom agent,
 # define a `skills` list in that agent's `config.yaml` (e.g. `agents/my-agent/config.yaml`):
@@ -1169,7 +1191,19 @@ connectors:
       mode: read_only
       max_rows: 10000
       statement_timeout_ms: 30000
+      # require_limit only ever tightens: it cannot be turned off by an
+      # instance, connector-type, or grant override. LIMIT is also applied to an
+      # explicit oversized limit such as ``LIMIT 18446744073709551615``.
       require_limit: true
+      # Account-level read-only gate (SHOW GRANTS must prove SELECT only).
+      # - MySQL (SET SESSION TRANSACTION READ ONLY works): defaults to false.
+      # - StarRocks (no usable read-only transaction, so the account is the only
+      #   real guarantee): defaults to true. Writable or elevated accounts
+      #   (PROCESS / LOCK TABLES / REPLICATION SLAVE) are then rejected; set a
+      #   SELECT-only account instead of disabling this.
+      # The switch is sticky-OR across layers, so it can only be turned on here,
+      # never off from a narrower scope.
+      # require_read_only_account: true
   # Oversized connector results are spilled to workspace/connector_results/.
   result_inline_max_chars: 50000
   result_preview_rows: 5

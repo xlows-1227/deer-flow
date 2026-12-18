@@ -9,6 +9,29 @@ from .types import SKILL_MD_FILE, ConnectorRequirement, Skill, SkillCategory
 
 logger = logging.getLogger(__name__)
 
+# ``requires.connectors[]`` values are rendered into the prompt's
+# ``<available_skills>`` XML block, so they are bounded like ``description``.
+MAX_CONNECTOR_CAPABILITY_LENGTH = 64
+MAX_CONNECTOR_PURPOSE_LENGTH = 512
+
+
+def check_connector_requirement_text(field: str, value: str, skill_file: Path | str) -> None:
+    """Validate free text copied from ``requires.connectors[]`` into the prompt.
+
+    ``capability`` and ``purpose`` land inside ``<connector>`` tags, so an
+    unescaped ``</purpose></connector_requirements><skill>`` payload could
+    inject prompt structure.  Angle brackets and control characters are
+    rejected and the length is capped; rendering additionally escapes every
+    field (older skills may predate this rule).
+    """
+    limit = MAX_CONNECTOR_CAPABILITY_LENGTH if field == "capability" else MAX_CONNECTOR_PURPOSE_LENGTH
+    if "<" in value or ">" in value:
+        raise ValueError(f"requires.connectors {field} in {skill_file} cannot contain angle brackets (< or >)")
+    if any(ord(char) < 32 and char not in "\n\t" for char in value):
+        raise ValueError(f"requires.connectors {field} in {skill_file} cannot contain control characters")
+    if len(value) > limit:
+        raise ValueError(f"requires.connectors {field} in {skill_file} is too long ({len(value)} characters). Maximum is {limit} characters.")
+
 
 def parse_skill_frontmatter(content: str, skill_file: Path) -> dict[str, Any]:
     """Parse the leading YAML frontmatter mapping from SKILL.md content.
