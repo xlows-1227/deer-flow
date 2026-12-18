@@ -53,10 +53,15 @@ async function readErrorMessage(response: Response, fallback: string) {
 }
 
 export async function loadSkills() {
-  const skills = await fetch(`${getBackendBaseURL()}/api/skills`, {
+  const response = await fetch(`${getBackendBaseURL()}/api/skills`, {
     headers: getCsrfHeaders(),
   });
-  const json = await skills.json();
+  if (!response.ok) {
+    // A 5xx body is `{detail}`; reading `skills` from it yields an empty list,
+    // which callers treat as "every skill disappeared".
+    throw new Error(await readErrorMessage(response, "Failed to load skills"));
+  }
+  const json = await response.json();
   return json.skills as Skill[];
 }
 

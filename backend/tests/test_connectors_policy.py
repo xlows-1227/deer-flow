@@ -17,6 +17,20 @@ def test_merge_database_policies_takes_stricter_values():
     assert policy.allow_write is False
 
 
+def test_merge_database_policies_keeps_the_row_bound_sticky():
+    # ``require_limit`` may only tighten: a narrower layer cannot switch the
+    # LIMIT enforcement off.
+    policy = merge_database_policies({"require_limit": True}, {"require_limit": False})
+
+    assert policy.require_limit is True
+
+
+def test_merge_database_policies_keeps_the_account_gate_sticky():
+    policy = merge_database_policies({"require_read_only_account": True}, {"require_read_only_account": False})
+
+    assert policy.require_read_only_account is True
+
+
 def test_merge_connector_policies_keeps_non_database_keys():
     policy = merge_connector_policies(
         {"allowed_spaces": ["kb", "ops"], "export_enabled": False, "max_documents_per_query": 20},

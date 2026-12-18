@@ -18,7 +18,7 @@ import { CodeBlock } from "@/components/ai-elements/code-block";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { parseSkillMarkdown } from "@/components/workspace/skills/skill-create-utils";
-import { streamdownPlugins } from "@/core/streamdown";
+import { untrustedMarkdownPlugins } from "@/core/streamdown";
 import { checkCodeFile, getFileName } from "@/core/utils/files";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
@@ -243,7 +243,7 @@ export function SkillFileViewer({
             <div className="mx-auto w-full max-w-3xl p-6">
               <MetadataCard content={activeTab.content} />
               <div className="prose prose-sm max-w-none text-gray-800">
-                <Streamdown {...streamdownPlugins}>
+                <Streamdown {...untrustedMarkdownPlugins}>
                   {activeTab.content}
                 </Streamdown>
               </div>

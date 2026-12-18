@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import posixpath
@@ -5,10 +7,10 @@ import re
 import shlex
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from langchain.tools import tool
 
-from deerflow.agents.thread_state import ThreadDataState
 from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.exceptions import (
@@ -17,13 +19,21 @@ from deerflow.sandbox.exceptions import (
     SandboxRuntimeError,
     SandboxUnavailableError,
     is_sandbox_connection_error,
+    is_sandbox_retry_safe,
 )
 from deerflow.sandbox.file_operation_lock import get_file_operation_lock
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import get_sandbox_provider
 from deerflow.sandbox.search import GrepMatch
 from deerflow.sandbox.security import LOCAL_HOST_BASH_DISABLED_MESSAGE, is_host_bash_allowed
-from deerflow.tools.types import Runtime
+
+if TYPE_CHECKING:
+    # Imported for annotations only: ``deerflow.agents`` eagerly imports the
+    # agent factory and tool registry, which imports this module back through
+    # ``generate_image_tool``. Importing it here at runtime makes
+    # ``deerflow.sandbox.tools`` unimportable when it is the first module that
+    # touches ``deerflow.agents`` (circular import).
+    from deerflow.agents.thread_state import ThreadDataState
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +58,8 @@ _MAX_GLOB_MAX_RESULTS = 1000
 _DEFAULT_GREP_MAX_RESULTS = 100
 _MAX_GREP_MAX_RESULTS = 500
 _DEFAULT_WRITE_FILE_ERROR_MAX_CHARS = 2000
+# One retry is enough: it covers a rebuild that raced the read-modify-write.
+_STR_REPLACE_MAX_ATTEMPTS = 2
 _LOCAL_BASH_CWD_COMMANDS = {"cd", "pushd"}
 _LOCAL_BASH_COMMAND_WRAPPERS = {"command", "builtin"}
 _LOCAL_BASH_COMMAND_PREFIX_KEYWORDS = {"!", "{", "case", "do", "elif", "else", "for", "if", "select", "then", "time", "until", "while"}
@@ -407,7 +419,7 @@ def _get_custom_mount_for_path(path: str):
     return best
 
 
-def _extract_thread_id_from_thread_data(thread_data: "ThreadDataState | None") -> str | None:
+def _extract_thread_id_from_thread_data(thread_data: ThreadDataState | None) -> str | None:
     """Extract thread_id from thread_data by inspecting workspace_path.
 
     The workspace_path has the form
@@ -1446,25 +1458,60 @@ def _recover_sandbox(runtime: Runtime | None, sandbox_id: str) -> Sandbox | None
         return None
 
 
-def _call_sandbox[SandboxResult](
+def _execute_on_sandbox[SandboxResult](
     runtime: Runtime | None,
     operation: Callable[[Sandbox], SandboxResult],
     sandbox: Sandbox | None = None,
-) -> SandboxResult:
-    """Run one sandbox operation, rebuilding once if the endpoint is unreachable.
+    *,
+    idempotent: bool = True,
+    operation_name: str | None = None,
+) -> tuple[SandboxResult, Sandbox]:
+    """Run one sandbox operation and return its result plus the sandbox used.
 
-    Business failures are propagated unchanged. Only transport failures trigger
-    a single rebuild+retry so a deleted container cannot poison the rest of the
-    run, while a failed rebuild surfaces an explicit "sandbox unavailable"
-    error instead of an empty result.
+    Business failures are propagated unchanged. Only transport failures are
+    handled, and how they are handled depends on whether the operation can be
+    replayed safely:
+
+    * Idempotent operations (reads, listings, full overwrites) rebuild the
+      sandbox once and replay, so a deleted container cannot poison the rest of
+      the run.
+    * Non-idempotent operations (``bash``, appends) are never replayed: the
+      command may have run already. They still trigger the rebuild so later
+      calls hit a live container, then surface a structured
+      ``SandboxUnavailableError`` whose ``outcome_unknown`` flag tells the
+      caller whether a retry could duplicate the effect.
+
+    The second return value is the sandbox that actually served the call, which
+    may differ from ``sandbox`` when a rebuild happened.
     """
     current = sandbox if sandbox is not None else ensure_sandbox_initialized(runtime)
+    label = operation_name or getattr(operation, "__name__", "operation")
     try:
-        return operation(current)
+        return operation(current), current
     except Exception as e:
         if not is_sandbox_connection_error(e):
             raise
-        logger.warning("Sandbox %s unreachable during tool call; rebuilding once", current.id)
+        retry_safe = is_sandbox_retry_safe(e)
+        if not idempotent:
+            logger.warning(
+                "Sandbox %s unreachable during non-idempotent %s; rebuilding without replay",
+                current.id,
+                label,
+            )
+            _recover_sandbox(runtime, current.id)
+            if retry_safe:
+                detail = "the request never reached the sandbox, so a blind retry cannot duplicate it"
+            else:
+                detail = "its outcome is unknown (the request was sent before the timeout), so retrying may apply the effect twice"
+            raise SandboxUnavailableError(
+                f"Sandbox {current.id} is unavailable during '{label}'. "
+                f"The operation was not replayed because it is not idempotent: {detail}.",
+                sandbox_id=current.id,
+                reason=str(e),
+                operation=label,
+                outcome_unknown=not retry_safe,
+            ) from e
+        logger.warning("Sandbox %s unreachable during %s; rebuilding once", current.id, label)
         recovered = _recover_sandbox(runtime, current.id)
         if recovered is None:
             raise SandboxUnavailableError(
@@ -1472,8 +1519,33 @@ def _call_sandbox[SandboxResult](
                 "The sandbox container is gone; retry the operation.",
                 sandbox_id=current.id,
                 reason=str(e),
+                operation=label,
+                outcome_unknown=not retry_safe,
             ) from e
-        return operation(recovered)
+        return operation(recovered), recovered
+
+
+def _call_sandbox[SandboxResult](
+    runtime: Runtime | None,
+    operation: Callable[[Sandbox], SandboxResult],
+    sandbox: Sandbox | None = None,
+    *,
+    idempotent: bool = True,
+    operation_name: str | None = None,
+) -> SandboxResult:
+    """Run one sandbox operation, rebuilding once if the endpoint is unreachable.
+
+    See :func:`_execute_on_sandbox`. Pass ``idempotent=False`` for operations
+    that must never be replayed transparently (``bash``, appending writes):
+    they report a structured ``SandboxUnavailableError`` instead.
+    """
+    return _execute_on_sandbox(
+        runtime,
+        operation,
+        sandbox,
+        idempotent=idempotent,
+        operation_name=operation_name,
+    )[0]
 
 
 def ensure_thread_directories_exist(runtime: Runtime | None) -> None:
@@ -1607,6 +1679,14 @@ def _truncate_ls_output(output: str, max_chars: int) -> str:
     return f"{output[:kept]}{marker}"
 
 
+# Deferred import with a deliberate position: ``deerflow.tools`` builds the
+# whole tool registry on import, and ``generate_image_tool`` imports
+# ``get_thread_data``/``mask_local_paths_in_output`` from this module. Importing
+# it at the top of the file would make this partial module unimportable in that
+# direction; by now both helpers exist, so the cycle resolves.
+from deerflow.tools.types import Runtime  # noqa: E402
+
+
 @tool("bash", parse_docstring=True)
 def bash_tool(runtime: Runtime, description: str, command: str) -> str:
     """Execute a bash command in a Linux environment.
@@ -1648,7 +1728,9 @@ def bash_tool(runtime: Runtime, description: str, command: str) -> str:
         except Exception:
             max_chars = 20000
         return _truncate_bash_output(
-            _call_sandbox(runtime, lambda sb: sb.execute_command(command), sandbox),
+            # A command is never replayed: rebuilding and re-running it would
+            # execute side effects twice.
+            _call_sandbox(runtime, lambda sb: sb.execute_command(command), sandbox, idempotent=False, operation_name="bash"),
             max_chars,
         )
     except SandboxError as e:
@@ -2051,7 +2133,15 @@ def write_file_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
-            _call_sandbox(runtime, lambda sb: sb.write_file(path, content, append), sandbox)
+            # Overwriting is idempotent (same bytes land either way); appending
+            # is not, so a transport failure is reported instead of replayed.
+            _call_sandbox(
+                runtime,
+                lambda sb: sb.write_file(path, content, append),
+                sandbox,
+                idempotent=not append,
+                operation_name="write_file(append=True)" if append else "write_file",
+            )
         return "OK"
     except SandboxError as e:
         return _format_write_file_error(requested_path, e, runtime)
@@ -2129,17 +2219,36 @@ def str_replace_tool(
                 path = _resolve_and_validate_user_data_path(path, thread_data)
             # Custom mount paths are resolved by LocalSandbox._resolve_path()
         with get_file_operation_lock(sandbox, path):
-            content = _call_sandbox(runtime, lambda sb: sb.read_file(path), sandbox)
-            if not content:
+            # Read-modify-write must stay on one container. The read may rebuild
+            # the sandbox on a transport error, in which case the freshly
+            # rebuilt handle (not ``sandbox``) is the one holding the content we
+            # just read; writing through the stale handle would lose the edit.
+            for attempt in range(_STR_REPLACE_MAX_ATTEMPTS):
+                current = ensure_sandbox_initialized(runtime)
+                content, read_sandbox = _execute_on_sandbox(runtime, lambda sb: sb.read_file(path), current, operation_name="read_file")
+                if not content:
+                    # Reporting success here would silently discard the edit.
+                    return f"Error: Cannot replace text in an empty or unreadable file: {requested_path}"
+                if old_str not in content:
+                    return f"Error: String to replace not found in file: {requested_path}"
+                if replace_all:
+                    updated = content.replace(old_str, new_str)
+                else:
+                    updated = content.replace(old_str, new_str, 1)
+                # A concurrent caller may have rebuilt the container between the
+                # read and the write; redo the whole read-modify-write once.
+                if attempt + 1 < _STR_REPLACE_MAX_ATTEMPTS and ensure_sandbox_initialized(runtime) is not read_sandbox:
+                    logger.warning("Sandbox changed between read and write for %s; redoing read-modify-write", path)
+                    continue
+                _execute_on_sandbox(
+                    runtime,
+                    lambda sb: sb.write_file(path, updated),
+                    read_sandbox,
+                    operation_name="write_file",
+                )
                 return "OK"
-            if old_str not in content:
-                return f"Error: String to replace not found in file: {requested_path}"
-            if replace_all:
-                content = content.replace(old_str, new_str)
-            else:
-                content = content.replace(old_str, new_str, 1)
-            _call_sandbox(runtime, lambda sb: sb.write_file(path, content), sandbox)
-        return "OK"
+            # Only reachable if a future edit adds another ``continue`` path.
+            return f"Error: Sandbox changed repeatedly while replacing text in {requested_path}; retry the operation."
     except SandboxError as e:
         return f"Error: {e}"
     except FileNotFoundError:

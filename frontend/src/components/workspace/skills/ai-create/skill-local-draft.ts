@@ -9,6 +9,11 @@ export interface SkillLocalDraft {
   files: Record<string, string>;
   displayName?: string;
   descriptionZh?: string;
+  /**
+   * Workspace paths the user edited or saved locally. Thread imports must not
+   * overwrite them, so the marker has to survive `dirty` being cleared on save.
+   */
+  editedPaths?: string[];
 }
 
 export interface SkillLocalBinaryFile {
@@ -42,6 +47,7 @@ export function createEmptyLocalDraft(): SkillLocalDraft {
     skillName: null,
     directories: [],
     files: {},
+    editedPaths: [],
   };
 }
 
@@ -57,6 +63,7 @@ export function loadLocalDraft(threadId: string): SkillLocalDraft | null {
       files: parsed.files ?? {},
       displayName: parsed.displayName ?? "",
       descriptionZh: parsed.descriptionZh ?? "",
+      editedPaths: Array.isArray(parsed.editedPaths) ? parsed.editedPaths : [],
     };
   } catch {
     return null;
@@ -112,18 +119,17 @@ export function saveLocalDraft(
     sessionStorage.setItem(key, serialized);
     return true;
   } catch (error) {
-    if (isQuotaExceededError(error)) {
-      removeOtherLocalDrafts(key);
-      try {
-        sessionStorage.setItem(key, serialized);
-        return true;
-      } catch {
-        removeDraftStorageKey(key);
-        return false;
-      }
+    if (!isQuotaExceededError(error)) return false;
+    // Reclaim space held by other drafts, then retry. Never delete the current
+    // key on failure: the previous snapshot is the most recent state we can
+    // still restore, and dropping it loses the draft silently.
+    removeOtherLocalDrafts(key);
+    try {
+      sessionStorage.setItem(key, serialized);
+      return true;
+    } catch {
+      return false;
     }
-    removeDraftStorageKey(key);
-    return false;
   }
 }
 
@@ -140,6 +146,35 @@ export function isLocalDraftEmpty(draft: SkillLocalDraft) {
 
 function normalizeDraftPath(path: string) {
   return path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+/** Workspace paths whose local content wins over anything a thread imports. */
+export function getLocallyEditedPaths(draft: SkillLocalDraft): Set<string> {
+  return new Set((draft.editedPaths ?? []).map(normalizeDraftPath));
+}
+
+export function markLocalFileEdited(
+  draft: SkillLocalDraft,
+  path: string,
+): SkillLocalDraft {
+  const normalized = normalizeDraftPath(path);
+  if (!normalized) return draft;
+  const current = draft.editedPaths ?? [];
+  if (current.includes(normalized)) return draft;
+  return { ...draft, editedPaths: [...current, normalized] };
+}
+
+export function clearLocalFileEdited(
+  draft: SkillLocalDraft,
+  path: string,
+): SkillLocalDraft {
+  const normalized = normalizeDraftPath(path);
+  const current = draft.editedPaths ?? [];
+  if (!current.includes(normalized)) return draft;
+  return {
+    ...draft,
+    editedPaths: current.filter((item) => item !== normalized),
+  };
 }
 
 function isPathUnderPrefix(path: string, prefix: string) {
@@ -193,7 +228,13 @@ export function removeLocalFile(
   }
   const files = { ...draft.files };
   delete files[normalized];
-  return { ...draft, files };
+  return {
+    ...draft,
+    files,
+    editedPaths: (draft.editedPaths ?? []).filter(
+      (item) => item !== normalized,
+    ),
+  };
 }
 
 export function removeLocalDirectory(
@@ -209,7 +250,14 @@ export function removeLocalDirectory(
   const directories = draft.directories.filter(
     (path) => !isPathUnderPrefix(path, prefix),
   );
-  return { ...draft, files, directories };
+  return {
+    ...draft,
+    files,
+    directories,
+    editedPaths: (draft.editedPaths ?? []).filter(
+      (path) => !isPathUnderPrefix(path, prefix),
+    ),
+  };
 }
 
 export function buildRenamedChildPath(currentPath: string, nextName: string) {
@@ -264,7 +312,13 @@ export function renameLocalFilePath(
   files[newNormalized] = files[oldNormalized] ?? "";
   delete files[oldNormalized];
 
-  const next: SkillLocalDraft = { ...draft, files };
+  const next: SkillLocalDraft = {
+    ...draft,
+    files,
+    editedPaths: (draft.editedPaths ?? []).map((path) =>
+      path === oldNormalized ? newNormalized : path,
+    ),
+  };
   ensureAncestorDirectories(next, newNormalized);
   return next;
 }
@@ -299,7 +353,14 @@ export function renameLocalDirectoryPath(
     ),
   ];
 
-  return { ...draft, files, directories };
+  return {
+    ...draft,
+    files,
+    directories,
+    editedPaths: (draft.editedPaths ?? []).map((path) =>
+      remapPathUnderPrefix(path, oldNormalized, newNormalized),
+    ),
+  };
 }
 
 function ensureAncestorDirectories(draft: SkillLocalDraft, path: string) {
@@ -553,6 +614,7 @@ export function reorganizeSkillsIntoNamedFolder(
     skillName,
     directories: [],
     files: {},
+    editedPaths: [],
   };
 
   for (const directory of draft.directories) {
@@ -563,6 +625,10 @@ export function reorganizeSkillsIntoNamedFolder(
 
   for (const [path, content] of Object.entries(draft.files)) {
     next = addLocalFile(next, movePath(path), content);
+  }
+
+  for (const path of draft.editedPaths ?? []) {
+    next = markLocalFileEdited(next, movePath(path));
   }
 
   return next;

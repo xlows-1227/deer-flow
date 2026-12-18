@@ -54,10 +54,26 @@ _SAFE_PRIVILEGES = frozenset(
         "SHOW VIEW",
         "SHOW DATABASES",
         "USAGE",
-        "PROCESS",
         "REFERENCES",
-        "LOCK TABLES",
         "REPLICATION CLIENT",
+    }
+)
+
+# Read-only in the literal sense, but they expose other sessions or replication
+# streams and therefore cannot be considered safe for a connector account:
+# - ``PROCESS``: ``SHOW PROCESSLIST`` reveals every other session's running SQL
+#   (including literals and therefore business data another account typed).
+# - ``LOCK TABLES``: lets the connection take table locks and stall production
+#   writers, i.e. a denial-of-service capability.
+# - ``REPLICATION SLAVE`` / ``REPLICATION REPLICA``: can stream the binary log,
+#   which contains every write statement on the server.
+# They are kept out of ``_SAFE_PRIVILEGES`` and rejected by
+# ``require_read_only_account`` (reported separately so the operator gets an
+# actionable reason instead of "unknown privilege").
+_ELEVATED_PRIVILEGES = frozenset(
+    {
+        "PROCESS",
+        "LOCK TABLES",
         "REPLICATION SLAVE",
         "REPLICATION REPLICA",
     }
@@ -77,10 +93,13 @@ class GrantAssessment:
     write_privileges: tuple[str, ...] = ()
     unresolved: tuple[str, ...] = ()
     privileges: tuple[str, ...] = ()
+    # Privileges that do not write but still expose other sessions, locks, or
+    # the replication stream. Rejected by the read-only account gate.
+    elevated: tuple[str, ...] = ()
 
     @property
     def is_read_only(self) -> bool:
-        return bool(self.grants) and not self.write_privileges and not self.unresolved
+        return bool(self.grants) and not self.write_privileges and not self.unresolved and not self.elevated
 
 
 def _split_lines(lines) -> list[str]:
@@ -111,6 +130,7 @@ def assess_grant_lines(lines) -> GrantAssessment:
     write_privileges: list[str] = []
     unresolved: list[str] = []
     all_privileges: list[str] = []
+    elevated: list[str] = []
 
     for line in _split_lines(lines):
         grants.append(line)
@@ -153,6 +173,8 @@ def assess_grant_lines(lines) -> GrantAssessment:
         for privilege in privileges:
             if privilege in _WRITE_PRIVILEGES or privilege.startswith(_WRITE_PREFIXES):
                 write_privileges.append(privilege)
+            elif privilege in _ELEVATED_PRIVILEGES:
+                elevated.append(privilege)
             elif privilege not in _SAFE_PRIVILEGES:
                 unresolved.append(f"unrecognized privilege {privilege} in: {line[:160]}")
 
@@ -161,4 +183,5 @@ def assess_grant_lines(lines) -> GrantAssessment:
         write_privileges=tuple(dict.fromkeys(write_privileges)),
         unresolved=tuple(unresolved),
         privileges=tuple(dict.fromkeys(all_privileges)),
+        elevated=tuple(dict.fromkeys(elevated)),
     )

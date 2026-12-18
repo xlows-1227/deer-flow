@@ -277,6 +277,20 @@ def _build_default_registry() -> ConnectorRegistry:
         "require_limit": True,
         "require_read_only_account": False,
     }
+    # StarRocks has no transaction-level read-only mode
+    # (``transaction_read_only`` is a documented no-op), and its
+    # ``read_only_session_statements()`` is therefore empty. The AST guard alone
+    # cannot stop a stored function inside an otherwise read-only SELECT, so the
+    # only real guarantee left is the account. Defaulting the gate to ON is the
+    # fail-closed choice: the worst case is a connector that refuses to run until
+    # a SELECT-only account is configured, whereas defaulting it OFF silently
+    # ships a connector with no database-level read-only guarantee at all.
+    # ``require_read_only_account`` merges sticky-OR, so a narrower grant cannot
+    # turn it back off.
+    account_privileges_default_policy = {
+        **default_policy,
+        "require_read_only_account": True,
+    }
     credential_schema = {
         "url": {"type": "secret", "required": False},
         "username": {"type": "string", "required": False},
@@ -307,7 +321,7 @@ def _build_default_registry() -> ConnectorRegistry:
             read_only_enforcement="account_privileges",
             config_schema=_database_config_schema(default_port=9030, port_name="query_port"),
             credential_schema=credential_schema,
-            default_policy=default_policy,
+            default_policy=account_privileges_default_policy,
         )
     )
     registry.register(

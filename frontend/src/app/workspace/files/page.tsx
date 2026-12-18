@@ -71,7 +71,7 @@ import type {
   UserFileItem,
   UserFileTypeFilter,
 } from "@/core/files";
-import { streamdownPlugins } from "@/core/streamdown";
+import { untrustedMarkdownPlugins } from "@/core/streamdown";
 import { deleteUploadedFile } from "@/core/uploads/api";
 import { cn } from "@/lib/utils";
 
@@ -1129,7 +1129,7 @@ export default function WorkspaceFilesPage() {
                 srcDoc={previewContent}
               />
             ) : (
-              <Streamdown className="p-6" {...streamdownPlugins}>
+              <Streamdown className="p-6" {...untrustedMarkdownPlugins}>
                 {previewContent}
               </Streamdown>
             )}

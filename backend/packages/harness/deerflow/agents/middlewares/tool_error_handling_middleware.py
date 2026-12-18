@@ -113,6 +113,13 @@ def _build_runtime_middlewares(
 
         middlewares.append(FilePathImageMiddleware())
 
+    # This runs after every model-call middleware registered by the callers
+    # (lead agent: ViewImageMiddleware / FilePathImageMiddleware /
+    # VisionCapabilityMiddleware), so it is the last layer before the provider.
+    # It therefore also owns the protocol-level content filter: an image block
+    # that cannot be sent by this protocol is replaced with the shared
+    # ``vision_not_supported`` notice when the model has no vision, instead of
+    # failing the run in a way VisionCapabilityMiddleware could never describe.
     middlewares.append(LLMErrorHandlingMiddleware(app_config=app_config))
 
     # Guardrail middleware (if configured)

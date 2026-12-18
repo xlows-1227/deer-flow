@@ -11,7 +11,12 @@ from deerflow.config.connectors_config import ConnectorsConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.connectors.adapters.mysql import MySQLConnectorAdapter
 from deerflow.connectors.adapters.starrocks import StarRocksConnectorAdapter
-from deerflow.connectors.errors import ConnectorAuthorizationError, ConnectorCapabilityError
+from deerflow.connectors.errors import (
+    ConnectorAuthorizationError,
+    ConnectorCapabilityError,
+    ConnectorSqlUnparseableError,
+)
+from deerflow.connectors.policy import merge_database_policies
 from deerflow.connectors.registry import get_connector_registry
 from deerflow.connectors.schemas import (
     CONNECTOR_ACTION_GENERIC,
@@ -261,6 +266,26 @@ async def test_published_context_without_grant_records_fails_closed(service: Con
 
 
 @pytest.mark.asyncio
+async def test_unauthorized_caller_never_gets_a_parse_error(service: ConnectorService):
+    """Authorization happens before parsing, so invalid SQL is not an oracle."""
+    connector = await _mysql_connector(service)
+    unauthenticated = ConnectorRuntimeContext(user_id="viewer", connector_capabilities={connector.id: []})
+
+    with pytest.raises(ConnectorAuthorizationError):
+        await service.query_database(connector.id, "SELEC * FROM orders", reason="probe", context=unauthenticated)
+
+    # A statement no grant covers is denied for the same reason, so the error
+    # code never distinguishes "unparseable" from "unauthorized".
+    with pytest.raises(ConnectorAuthorizationError):
+        await service.query_database(connector.id, "SELECT * FROM orders.t", reason="probe", context=unauthenticated)
+
+    # Once authorized, the guard is still in front of the adapter.
+    authorized = ConnectorRuntimeContext(user_id="owner")
+    with pytest.raises(ConnectorSqlUnparseableError):
+        await service.query_database(connector.id, "SELEC * FROM orders", reason="probe", context=authorized)
+
+
+@pytest.mark.asyncio
 async def test_published_map_with_any_capability_still_lists_the_connector(service: ConnectorService):
     connector = await _mysql_connector(service)
     context = ConnectorRuntimeContext(
@@ -279,9 +304,22 @@ def test_registry_declares_read_only_enforcement_per_engine():
     assert registry.get("mysql").read_only_enforcement == "session_transaction"
     assert registry.get("starrocks").read_only_enforcement == "account_privileges"
     assert registry.get("mysql").default_policy["require_read_only_account"] is False
-    assert registry.get("starrocks").default_policy["require_read_only_account"] is False
+    # StarRocks has no read-only session, so the account gate is the only real
+    # guarantee and therefore defaults to ON.
+    assert registry.get("starrocks").default_policy["require_read_only_account"] is True
     assert MySQLConnectorAdapter.read_only_enforcement == registry.get("mysql").read_only_enforcement
     assert StarRocksConnectorAdapter.read_only_enforcement == registry.get("starrocks").read_only_enforcement
+
+
+def test_account_privileges_engine_is_fail_closed_through_the_policy_merge():
+    # A narrower (instance or grant) layer must not be able to turn the gate off.
+    merged = merge_database_policies(
+        get_connector_registry().get("starrocks").default_policy,
+        {"require_read_only_account": False, "require_limit": False},
+    )
+
+    assert merged.require_read_only_account is True
+    assert merged.require_limit is True
 
 
 def test_registry_exposes_capability_metadata_to_the_frontend():

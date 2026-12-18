@@ -473,6 +473,8 @@ export interface Translations {
       createConversationFailed: string;
       conversationCreated: string;
       conversationHint: string;
+      metadataHint: string;
+      attributesToolHint: string;
       sync: string;
       sse: string;
       async: string;
@@ -627,6 +629,35 @@ export interface Translations {
     chats: string;
     newChat: string;
     untitled: string;
+  };
+
+  // Skills management page (/workspace/skills)
+  skillsPage: {
+    title: string;
+    description: string;
+    newSkill: string;
+    quickCreate: string;
+    chatCreate: string;
+    uploadZip: string;
+    totalSkills: string;
+    enabledSkills: string;
+    filterAll: string;
+    searchPlaceholder: string;
+    loading: string;
+    loadFailed: string;
+    emptyTitle: string;
+    emptyDescription: string;
+    ownerManagedHint: string;
+    unscanned: string;
+    unscannedHint: string;
+    securityFailed: string;
+    securityFailedHint: string;
+    securityOverridden: string;
+    securityOverriddenHint: string;
+    actionsLabel: (name: string) => string;
+    deleteConfirm: (name: string) => string;
+    deleteSuccess: string;
+    deleteFailed: string;
   };
 
   // Tool calls

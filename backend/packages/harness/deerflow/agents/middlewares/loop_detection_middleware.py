@@ -763,6 +763,11 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     @override
     def before_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
+        # Runs on *every* graph invocation, not once per logical run: a resumed
+        # run (checkpoint replay) re-enters here and the hash window is reset
+        # again, so repetition counted before the resume is forgotten. That is
+        # intentional — the reset only decides where counting restarts, and the
+        # ``(thread_id, run_id)`` key still keeps separate runs isolated.
         self._clear_other_run_pending_warnings(runtime)
         self._reset_current_run_tool_freq(runtime)
         self._reset_current_run_hash_state(runtime)
@@ -770,6 +775,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     @override
     async def abefore_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
+        # Same unconditional reset as ``before_agent``, including the loss of
+        # the window when a run resumes inside the same run id.
         self._clear_other_run_pending_warnings(runtime)
         self._reset_current_run_tool_freq(runtime)
         self._reset_current_run_hash_state(runtime)

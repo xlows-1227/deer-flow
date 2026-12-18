@@ -27,3 +27,7 @@ diagrams
 plantuml
 lark-oapi>=1.7.3
 playwright
+# Offline OCR for the image-reading skill: models ship inside the wheel, so the
+# container never downloads weights and never needs pip at runtime. Pinned to the
+# exact version documented in skills/public/image-reading (keep both in sync).
+rapidocr-onnxruntime==1.4.4

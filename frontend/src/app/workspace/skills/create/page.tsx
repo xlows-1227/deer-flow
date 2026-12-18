@@ -28,7 +28,7 @@ import {
   validateSkillMarkdownContent,
 } from "@/components/workspace/skills/skill-create-utils";
 import { createCustomSkill } from "@/core/skills/api";
-import { streamdownPlugins } from "@/core/streamdown";
+import { untrustedMarkdownPlugins } from "@/core/streamdown";
 
 export default function CreateSkillPage() {
   const router = useRouter();
@@ -274,7 +274,7 @@ export default function CreateSkillPage() {
               </TabsContent>
               <TabsContent value="preview" className="min-h-0 overflow-y-auto">
                 <div className="prose prose-sm max-w-none p-6 text-gray-800">
-                  <Streamdown {...streamdownPlugins}>{content}</Streamdown>
+                  <Streamdown {...untrustedMarkdownPlugins}>{content}</Streamdown>
                 </div>
               </TabsContent>
             </Tabs>

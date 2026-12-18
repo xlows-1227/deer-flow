@@ -28,6 +28,15 @@ class SkillsConfig(BaseModel):
         default="/mnt/skills",
         description="Path where skills are mounted in the sandbox container",
     )
+    base_allowed_tools: list[str] = Field(
+        default_factory=lambda: ["get_conversation_attributes"],
+        description=(
+            "System-level base tools that stay available even when a skill declares a restrictive "
+            "`allowed-tools` list. They are unioned with the skill declarations and still bounded by the "
+            "agent/user tool configuration. A missing or empty list falls back to the built-in default "
+            "(`get_conversation_attributes`)."
+        ),
+    )
 
     def get_skills_path(self) -> Path:
         """

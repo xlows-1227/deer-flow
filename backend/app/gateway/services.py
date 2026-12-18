@@ -153,6 +153,10 @@ _CONTEXT_CONFIGURABLE_KEYS: frozenset[str] = frozenset(
     }
 )
 _SERVER_ONLY_SKILL_CONTEXT_KEYS = frozenset({"skill_projection_manifest", "skill_grants"})
+# ``skill_name`` is chosen by the server from the public ``body.context``
+# channel after the ownership/share pre-check; a client-supplied copy in
+# ``config.configurable`` would reach the worker without ever being validated.
+_CLIENT_STRIPPED_CONFIGURABLE_KEYS = _SERVER_ONLY_SKILL_CONTEXT_KEYS | {"skill_name"}
 
 _SERVER_RESERVED_CONFIG_PREFIXES: tuple[str, ...] = ("__agent_",)
 
@@ -169,7 +173,66 @@ def _sanitize_client_context(context: Mapping[str, Any]) -> dict[str, Any]:
 
 def _sanitize_client_configurable(configurable: Mapping[str, Any]) -> dict[str, Any]:
     """Preserve public LangGraph options while removing server-owned fields."""
-    return {key: value for key, value in configurable.items() if not _is_server_reserved_config_key(key)}
+    return {key: value for key, value in configurable.items() if not _is_server_reserved_config_key(key) and key not in _CLIENT_STRIPPED_CONFIGURABLE_KEYS}
+
+
+def _forced_skill_candidates(body: Any) -> list[str]:
+    """Collect every client-supplied forced-skill value from a Run request."""
+    candidates: list[str] = []
+
+    def _collect(container: Any) -> None:
+        if isinstance(container, Mapping):
+            value = container.get("skill_name")
+            if isinstance(value, str) and value.strip():
+                candidates.append(value.strip())
+
+    _collect(getattr(body, "context", None))
+    raw_config = getattr(body, "config", None)
+    if isinstance(raw_config, Mapping):
+        _collect(raw_config.get("configurable"))
+        _collect(raw_config.get("context"))
+    return candidates
+
+
+def _resolve_effective_forced_skill(body: Any) -> str | None:
+    """Return the single forced-skill name a request is asking for.
+
+    ``body.context.skill_name`` and the two client-controllable runtime
+    containers can each carry one; disagreeing values are rejected instead of
+    silently picking one (the pre-check would otherwise validate a different
+    skill than the worker executes).
+    """
+    candidates = _forced_skill_candidates(body)
+    distinct = set(candidates)
+    if len(distinct) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "conflicting_skill_name",
+                "message": (
+                    "Conflicting 'skill_name' values in the request: "
+                    f"{', '.join(sorted(distinct))}. Send exactly one forced skill."
+                ),
+            },
+        )
+    return next(iter(distinct), None)
+
+
+def _apply_effective_forced_skill(config: dict[str, Any], forced_skill: str | None) -> None:
+    """Pin the pre-checked skill name onto both runtime option containers.
+
+    The worker reads ``skill_name`` from ``configurable``/``context``; writing
+    the exact value the 422 pre-check validated keeps the checked subject and
+    the executed subject identical.
+    """
+    for container_name in ("configurable", "context"):
+        container = config.get(container_name)
+        if not isinstance(container, dict):
+            continue
+        if forced_skill:
+            container["skill_name"] = forced_skill
+        else:
+            container.pop("skill_name", None)
 
 
 def merge_run_context_overrides(config: dict[str, Any], context: Mapping[str, Any] | None, *, thread_id: str | None = None) -> None:
@@ -233,21 +296,24 @@ async def _resolve_caller_skill_grants(request: Request, *, config: Any) -> list
 
 
 async def _inject_caller_skill_grants_and_validate(
-    body_context: Mapping[str, Any],
+    body: Any,
     request: Request,
-) -> None:
+) -> str | None:
     """Stamp trusted grants on ``request.state`` and pre-validate a forced skill.
 
     Runs before ``create_or_reject`` so an unusable ``skill_name`` fails with an
     actionable 422 instead of creating a Run that dies inside the worker.
+
+    Returns the effective forced-skill name (``None`` when the run forces no
+    skill) so the caller can pin exactly that value onto the runtime config.
     """
     config = get_app_config()
     grants = await _resolve_caller_skill_grants(request, config=config)
     request.state.skill_grants = [grant.to_context_payload() for grant in grants]
 
-    forced_skill = body_context.get("skill_name")
-    if not isinstance(forced_skill, str) or not forced_skill.strip():
-        return
+    forced_skill = _resolve_effective_forced_skill(body)
+    if not forced_skill:
+        return None
     user = getattr(request.state, "user", None)
     user_id = str(getattr(user, "id", "")) or None
     await ensure_run_skill_available(
@@ -256,6 +322,7 @@ async def _inject_caller_skill_grants_and_validate(
         user_id=user_id,
         grants=grants,
     )
+    return forced_skill
 
 
 def inject_authenticated_user_context(config: dict[str, Any], request: Request) -> None:
@@ -543,8 +610,9 @@ async def _start_run_scoped(
     # Skill authorization snapshot + forced-skill pre-check must both happen
     # before the Run is durable.  Published runs use their frozen Release
     # skills instead of the caller's shared grants.
+    forced_skill: str | None = None
     if published_context is None:
-        await _inject_caller_skill_grants_and_validate(body_context, request)
+        forced_skill = await _inject_caller_skill_grants_and_validate(body, request)
 
     try:
         record = await run_mgr.create_or_reject(
@@ -608,6 +676,9 @@ async def _start_run_scoped(
         merge_run_context_overrides(config, getattr(body, "context", None), thread_id=thread_id)
         inject_server_skill_context(config, request)
         inject_authenticated_user_context(config, request)
+        # The pre-check validated ``forced_skill``; make sure the worker cannot
+        # read a different value from any client-controllable container.
+        _apply_effective_forced_skill(config, forced_skill)
         if draft_sandbox_context is not None:
             _inject_draft_sandbox_context(config, draft_sandbox_context)
 

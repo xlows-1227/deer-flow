@@ -20,16 +20,17 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any
 
 from fastapi import HTTPException
 
 from deerflow.skills.grants import SkillGrant, resolve_granted_skills
 from deerflow.skills.storage import get_or_new_skill_storage
+from deerflow.skills.storage.local_skill_storage import read_custom_skill_owner
 from deerflow.skills.types import SKILL_MD_FILE, Skill
 
 logger = logging.getLogger(__name__)
-
 SKILL_NOT_ENABLED = "skill_not_enabled"
 SKILL_NOT_OWNED = "skill_not_owned"
 SKILL_NOT_FOUND = "skill_not_found"
@@ -63,32 +64,60 @@ def skill_not_owned_error(skill_name: str) -> HTTPException:
 
 
 async def _active_owner_ids(owner_user_ids: Iterable[str]) -> set[str] | None:
-    """Return the subset of ``owner_user_ids`` that are active accounts.
+    """Return the *casefolded* ids of ``owner_user_ids`` that are active accounts.
 
-    ``None`` means "could not verify" (no auth provider wired, e.g. memory
-    deployments or unit tests) — callers must then trust the grant instead of
-    hiding every shared skill.
+    ``None`` means "this deployment has no auth subsystem at all" (memory/CLI
+    mode, unit tests): there is no user directory to verify against, so the
+    grant is trusted.  Every genuinely unverifiable lookup fails closed instead
+    — a repository error or a missing/deleted owner row drops that owner's
+    shares for this run with an explicit warning, because silently widening
+    access is worse than temporarily hiding a shared skill.
     """
-    ids = {str(uid).lower() for uid in owner_user_ids if uid}
-    if not ids:
+    # Query with the *original* ids: lower-casing before the lookup made
+    # mixed-case ids silently lose their shares even though the row exists.
+    raw_ids = list(dict.fromkeys(str(uid) for uid in owner_user_ids if uid))
+    if not raw_ids:
         return set()
     try:
         from app.gateway.deps import get_local_provider
 
         repository = get_local_provider().repository
-    except Exception:  # noqa: BLE001 - auth provider is optional for skill access
-        logger.debug("Skill access: user repository unavailable; skipping owner liveness filter")
+    except RuntimeError:
+        # ``get_local_provider`` raises RuntimeError only when no engine/auth
+        # subsystem exists (memory or CLI deployments): there is no user
+        # directory — and no authenticated caller — to verify against.
+        logger.warning(
+            "Skill access: no auth provider wired; shared skills for %d owner id(s) cannot be verified and stay visible",
+            len(raw_ids),
+        )
         return None
+    except Exception:  # noqa: BLE001 - any other provider failure must not widen access
+        logger.warning("Skill access: user repository unavailable; hiding shared skills", exc_info=True)
+        return set()
 
     active: set[str] = set()
-    for user_id in ids:
+    unresolved: list[str] = []
+    for user_id in raw_ids:
         try:
             user = await repository.get_user_by_id(user_id)
-        except Exception:  # noqa: BLE001 - never fail a run because of an id lookup
-            logger.warning("Skill access: failed to resolve skill owner %s", user_id, exc_info=True)
-            return None
-        if user is not None and not getattr(user, "deleted", False):
-            active.add(user_id)
+        except Exception:  # noqa: BLE001 - an unverifiable owner must not keep access alive
+            logger.warning(
+                "Skill access: failed to resolve skill owner %s; that owner's shared skills are hidden",
+                user_id,
+                exc_info=True,
+            )
+            continue
+        if user is None or getattr(user, "deleted", False):
+            unresolved.append(user_id)
+            continue
+        active.add(user_id.casefold())
+    if unresolved:
+        logger.warning(
+            "Skill access: %d/%d skill owner account(s) missing or deleted; their shared skills are hidden: %s",
+            len(unresolved),
+            len(raw_ids),
+            ", ".join(unresolved),
+        )
     return active
 
 
@@ -118,7 +147,7 @@ async def load_shared_skill_grants(
         if row.skill_name in by_name:
             continue
         owner_user_id = getattr(row, "owner_user_id", None)
-        if active_owners is not None and owner_user_id and owner_user_id.lower() not in active_owners:
+        if active_owners is not None and owner_user_id and owner_user_id.casefold() not in active_owners:
             continue
         try:
             skill_dir = storage.get_custom_skill_dir(row.skill_name)
@@ -126,6 +155,19 @@ async def load_shared_skill_grants(
             continue
         if not (skill_dir / SKILL_MD_FILE).exists():
             # DB drift: the grant references a skill that no longer exists.
+            continue
+        # The share row is only authority while the directory still belongs to
+        # the recorded owner.  After an ownership transfer (or a hand-edited
+        # ``.owners/*.json``) the row grants nothing, otherwise a stale grant
+        # would expose the new owner's skill to the old recipient.
+        on_disk_owner = read_custom_skill_owner(skill_dir)
+        if owner_user_id and on_disk_owner and on_disk_owner.casefold() != owner_user_id.casefold():
+            logger.warning(
+                "Skill access: ignoring share for %s: on-disk owner %s no longer matches grant owner %s",
+                row.skill_name,
+                on_disk_owner,
+                owner_user_id,
+            )
             continue
         by_name[row.skill_name] = SkillGrant(skill_name=row.skill_name, owner_user_id=owner_user_id)
     return [by_name[name] for name in sorted(by_name)]
@@ -142,15 +184,29 @@ def materialize_shared_skills(
     return [skill for skill in resolve_granted_skills(list(grants), app_config=config) if skill.name not in known]
 
 
-def usable_skill_names(*, config: Any, grants: Iterable[SkillGrant] = ()) -> set[str]:
+def usable_skill_names(
+    *,
+    config: Any,
+    grants: Iterable[SkillGrant] = (),
+    user_id: str | None = None,
+) -> set[str]:
     """Return every skill name the caller may use right now.
 
     Sharing only adds authorization: a granted skill that the owner disabled
     globally is *not* usable by the recipient either.
+
+    ``user_id`` must be the same subject the grants were loaded for.  The
+    owner-isolated storage resolves "my own skills" from an ambient
+    contextvar, so evaluating the two halves under different subjects would
+    authorize a skill the caller cannot actually use (P1-1).
     """
-    storage = get_or_new_skill_storage(app_config=config)
-    names = {skill.name for skill in storage.load_skills(enabled_only=True)}
-    names.update(skill.name for skill in resolve_granted_skills(list(grants), app_config=config) if skill.enabled)
+    from deerflow.runtime.user_context import runtime_user_scope
+
+    scope = runtime_user_scope(str(user_id)) if user_id else nullcontext()
+    with scope:
+        storage = get_or_new_skill_storage(app_config=config)
+        names = {skill.name for skill in storage.load_skills(enabled_only=True)}
+        names.update(skill.name for skill in resolve_granted_skills(list(grants), app_config=config) if skill.enabled)
     return names
 
 
@@ -161,7 +217,14 @@ def _classify_unusable_skill(
     user_id: str | None,
     granted_names: set[str],
 ) -> str:
-    """Explain *why* ``skill_name`` is not usable (drives the 422 code)."""
+    """Explain *why* ``skill_name`` is not usable (drives the 422 code).
+
+    Existence of *someone else's* skill is never disclosed: a skill the caller
+    neither owns nor has shared with them answers ``skill_not_found``, exactly
+    like a name that does not exist at all.  Only a skill that is verifiably
+    in the caller's own catalog (granted-but-disabled, own-but-disabled,
+    legacy-unowned) reports ``skill_not_enabled``.
+    """
     if skill_name in granted_names:
         # It *is* shared with the caller, but the owner switched it off.
         return SKILL_NOT_ENABLED
@@ -170,20 +233,27 @@ def _classify_unusable_skill(
         skill_dir = storage.get_custom_skill_dir(skill_name)
     except ValueError:
         return SKILL_NOT_FOUND
-    if (skill_dir / SKILL_MD_FILE).exists():
-        owner_user_id: str | None = None
+    if not (skill_dir / SKILL_MD_FILE).exists():
         try:
-            owner_user_id = storage.get_custom_skill_owner(skill_name)
-        except Exception:  # noqa: BLE001 - owner metadata is best effort here
-            logger.warning("Failed to read owner metadata for skill %s", skill_name, exc_info=True)
-        if owner_user_id and user_id and owner_user_id.lower() != str(user_id).lower():
-            return SKILL_NOT_OWNED
-        return SKILL_NOT_ENABLED
-    try:
-        if storage.public_skill_exists(skill_name):
-            return SKILL_NOT_ENABLED
-    except ValueError:
+            if storage.public_skill_exists(skill_name):
+                return SKILL_NOT_ENABLED
+        except ValueError:
+            return SKILL_NOT_FOUND
         return SKILL_NOT_FOUND
+
+    try:
+        on_disk_owner = read_custom_skill_owner(skill_dir)
+    except Exception:  # noqa: BLE001 - owner metadata is best effort here
+        logger.warning("Failed to read owner metadata for skill %s", skill_name, exc_info=True)
+        on_disk_owner = None
+    if on_disk_owner is None:
+        # Legacy custom skill without ownership metadata: only the default
+        # migration/CLI account can reach it, and its own catalog entry is the
+        # one that just failed, so "disabled" is the accurate reason.
+        return SKILL_NOT_ENABLED
+    caller = (user_id or "").strip()
+    if not on_disk_owner or (caller and on_disk_owner.casefold() == caller.casefold()):
+        return SKILL_NOT_ENABLED
     return SKILL_NOT_FOUND
 
 
@@ -204,7 +274,7 @@ async def ensure_run_skill_available(
     name = (skill_name or "").strip()
     if not name:
         return resolved_grants
-    if name in usable_skill_names(config=config, grants=resolved_grants):
+    if name in usable_skill_names(config=config, grants=resolved_grants, user_id=user_id):
         return resolved_grants
     raise skill_access_error(
         _classify_unusable_skill(

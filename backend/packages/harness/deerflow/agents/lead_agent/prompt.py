@@ -26,22 +26,29 @@ _enabled_skills_refresh_version = 0
 _enabled_skills_refresh_event = threading.Event()
 
 
-def _enabled_skills_state_fingerprint() -> tuple[tuple[str, bool], ...]:
-    """Fingerprint the live ``enabled`` map so caches honour toggles at once.
+def _enabled_skills_state_fingerprint() -> tuple[int, int]:
+    """Fingerprint the live ``extensions_config.json`` for prompt/graph caches.
 
-    Skill enable/disable is written to ``extensions_config.json``; re-reading it
-    per call (small file, already re-read by ``load_skills``) lets the cached
-    skill lists and prompts notice a toggle — including one that revokes a
-    shared skill — on the very next run instead of after a restart.
+    Enable/disable is written to ``extensions_config.json``; re-reading and
+    parsing it on every run (it is part of the compiled-graph cache key) made
+    each run pay a disk read + JSON parse.  A ``stat`` is enough to notice a
+    toggle, keeps the cache key tiny, and still changes when the file is
+    replaced by a corrupt one.  The explicit invalidation entry
+    (:func:`refresh_skills_system_prompt_cache_async`) is unchanged.
     """
     try:
         from deerflow.config.extensions_config import ExtensionsConfig
 
-        config = ExtensionsConfig.from_file()
-    except Exception:  # noqa: BLE001 - a broken config keeps the previous shape
-        logger.warning("Failed to read extensions config for skill cache key", exc_info=True)
-        return ()
-    return tuple(sorted((name, bool(state.enabled)) for name, state in config.skills.items()))
+        path = ExtensionsConfig.resolve_config_path()
+        if path is None:
+            return (0, 0)
+        stat = path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except Exception:  # noqa: BLE001 - unreadable config keeps the previous shape
+        logger.warning("Failed to stat extensions config for skill cache key", exc_info=True)
+        # Distinct from both "absent" and any real file, so a broken config
+        # never reuses a previously cached prompt.
+        return (-1, -1)
 
 
 def _load_enabled_skills_sync() -> list[Skill]:
@@ -596,6 +603,32 @@ def _get_memory_context(agent_name: str | None = None, *, app_config: AppConfig 
         return ""
 
 
+_PROMPT_TEXT_LIMITS: dict[str, int] = {
+    "name": 64,
+    "description": 1024,
+    "location": 512,
+    "capability": 64,
+    "purpose": 512,
+}
+
+
+def _prompt_text(value: object, field: str) -> str:
+    """Escape and bound one SKILL.md-derived value before it enters the prompt.
+
+    Every field below comes from a file a user can author, so the rendering
+    point — not the writer — is what has to be safe: XML special characters are
+    escaped (otherwise ``</purpose></connector_requirements><skill>`` would
+    close the surrounding structure) and over-long values are truncated so one
+    skill cannot flood the system prompt.
+    """
+    text = "" if value is None else str(value)
+    text = "".join(char for char in text if ord(char) >= 32 or char in "\n\t")
+    limit = _PROMPT_TEXT_LIMITS.get(field, 512)
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 @lru_cache(maxsize=32)
 def _get_cached_skills_prompt_section(
     skill_signature: tuple[tuple[str, str, str, str, tuple[tuple[str, str | None], ...]], ...],
@@ -610,13 +643,17 @@ def _get_cached_skills_prompt_section(
         def _connector_requirements_xml(requirements: tuple[tuple[str, str | None], ...]) -> str:
             if not requirements:
                 return ""
-            items = "\n".join(f"            <connector><capability>{capability}</capability><purpose>{purpose or ''}</purpose></connector>" for capability, purpose in requirements)
+            items = "\n".join(
+                f"            <connector><capability>{_prompt_text(capability, 'capability')}</capability>"
+                f"<purpose>{_prompt_text(purpose, 'purpose')}</purpose></connector>"
+                for capability, purpose in requirements
+            )
             return f"\n        <connector_requirements>\n{items}\n        </connector_requirements>"
 
         skill_items = "\n".join(
-            f"    <skill>\n        <name>{name}</name>\n"
-            f"        <description>{description} {_skill_mutability_label(category)}</description>\n"
-            f"        <location>{location}</location>{_connector_requirements_xml(connector_requirements)}\n"
+            f"    <skill>\n        <name>{_prompt_text(name, 'name')}</name>\n"
+            f"        <description>{_prompt_text(description, 'description')} {_skill_mutability_label(category)}</description>\n"
+            f"        <location>{_prompt_text(location, 'location')}</location>{_connector_requirements_xml(connector_requirements)}\n"
             "    </skill>"
             for name, description, category, location, connector_requirements in filtered
         )

@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +98,39 @@ def test_hard_limit_keeps_a_sandbox_with_a_live_run_lease():
     assert provider._destroyed == []
 
 
+def test_hard_limit_is_short_circuited_by_an_in_process_run_lease():
+    """A pinned (in-process) lease must skip the durable lease probe entirely."""
+    provider = _provider(warn=100, hard=1000)
+    provider._backend = _backend({"deer-flow-sandbox-abc": 5000})
+    now = time.time()
+    provider._run_leases["abc"] = aio_mod._SandboxRunLease(count=1, acquired_at=now, last_renewed_at=now)
+
+    def _durable_probe_must_not_run(sandbox_id, now):
+        raise AssertionError("durable run lease probe must not run for a pinned sandbox")
+
+    provider._is_run_lease_live = _durable_probe_must_not_run
+
+    provider._sample_sandbox_disk_usage()
+
+    assert provider._destroyed == []
+    assert "abc" in provider._run_leases
+
+
+def test_durable_lease_probe_errors_do_not_block_reclamation():
+    """A broken durable lease store must not keep an oversized sandbox alive."""
+    provider = _provider(warn=100, hard=1000)
+    provider._backend = _backend({"deer-flow-sandbox-abc": 5000})
+
+    def explode(sandbox_id, now):
+        raise RuntimeError("lease store unavailable")
+
+    provider._is_run_lease_live = explode
+
+    provider._sample_sandbox_disk_usage()  # must not raise
+
+    assert provider._destroyed == ["abc"]
+
+
 def test_backend_sampling_errors_are_swallowed():
     provider = _provider(warn=100, hard=1000)
 
@@ -125,8 +159,11 @@ def test_browser_metrics_cleanup_runs_the_expected_command():
 
     assert commands == [aio_mod.BROWSER_METRICS_CLEANUP_COMMAND]
     assert "~/.config/browser/BrowserMetrics" in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
-    # The target is a directory of .pma files, so a plain `rm -f` never removed it.
-    assert "-r" in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
+    # The target is a directory of .pma files, but it may also be a tmpfs mount
+    # point: deleting the directory itself fails with EBUSY, so only its
+    # contents are removed and "directory is empty" counts as success.
+    assert "rm -rf" not in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
+    assert "-mindepth 1 -delete" in aio_mod.BROWSER_METRICS_CLEANUP_COMMAND
 
 
 def _find_posix_shell() -> str | None:
@@ -154,23 +191,27 @@ def _local_cleanup_command(target: Path) -> str:
     return aio_mod.BROWSER_METRICS_CLEANUP_COMMAND.replace(
         "~/.config/browser/BrowserMetrics",
         str(target).replace("\\", "/"),
-        1,
     )
 
 
-def test_browser_metrics_cleanup_command_really_removes_the_directory(tmp_path: Path):
+def test_browser_metrics_cleanup_command_empties_the_directory_without_removing_it(tmp_path: Path):
+    """A tmpfs mount point cannot be rmdir'd (EBUSY); only its contents go away."""
     if _find_posix_shell() is None:
         pytest.skip("no POSIX shell available to execute the cleanup command")
 
     metrics_dir = tmp_path / ".config" / "browser" / "BrowserMetrics"
     metrics_dir.mkdir(parents=True)
     (metrics_dir / "chrome_debug.pma").write_text("metrics", encoding="utf-8")
+    (metrics_dir / "chrome_debug.old.pma").mkdir()
 
     result = _run_cleanup_locally(metrics_dir)
 
     assert result.returncode == 0, result.stderr
     assert aio_mod.BROWSER_METRICS_CLEANUP_MARKER in result.stdout
-    assert not metrics_dir.exists()
+    # The directory itself stays: on a tmpfs mount it cannot be removed, and the
+    # old `rm -rf <dir>` reported that EBUSY as a cleanup failure.
+    assert metrics_dir.is_dir()
+    assert list(metrics_dir.iterdir()) == []
 
 
 def test_browser_metrics_cleanup_command_tolerates_a_missing_path(tmp_path: Path):

@@ -177,6 +177,110 @@ def test_mysql_optimizer_hints_are_stripped_before_parsing():
     assert result.tables == ["orders"]
 
 
+# ---------------------------------------------------------------------------
+# A2: quoted / schema-qualified call targets must not reach the allowlist
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT `SLEEP`(5)",
+        "SELECT `SLEEP` (5)",
+        "SELECT `evil`.`pwn`(1)",
+        "SELECT `db` . `pwn` (1)",
+        "SELECT `pwn`(1)",
+        "SELECT evil.`pwn`(1)",
+        "SELECT db.pwn(1)",
+        "SELECT db.`pwn`(1)",
+        "SELECT `evil`.`count`(*) FROM t",
+    ],
+)
+def test_quoted_or_qualified_function_calls_are_rejected(sql: str):
+    with pytest.raises(ConnectorSqlFunctionNotAllowedError) as denied:
+        _validate(sql, require_limit=False)
+
+    assert denied.value.code == "connector.sql.function_not_allowed"
+
+
+def test_quoted_allowlisted_function_name_is_still_rejected():
+    # Fail closed: a quoted identifier is never accepted even when the name is
+    # on the allowlist, because the guard cannot prove what the engine resolves
+    # it to.
+    with pytest.raises(ConnectorSqlFunctionNotAllowedError):
+        _validate("SELECT `ABS`(1)", require_limit=False)
+
+    with pytest.raises(ConnectorSqlFunctionNotAllowedError):
+        _validate("SELECT `evil`.`abs`(1)", require_limit=False)
+
+
+# ---------------------------------------------------------------------------
+# A1: normalization must never rewrite literal contents
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 'a  b' AS v",
+        'SELECT "a  b" AS v',
+        "SELECT `a  b` FROM t",
+        "SELECT 'line1\nline2' AS v",
+        'SELECT "x\ty" AS v',
+        "SELECT 'it''s   spaced' AS v",
+    ],
+)
+def test_literal_whitespace_survives_normalization(sql: str):
+    result = _validate(sql, require_limit=False)
+
+    # The guarded SQL is what actually executes, so it must match the input
+    # byte-for-byte (modulo nothing: whitespace collapsing happens only outside
+    # quotes).
+    assert result.sql == sql
+
+
+def test_normalization_only_collapses_whitespace_outside_literals():
+    result = _validate("  SELECT\n\tid,\n   'a  b'\n  FROM   orders  ", require_limit=False)
+
+    assert result.sql == "SELECT id, 'a  b' FROM orders"
+
+
+# ---------------------------------------------------------------------------
+# A3: an explicit huge LIMIT is shrunk to max_rows
+# ---------------------------------------------------------------------------
+
+
+def test_mysql_no_limit_idiom_is_capped_to_max_rows():
+    result = _validate("SELECT x FROM t LIMIT 18446744073709551615", max_rows=100)
+
+    assert result.sql == "SELECT x FROM t LIMIT 100"
+
+
+def test_offset_form_limit_is_capped_without_dropping_the_offset():
+    result = _validate("SELECT x FROM t LIMIT 5, 100000", max_rows=100)
+
+    assert result.sql == "SELECT x FROM t LIMIT 5, 100"
+
+
+def test_limit_within_max_rows_is_left_alone():
+    result = _validate("SELECT x FROM t LIMIT 10", max_rows=100)
+
+    assert result.sql == "SELECT x FROM t LIMIT 10"
+
+
+def test_nested_huge_limit_is_capped_as_well():
+    result = _validate("SELECT * FROM (SELECT * FROM t LIMIT 999999) x", max_rows=100)
+
+    assert "LIMIT 100" in result.sql
+    assert "999999" not in result.sql
+
+
+def test_top_level_limit_must_be_a_numeric_constant():
+    with pytest.raises(ConnectorSqlUnparseableError):
+        _validate("SELECT x FROM t LIMIT @n")
+
+
+
 def test_allow_write_and_allow_ddl_switches_are_read_at_runtime():
     # The flags are always false after policy merge; passing them explicitly
     # proves the guard consults them and still refuses writes.

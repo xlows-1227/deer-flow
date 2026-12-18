@@ -3754,6 +3754,14 @@ class RunContext:
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
+    """Install server-side runtime context on top of a possibly pre-populated one.
+
+    ``thread_id``/``run_id`` use ``setdefault``: when a parent ``Runtime`` already
+    installed them (nested graph/subagent invocation), those values win and this
+    call only fills the gaps. Only the conversation attributes below are
+    *always overwritten*, because they are authoritative server-side state that
+    a request body must never inject or replace.
+    """
     existing_context = config.get("context")
     if isinstance(existing_context, dict):
         existing_context.setdefault("thread_id", runtime_context["thread_id"])
@@ -4463,6 +4471,28 @@ def _collect_exception_text(exc: BaseException) -> str:
     return " ".join(parts).lower()
 
 
+def _forced_skill_rejection_message(raw_text: str) -> str | None:
+    """Map a runtime "forced skill" rejection onto the reason that caused it.
+
+    ``_describe_unusable_forced_skill`` (agent) and ``_classify_unusable_skill``
+    (gateway) emit four distinct sentences: agent whitelist refusal, another
+    owner's unshared skill, disabled skill, unknown name.  Collapsing all four
+    into "may have been disabled by the owner" sent users (and owners) down the
+    wrong path, so each prefix gets its own instruction.
+    """
+    if "forced skill" not in raw_text:
+        return None
+    if "is not allowed by the selected agent" in raw_text:
+        return "所选技能不在该智能体允许的技能列表中。请在智能体的技能白名单中勾选该技能后再试。"
+    if "belongs to another user" in raw_text:
+        return "所选技能属于其他用户，且尚未共享给你。请联系该技能的所有者共享后再试。"
+    if "is not enabled" in raw_text:
+        return "所选技能已被停用。请在「技能」页面启用后再试（公开技能需联系管理员启用）。"
+    if "was not found" in raw_text:
+        return "所选技能不存在。请检查技能名称，或先在「技能」页面创建/安装后再试。"
+    return "所选技能当前不可用：可能已被所有者停用、已撤销共享或已被删除。请刷新技能列表后重新选择，或联系技能所有者确认共享状态。"
+
+
 def _friendly_error_message(exc: BaseException) -> str:
     """Translate common provider exceptions into human-readable Chinese text.
 
@@ -4510,8 +4540,9 @@ def _friendly_error_message(exc: BaseException) -> str:
     #      forced skills with a 422, but scheduled tasks, IM channels and
     #      resumed runs rebuild the agent without that check, so translate the
     #      agent-side rejection into the same actionable sentence.
-    if "forced skill" in raw_text and " is not " in raw_text:
-        return "所选技能当前不可用：可能已被所有者停用、已撤销共享或已被删除。请刷新技能列表后重新选择，或联系技能所有者确认共享状态。"
+    forced_skill_message = _forced_skill_rejection_message(raw_text)
+    if forced_skill_message is not None:
+        return forced_skill_message
 
     # 1) Concurrent / rate limits (Kimi: "concurrent request limit", generic: "too many requests")
     if "concurrent request limit" in raw_text or "access_terminated_error" in raw_text:

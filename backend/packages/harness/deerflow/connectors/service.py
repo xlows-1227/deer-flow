@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.connectors.audit import write_connector_audit
 from deerflow.connectors.errors import (
+    ConnectorAuthorizationError,
     ConnectorCapabilityError,
     ConnectorDisabledError,
     ConnectorError,
@@ -560,11 +561,39 @@ class ConnectorService:
             definition = self.registry.get(instance.type)
             system_policy = self._system_policy_for(definition.category)
 
-            # Parse/classify first (no authorization needed) so we know whether
-            # the statement touches business tables, system catalogs, or both.
-            # The switches below are always false at merge time, but the guard
-            # still reads them so a future policy change cannot silently turn
-            # write/DDL execution on.
+            decisions_by_capability: dict[str, Any] = {}
+
+            def _authorize(required: str):
+                decision = decisions_by_capability.get(required)
+                if decision is None:
+                    decision = authorize_connector_action(
+                        connector_id=connector_id,
+                        connector_policy=instance.default_policy,
+                        grants=grants,
+                        context=context,
+                        capability=required,
+                        system_policy=system_policy,
+                        type_policy=definition.default_policy,
+                        owner_id=instance.owner_id,
+                    )
+                    decisions_by_capability[required] = decision
+                return decision
+
+            # Cheap authorization *before* parsing. Parsing an unauthorized
+            # caller's SQL would (a) let them use "does it parse?" as an oracle
+            # and (b) spend parser CPU on their behalf. A statement always needs
+            # either the requested capability or the system-catalog capability,
+            # so requiring one of the two up front is exact and keeps the
+            # catalog-only path working.
+            try:
+                _authorize(capability)
+            except ConnectorAuthorizationError:
+                _authorize(DATABASE_QUERY_SYSTEM_CATALOG)
+
+            # Parse/classify to learn whether the statement touches business
+            # tables, system catalogs, or both. The write/DDL switches are
+            # always false after the merge, but the guard still reads them so a
+            # future policy change cannot silently turn writes on.
             instance_policy = merge_database_policies(definition.default_policy, instance.default_policy)
             analysis = analyze_read_only_sql(
                 sql,
@@ -575,20 +604,7 @@ class ConnectorService:
             )
             required_capabilities = self._required_query_capabilities(analysis, capability)
 
-            decisions = []
-            for required in required_capabilities:
-                decisions.append(
-                    authorize_connector_action(
-                        connector_id=connector_id,
-                        connector_policy=instance.default_policy,
-                        grants=grants,
-                        context=context,
-                        capability=required,
-                        system_policy=system_policy,
-                        type_policy=definition.default_policy,
-                        owner_id=instance.owner_id,
-                    )
-                )
+            decisions = [_authorize(required) for required in required_capabilities]
             policy = merge_database_policies(*[decision.effective_policy for decision in decisions])
             safety = finalize_read_only_sql(analysis, policy=policy)
 

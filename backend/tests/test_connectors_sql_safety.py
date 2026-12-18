@@ -75,3 +75,18 @@ def test_read_only_sql_strips_hash_comments():
     assert "#" not in result.sql
     assert "trailing comment" not in result.sql
     assert result.sql == "SELECT id FROM orders WHERE status = 'open' LIMIT 5"
+
+
+@pytest.mark.parametrize("sql", ["SELECT ':foo'", "SELECT 'x:abc' AS v", "SELECT * FROM t WHERE note = 'a: b'"])
+def test_literals_that_look_like_bind_parameters_pass_the_guard(sql: str):
+    # The guard must keep such a literal verbatim: the adapter executes it with
+    # ``exec_driver_sql``, so ``:foo`` is data, not a bind parameter.
+    result = validate_read_only_sql(sql, policy=DatabasePolicy(require_limit=False), dialect="mysql")
+
+    assert result.sql == sql
+
+
+def test_literal_internal_whitespace_is_not_normalized_away():
+    result = validate_read_only_sql("SELECT 'a  b'", policy=DatabasePolicy(require_limit=False), dialect="mysql")
+
+    assert result.sql == "SELECT 'a  b'"

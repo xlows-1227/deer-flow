@@ -8,7 +8,11 @@ from pathlib import Path
 
 import yaml
 
-from deerflow.skills.parser import parse_allowed_tools, parse_connector_requirements
+from deerflow.skills.parser import (
+    check_connector_requirement_text,
+    parse_allowed_tools,
+    parse_connector_requirements,
+)
 from deerflow.skills.types import SKILL_MD_FILE
 
 # Allowed properties in SKILL.md frontmatter
@@ -99,7 +103,13 @@ def _validate_skill_frontmatter(skill_dir: Path) -> tuple[bool, str, str | None]
 
     try:
         parse_allowed_tools(frontmatter.get("allowed-tools"), skill_md)
-        parse_connector_requirements(frontmatter.get("requires"), skill_md)
+        requirements = parse_connector_requirements(frontmatter.get("requires"), skill_md)
+        # ``capability`` / ``purpose`` are rendered into the prompt XML, so they
+        # obey the same character and length rules as ``description``.
+        for requirement in requirements or ():
+            check_connector_requirement_text("capability", requirement.capability, skill_md)
+            if requirement.purpose:
+                check_connector_requirement_text("purpose", requirement.purpose, skill_md)
     except ValueError as e:
         return False, str(e).replace(str(skill_md), SKILL_MD_FILE), None
 

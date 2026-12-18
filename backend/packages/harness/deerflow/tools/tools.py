@@ -7,6 +7,7 @@ from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.reflection import resolve_variable
 from deerflow.sandbox.security import is_host_bash_allowed
+from deerflow.skills.tool_policy import resolve_base_allowed_tools
 from deerflow.tools.builtins import (
     ask_clarification_tool,
     generate_image_tool,
@@ -288,6 +289,9 @@ def get_available_tools(
         unique_tools = [tool for tool in unique_tools if tool.name not in PUBLISHED_DENIED_TOOL_NAMES]
         allowed_names = published_context.allowed_tool_names
         if allowed_names is not None:
-            allowed = set(allowed_names)
+            # The frozen skill snapshot pins the skill-declared tools; system
+            # base tools stay available on top so a skill can still read the
+            # conversation attributes supplied by the external caller.
+            allowed = set(allowed_names) | resolve_base_allowed_tools(config)
             unique_tools = [tool for tool in unique_tools if tool.name in allowed]
     return unique_tools

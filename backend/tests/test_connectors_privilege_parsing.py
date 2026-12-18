@@ -94,3 +94,33 @@ def test_mixed_read_and_write_rows_detects_the_write():
 
     assert result.is_read_only is False
     assert result.write_privileges == ("INSERT",)
+
+
+# ---------------------------------------------------------------------------
+# Substring-matching regressions (the old SHOW GRANTS probe used ``in``)
+# ---------------------------------------------------------------------------
+
+
+def test_file_privilege_beside_select_is_write():
+    result = assess_grant_lines(["GRANT SELECT, FILE ON *.* TO 'u'@'%'"])
+
+    assert result.is_read_only is False
+    assert "FILE" in result.write_privileges
+
+
+def test_table_named_update_log_is_not_a_write_privilege():
+    result = assess_grant_lines(["GRANT SELECT ON `update_log`.* TO 'u'@'%'"])
+
+    assert result.is_read_only is True
+    assert result.write_privileges == ()
+
+
+@pytest.mark.parametrize("privilege", ["PROCESS", "LOCK TABLES", "REPLICATION SLAVE", "REPLICATION REPLICA"])
+def test_elevated_privileges_are_not_read_only(privilege: str):
+    result = assess_grant_lines([f"GRANT SELECT, {privilege} ON *.* TO 'u'@'%'"])
+
+    assert result.is_read_only is False
+    assert privilege in result.elevated
+    assert result.write_privileges == ()
+    assert result.unresolved == ()
+

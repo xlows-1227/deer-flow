@@ -45,6 +45,7 @@ import { SkillShareDialog } from "@/components/workspace/skills/skill-share-dial
 import { Tooltip } from "@/components/workspace/tooltip";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { isAdminUser } from "@/core/auth/types";
+import { useI18n } from "@/core/i18n/hooks";
 import {
   useDeleteCustomSkill,
   useEnableSkill,
@@ -52,13 +53,12 @@ import {
 } from "@/core/skills/hooks";
 import type { Skill } from "@/core/skills/type";
 
-const FILTERS = [
-  { value: "all", label: "全部" },
-  { value: "public", label: "公共" },
-  { value: "custom", label: "自定义" },
-] as const;
+const FILTERS = ["all", "public", "custom"] as const;
+
+type SkillFilter = (typeof FILTERS)[number];
 
 export default function WorkspaceSkillsPage() {
+  const { t } = useI18n();
   const { user } = useAuth();
   const isAdmin = isAdminUser(user);
   const { skills, isLoading, error } = useSkills();
@@ -66,10 +66,14 @@ export default function WorkspaceSkillsPage() {
   const { mutateAsync: deleteCustomSkill, isPending: isDeleting } =
     useDeleteCustomSkill();
   const [query, setQuery] = useState("");
-  const [filter, setFilter] =
-    useState<(typeof FILTERS)[number]["value"]>("all");
+  const [filter, setFilter] = useState<SkillFilter>("all");
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
   const [shareSkill, setShareSkill] = useState<Skill | null>(null);
+  const filterLabels: Record<SkillFilter, string> = {
+    all: t.skillsPage.filterAll,
+    public: t.common.public,
+    custom: t.common.custom,
+  };
 
   const visibleSkills = useMemo(
     () =>
@@ -107,19 +111,21 @@ export default function WorkspaceSkillsPage() {
     if (skill.category !== "custom") return;
     if (
       !window.confirm(
-        `确定删除自定义 Skill「${skill.display_name ?? skill.name}」吗？后端会保留历史记录，但当前 Skill 文件会被移除。`,
+        t.skillsPage.deleteConfirm(skill.display_name ?? skill.name),
       )
     ) {
       return;
     }
     try {
       await deleteCustomSkill(skill.name);
-      toast.success("Skill 已删除");
+      toast.success(t.skillsPage.deleteSuccess);
       if (selectedSkill?.name === skill.name) {
         setSelectedSkill(null);
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "删除 Skill 失败");
+      toast.error(
+        error instanceof Error ? error.message : t.skillsPage.deleteFailed,
+      );
     }
   }
 
@@ -127,16 +133,18 @@ export default function WorkspaceSkillsPage() {
     <div className="flex size-full flex-col bg-[#fafafa]">
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-4 border-b border-gray-200 bg-white px-6 py-4">
         <div>
-          <h1 className="text-xl font-semibold text-gray-900">Skill 管理</h1>
+          <h1 className="text-xl font-semibold text-gray-900">
+            {t.skillsPage.title}
+          </h1>
           <p className="mt-1 text-sm text-gray-500">
-            浏览、搜索并启用 DeerFlow 可调用的 Agent Skills。
+            {t.skillsPage.description}
           </p>
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button>
               <PlusIcon className="h-4 w-4" />
-              新建 Skill
+              {t.skillsPage.newSkill}
               <ChevronDownIcon className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
@@ -144,19 +152,19 @@ export default function WorkspaceSkillsPage() {
             <DropdownMenuItem asChild>
               <Link href="/workspace/skills/create">
                 <PlusIcon className="h-4 w-4" />
-                快速
+                {t.skillsPage.quickCreate}
               </Link>
             </DropdownMenuItem>
             <DropdownMenuItem asChild>
               <Link href="/workspace/skills/ai-create/new">
                 <SparklesIcon className="h-4 w-4" />
-                Chat 创建
+                {t.skillsPage.chatCreate}
               </Link>
             </DropdownMenuItem>
             <DropdownMenuItem asChild>
               <Link href="/workspace/skills/upload">
                 <UploadIcon className="h-4 w-4" />
-                上传 ZIP
+                {t.skillsPage.uploadZip}
               </Link>
             </DropdownMenuItem>
           </DropdownMenuContent>
@@ -171,7 +179,9 @@ export default function WorkspaceSkillsPage() {
                 <BookOpenIcon className="h-5 w-5 text-blue-600" />
                 <div>
                   <div className="text-2xl font-semibold">{skills.length}</div>
-                  <div className="text-xs text-gray-500">总 Skill</div>
+                  <div className="text-xs text-gray-500">
+                    {t.skillsPage.totalSkills}
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -180,7 +190,9 @@ export default function WorkspaceSkillsPage() {
                 <CheckCircleIcon className="h-5 w-5 text-emerald-600" />
                 <div>
                   <div className="text-2xl font-semibold">{enabledCount}</div>
-                  <div className="text-xs text-gray-500">已启用</div>
+                  <div className="text-xs text-gray-500">
+                    {t.skillsPage.enabledSkills}
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -189,7 +201,7 @@ export default function WorkspaceSkillsPage() {
                 <Code2Icon className="h-5 w-5 text-gray-600" />
                 <div>
                   <div className="text-2xl font-semibold">{customCount}</div>
-                  <div className="text-xs text-gray-500">自定义</div>
+                  <div className="text-xs text-gray-500">{t.common.custom}</div>
                 </div>
               </CardContent>
             </Card>
@@ -198,14 +210,12 @@ export default function WorkspaceSkillsPage() {
           <div className="flex flex-wrap items-center gap-3">
             <Tabs
               value={filter}
-              onValueChange={(value) =>
-                setFilter(value as (typeof FILTERS)[number]["value"])
-              }
+              onValueChange={(value) => setFilter(value as SkillFilter)}
             >
               <TabsList className="rounded-lg bg-gray-100">
-                {FILTERS.map((item) => (
-                  <TabsTrigger key={item.value} value={item.value}>
-                    {item.label}
+                {FILTERS.map((value) => (
+                  <TabsTrigger key={value} value={value}>
+                    {filterLabels[value]}
                   </TabsTrigger>
                 ))}
               </TabsList>
@@ -215,7 +225,7 @@ export default function WorkspaceSkillsPage() {
               <Input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索 Skill 名称或说明"
+                placeholder={t.skillsPage.searchPlaceholder}
                 className="h-10 rounded-lg border-gray-200 bg-white pl-9"
               />
             </div>
@@ -223,17 +233,19 @@ export default function WorkspaceSkillsPage() {
 
           {isLoading ? (
             <div className="flex h-40 items-center justify-center text-sm text-gray-500">
-              加载 Skill 中...
+              {t.skillsPage.loading}
             </div>
           ) : error ? (
             <Card className="rounded-lg border-red-200 bg-white p-6 text-sm text-red-600 shadow-none">
-              加载失败：{error.message}
+              {t.skillsPage.loadFailed}：{error.message}
             </Card>
           ) : filteredSkills.length === 0 ? (
             <Card className="rounded-lg border-gray-200 bg-white p-10 text-center shadow-none">
-              <p className="font-medium text-gray-900">没有找到匹配的 Skill</p>
+              <p className="font-medium text-gray-900">
+                {t.skillsPage.emptyTitle}
+              </p>
               <p className="mt-1 text-sm text-gray-500">
-                调整搜索条件，或从聊天页创建一个自定义 Skill。
+                {t.skillsPage.emptyDescription}
               </p>
             </Card>
           ) : (
@@ -262,7 +274,7 @@ export default function WorkspaceSkillsPage() {
                     <CardAction>
                       <div onClick={(event) => event.stopPropagation()}>
                         {skill.can_edit === false ? (
-                          <Tooltip content="该技能由所有者管理，你只能查看和使用">
+                          <Tooltip content={t.skillsPage.ownerManagedHint}>
                             <span className="inline-flex">
                               <Switch checked={skill.enabled} disabled />
                             </span>
@@ -286,9 +298,9 @@ export default function WorkspaceSkillsPage() {
                     <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                       <Badge variant="secondary">
                         {skill.category === "public"
-                          ? "公共"
+                          ? t.common.public
                           : skill.category === "custom"
-                            ? "自定义"
+                            ? t.common.custom
                             : skill.category}
                       </Badge>
                       {skill.license ? (
@@ -299,9 +311,9 @@ export default function WorkspaceSkillsPage() {
                         <Badge
                           variant="outline"
                           className="border-amber-300 bg-amber-50 text-amber-900"
-                          title="模型暂不可用，将在后台自动补扫"
+                          title={t.skillsPage.unscannedHint}
                         >
-                          未安检
+                          {t.skillsPage.unscanned}
                         </Badge>
                       ) : null}
                       {skill.category === "custom" &&
@@ -311,11 +323,11 @@ export default function WorkspaceSkillsPage() {
                           className="gap-1"
                           title={
                             skill.security_reason ??
-                            "模型安检未通过，当前 Skill 不会注入对话"
+                            t.skillsPage.securityFailedHint
                           }
                         >
                           <AlertTriangleIcon className="size-3" />
-                          安检失败
+                          {t.skillsPage.securityFailed}
                         </Badge>
                       ) : null}
                       {skill.category === "custom" &&
@@ -323,15 +335,16 @@ export default function WorkspaceSkillsPage() {
                         <Badge
                           variant="outline"
                           className="border-amber-300 bg-amber-50 text-amber-900"
-                          title="已由技能所有者或管理员人工放行"
+                          title={t.skillsPage.securityOverriddenHint}
                         >
-                          已人工放行
+                          {t.skillsPage.securityOverridden}
                         </Badge>
                       ) : null}
                     </div>
                     {skill.category === "custom" &&
                     user &&
-                    skill.owner_user_id?.toLowerCase() === user.id.toLowerCase() ? (
+                    skill.owner_user_id?.toLowerCase() ===
+                      user.id.toLowerCase() ? (
                       <div onClick={(event) => event.stopPropagation()}>
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
@@ -339,7 +352,9 @@ export default function WorkspaceSkillsPage() {
                               variant="ghost"
                               size="icon-sm"
                               className="size-8 text-gray-500 hover:bg-white hover:text-gray-900"
-                              aria-label={`${skill.display_name ?? skill.name} 操作`}
+                              aria-label={t.skillsPage.actionsLabel(
+                                skill.display_name ?? skill.name,
+                              )}
                             >
                               {isDeleting ? (
                                 <Loader2Icon className="size-4 animate-spin" />
@@ -354,7 +369,7 @@ export default function WorkspaceSkillsPage() {
                                 href={`/workspace/skills/editor/${encodeURIComponent(skill.name)}`}
                               >
                                 <Edit3Icon className="size-4" />
-                                编辑
+                                {t.common.edit}
                               </Link>
                             </DropdownMenuItem>
                             <DropdownMenuItem
@@ -363,13 +378,13 @@ export default function WorkspaceSkillsPage() {
                               onClick={() => void handleDeleteSkill(skill)}
                             >
                               <Trash2Icon className="size-4" />
-                              删除
+                              {t.common.delete}
                             </DropdownMenuItem>
                             <DropdownMenuItem
                               onClick={() => setShareSkill(skill)}
                             >
                               <Share2Icon className="size-4" />
-                              共享
+                              {t.common.share}
                             </DropdownMenuItem>
                           </DropdownMenuContent>
                         </DropdownMenu>

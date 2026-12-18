@@ -13,8 +13,8 @@ class StarRocksConnectorAdapter(BaseMySQLProtocolDatabaseAdapter):
     dialect = "mysql"
     # StarRocks does not support SET SESSION TRANSACTION READ ONLY (its
     # transaction_read_only variable is a documented no-op). Do not execute the
-    # statement; rely on the SQL guard, and optionally require a read-only
-    # account via ``require_read_only_account``.
+    # statement; rely on the SQL guard plus the account-level gate, which the
+    # registry turns ON by default for ``account_privileges`` engines.
     read_only_enforcement = "account_privileges"
 
     def normalize_type(self, value: Any) -> str | None:

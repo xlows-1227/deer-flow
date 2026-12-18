@@ -205,8 +205,9 @@ async def test_share_aware_list_shows_shared_read_only_and_hides_private(env, mo
 
 @pytest.mark.asyncio
 async def test_owner_disable_blocks_recipient_and_reenable_restores(env, monkeypatch):
-    from app.gateway.skill_access import ensure_run_skill_available
     from fastapi import HTTPException
+
+    from app.gateway.skill_access import ensure_run_skill_available
 
     _install_agent_stubs(monkeypatch)
 
@@ -240,8 +241,9 @@ async def test_owner_disable_blocks_recipient_and_reenable_restores(env, monkeyp
 
 @pytest.mark.asyncio
 async def test_revoked_share_blocks_recipient_and_reshare_restores(env):
-    from app.gateway.skill_access import ensure_run_skill_available
     from fastapi import HTTPException
+
+    from app.gateway.skill_access import ensure_run_skill_available
 
     async with _share_repo(env.tmp_path) as repo, _as_user(RECIPIENT):
         await _grant(repo, SHARED, OWNER, RECIPIENT)
@@ -252,7 +254,10 @@ async def test_revoked_share_blocks_recipient_and_reshare_restores(env):
         with pytest.raises(HTTPException) as excinfo:
             await ensure_run_skill_available(skill_name=SHARED, config=env.config, user_id=RECIPIENT, share_repo=repo)
         assert excinfo.value.status_code == 422
-        assert excinfo.value.detail["code"] == "skill_not_owned"
+        # Another owner's unshared skill is indistinguishable from a skill that
+        # does not exist, so a revoked share must not report ``skill_not_owned``
+        # (that code would confirm the skill exists).
+        assert excinfo.value.detail["code"] == "skill_not_found"
 
         # Share again -> usable.
         await _grant(repo, SHARED, OWNER, RECIPIENT)
@@ -261,8 +266,9 @@ async def test_revoked_share_blocks_recipient_and_reshare_restores(env):
 
 @pytest.mark.asyncio
 async def test_missing_skill_reports_not_found(env):
-    from app.gateway.skill_access import ensure_run_skill_available
     from fastapi import HTTPException
+
+    from app.gateway.skill_access import ensure_run_skill_available
 
     async with _as_user(RECIPIENT):
         with pytest.raises(HTTPException) as excinfo:
@@ -441,9 +447,10 @@ async def test_scheduler_injects_shared_skill_grants(env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_run_api_returns_422_after_share_revoked(env, monkeypatch):
-    from fastapi.testclient import TestClient
     from uuid import uuid4
+
     from _router_auth_helpers import make_authed_test_app
+    from fastapi.testclient import TestClient
 
     from app.gateway import services
     from app.gateway.auth.models import User
@@ -485,16 +492,17 @@ async def test_run_api_returns_422_after_share_revoked(env, monkeypatch):
             )
 
     assert response.status_code == 422, response.text
-    assert response.json()["detail"]["code"] == "skill_not_owned"
+    assert response.json()["detail"]["code"] == "skill_not_found"
     assert response.json()["detail"]["skill_name"] == SHARED
-    assert "共享" in response.json()["detail"]["message"]
+    assert "不存在" in response.json()["detail"]["message"]
 
 
 @pytest.mark.asyncio
 async def test_update_shared_skill_returns_403(env):
-    from fastapi.testclient import TestClient
-    from _router_auth_helpers import make_authed_test_app
     from uuid import uuid4
+
+    from _router_auth_helpers import make_authed_test_app
+    from fastapi.testclient import TestClient
 
     from app.gateway.auth.models import User
     from app.gateway.deps import get_config

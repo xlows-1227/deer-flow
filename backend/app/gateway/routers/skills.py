@@ -1122,12 +1122,42 @@ async def get_custom_skill(
 
 
 @router.get("/skills/custom/{skill_name}/files", response_model=CustomSkillFilesResponse, summary="List Custom Skill Files")
-async def list_custom_skill_files(skill_name: str, config: AppConfig = Depends(get_config)) -> CustomSkillFilesResponse:
+async def list_custom_skill_files(
+    skill_name: str,
+    request: Request,
+    config: AppConfig = Depends(get_config),
+    share_repo: SkillShareRepository | None = Depends(get_optional_skill_share_repo),
+) -> CustomSkillFilesResponse:
+    """List the files of a custom skill the caller may read.
+
+    Owners (and admins) may list their own skill; a sharee may list the shared
+    skill read-only.  Everything else answers 404 so the file tree of another
+    user's skill is never exposed — storage applies the same gate, this check
+    only decides whether the caller is allowed past it.
+    """
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
+        auth = await _resolve_auth(request)
+        user_id = None if auth.user is None else str(getattr(auth.user, "id", None))
         storage = get_or_new_skill_storage(app_config=config)
-        files = storage.list_custom_skill_files(skill_name)
+        try:
+            files = storage.list_custom_skill_files(skill_name)
+        except FileNotFoundError:
+            # The storage gate only admits the owner (or a deployment without
+            # caller scoping).  A sharee may still read *this* skill read-only,
+            # and admins may inspect any skill; both are proven server-side, so
+            # the caller cannot widen the gate by itself.
+            allowed = _is_admin_auth(auth) or await is_shared_with_caller(
+                skill_name=skill_name,
+                user_id=user_id,
+                share_repo=share_repo,
+            )
+            if not allowed:
+                raise
+            files = storage.list_custom_skill_files(skill_name, shared_read=True)
         return CustomSkillFilesResponse(files=[CustomSkillFileEntry(**entry) for entry in files])
+    except HTTPException:
+        raise
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:

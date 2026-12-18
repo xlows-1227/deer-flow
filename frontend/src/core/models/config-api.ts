@@ -19,7 +19,6 @@ export interface CustomModel {
   supports_vision: boolean;
   /** Legacy: reported as derived from the provider, no longer selectable. */
   thinking_protocol: ThinkingProtocol;
-  capability_warnings?: string[];
   has_api_key: boolean;
   api_key_last_four: string | null;
   created_at: string | null;

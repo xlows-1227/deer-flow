@@ -170,7 +170,9 @@ def test_published_tools_are_platform_group_and_skill_intersection(monkeypatch: 
         published_context=_context(),
     )
 
-    assert [tool.name for tool in result] == ["read_file"]
+    # The frozen skill snapshot pins read_file; the system base tools
+    # (``skills.base_allowed_tools``) stay available on top of it.
+    assert [tool.name for tool in result] == ["read_file", "get_conversation_attributes"]
 
 
 def test_published_context_rejects_memory_override_even_when_reconstructed() -> None:

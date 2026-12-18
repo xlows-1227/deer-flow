@@ -28,11 +28,7 @@ const IMPORT_SOURCE_PREFIXES = ["outputs/", "workspace/"] as const;
 const REJECTED_MOUNT_PREFIXES = ["mnt/skills/", "mnt/acp-workspace/"] as const;
 
 /** Third-party/vendored trees that must never enter the skill editor draft. */
-const EXCLUDED_IMPORT_SEGMENTS = new Set([
-  "_vendor",
-  "node_modules",
-  ".git",
-]);
+const EXCLUDED_IMPORT_SEGMENTS = new Set(["_vendor", "node_modules", ".git"]);
 
 function isRejectedSandboxMountPath(path: string) {
   const normalized = path.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -136,30 +132,91 @@ function normalizeSandboxPath(path: string) {
 }
 
 const ARTIFACT_CONTENT_CACHE_LIMIT = 500;
-const artifactContentCache = new Map<string, string>();
+/** Total bytes the artifact body cache may hold before evicting oldest-first. */
+const ARTIFACT_CONTENT_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Text files larger than this are imported partially: pulling a multi-MB body
+ * into the draft multiplies it across sessionStorage, React state and the
+ * editor, and the quota failure used to drop the whole draft.
+ */
+export const MAX_IMPORT_TEXT_BYTES = 5 * 1024 * 1024;
+/** Bytes kept for an oversized file (a readable prefix instead of the whole body). */
+export const MAX_IMPORT_TEXT_KEEP_BYTES = 256 * 1024;
+
+interface CachedArtifactContent {
+  content: string;
+  bytes: number;
+  truncated: boolean;
+}
+
+const artifactContentCache = new Map<string, CachedArtifactContent>();
+let artifactContentCacheBytes = 0;
 
 /** Test helper: drop all cached artifact bodies. */
 export function clearArtifactContentCache() {
   artifactContentCache.clear();
+  artifactContentCacheBytes = 0;
 }
 
 function artifactContentCacheKey(
   threadId: string,
   sandboxPath: string,
   version?: number,
+  size?: number,
 ) {
-  return `${threadId}|${normalizeSandboxPath(sandboxPath)}|${version ?? ""}`;
+  // `modified_at` alone is not enough: rewriting a file in place can keep the
+  // same mtime, and the stale body would be replayed into the draft forever.
+  return `${threadId}|${normalizeSandboxPath(sandboxPath)}|${version ?? ""}|${size ?? ""}`;
 }
 
-function cacheArtifactContent(key: string, content: string) {
-  if (
-    !artifactContentCache.has(key) &&
-    artifactContentCache.size >= ARTIFACT_CONTENT_CACHE_LIMIT
+function cacheArtifactContent(key: string, entry: CachedArtifactContent) {
+  if (entry.bytes > ARTIFACT_CONTENT_CACHE_MAX_BYTES) return;
+  const existing = artifactContentCache.get(key);
+  if (existing) {
+    artifactContentCacheBytes -= existing.bytes;
+    artifactContentCache.delete(key);
+  }
+  artifactContentCache.set(key, entry);
+  artifactContentCacheBytes += entry.bytes;
+  while (
+    artifactContentCacheBytes > ARTIFACT_CONTENT_CACHE_MAX_BYTES ||
+    artifactContentCache.size > ARTIFACT_CONTENT_CACHE_LIMIT
   ) {
     const oldest = artifactContentCache.keys().next().value;
-    if (oldest !== undefined) artifactContentCache.delete(oldest);
+    if (oldest === undefined) break;
+    const evicted = artifactContentCache.get(oldest);
+    artifactContentCache.delete(oldest);
+    artifactContentCacheBytes -= evicted?.bytes ?? 0;
   }
-  artifactContentCache.set(key, content);
+}
+
+function utf8ByteLength(value: string) {
+  return new TextEncoder().encode(value).length;
+}
+
+function truncateUtf8(value: string, maxBytes: number) {
+  const bytes = new TextEncoder().encode(value);
+  if (bytes.length <= maxBytes) return value;
+  // Dropping the partial code point avoids a replacement char at the cut.
+  return new TextDecoder()
+    .decode(bytes.slice(0, maxBytes))
+    .replace(/\uFFFD+$/, "");
+}
+
+interface ResolvedTextContent {
+  content: string;
+  truncated: boolean;
+}
+
+function boundImportedText(content: string): ResolvedTextContent {
+  if (utf8ByteLength(content) <= MAX_IMPORT_TEXT_BYTES) {
+    return { content, truncated: false };
+  }
+  return {
+    content: truncateUtf8(content, MAX_IMPORT_TEXT_KEEP_BYTES),
+    truncated: true,
+  };
 }
 
 export type ImportSchedulerOptions = { replaceExisting?: boolean };
@@ -402,13 +459,15 @@ async function resolveTextContent({
   messages,
   artifacts,
   version,
+  size,
 }: {
   sandboxPath: string;
   threadId: string;
   messages: Message[];
   artifacts: string[];
   version?: number;
-}): Promise<string | null> {
+  size?: number;
+}): Promise<ResolvedTextContent | null> {
   for (const artifact of artifacts) {
     if (!isWriteFileArtifact(artifact)) continue;
     const artifactPath = parseSandboxPathFromWriteArtifact(artifact);
@@ -419,12 +478,19 @@ async function resolveTextContent({
       continue;
     }
     const draft = buildWriteFileDraftContent({ filepath: artifact, messages });
-    if (draft !== undefined) return draft;
+    if (draft !== undefined) return boundImportedText(draft);
   }
 
-  const cacheKey = artifactContentCacheKey(threadId, sandboxPath, version);
+  const cacheKey = artifactContentCacheKey(
+    threadId,
+    sandboxPath,
+    version,
+    size,
+  );
   const cached = artifactContentCache.get(cacheKey);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    return { content: cached.content, truncated: cached.truncated };
+  }
 
   try {
     const { content } = await ARTIFACT_REQUEST_GATE.run(() =>
@@ -433,8 +499,13 @@ async function resolveTextContent({
         threadId,
       }),
     );
-    cacheArtifactContent(cacheKey, content);
-    return content;
+    const bounded = boundImportedText(content);
+    cacheArtifactContent(cacheKey, {
+      content: bounded.content,
+      bytes: utf8ByteLength(bounded.content),
+      truncated: bounded.truncated,
+    });
+    return bounded;
   } catch {
     return null;
   }
@@ -453,11 +524,21 @@ export async function importThreadOutputsIntoDraft({
   artifacts: string[];
   draft: SkillLocalDraft;
   binaries: SkillLocalBinaryFile[];
-  options?: { replaceExisting?: boolean; preservePaths?: Set<string> };
+  options?: {
+    replaceExisting?: boolean;
+    /**
+     * Workspace paths owned by the local editor (dirty tabs plus everything the
+     * user has edited or saved). They are skipped so a thread update can never
+     * overwrite local work.
+     */
+    preservePaths?: Set<string>;
+  };
 }): Promise<{
   draft: SkillLocalDraft;
   binaries: SkillLocalBinaryFile[];
   importedPaths: string[];
+  /** Imported paths that exceeded {@link MAX_IMPORT_TEXT_BYTES} and were cut. */
+  truncatedPaths: string[];
   didScrub: boolean;
 }> {
   const replaceExisting = options.replaceExisting ?? false;
@@ -480,14 +561,21 @@ export async function importThreadOutputsIntoDraft({
       .map((entry) => [entry.path, entry]),
   );
   const importedPaths: string[] = [];
+  const truncatedPaths: string[] = [];
   const sandboxVersions = new Map<string, number>();
+  const sandboxSizes = new Map<string, number>();
   for (const file of sandboxResponse.files) {
-    sandboxVersions.set(normalizeSandboxPath(file.path), file.modified_at);
+    const key = normalizeSandboxPath(file.path);
+    sandboxVersions.set(key, file.modified_at);
+    if (typeof file.size === "number") {
+      sandboxSizes.set(key, file.size);
+    }
   }
   const textTasks: Array<{
     sandboxPath: string;
     workspacePath: string;
     version?: number;
+    size?: number;
   }> = [];
 
   for (const sandboxPath of sandboxPaths) {
@@ -517,32 +605,44 @@ export async function importThreadOutputsIntoDraft({
       sandboxPath,
       workspacePath,
       version: sandboxVersions.get(normalizeSandboxPath(sandboxPath)),
+      size: sandboxSizes.get(normalizeSandboxPath(sandboxPath)),
     });
   }
 
   const textResults = await mapWithConcurrency(textTasks, 3, async (task) => ({
     ...task,
-    content: await resolveTextContent({
+    resolved: await resolveTextContent({
       sandboxPath: task.sandboxPath,
       threadId,
       messages,
       artifacts,
       version: task.version,
+      size: task.size,
     }),
   }));
 
   for (const result of textResults) {
-    if (result.content === null) continue;
+    if (result.resolved === null) continue;
     // A cached pass re-reads the same body; skip no-op state updates.
-    if (nextDraft.files[result.workspacePath] === result.content) continue;
-    nextDraft = addLocalFile(nextDraft, result.workspacePath, result.content);
+    if (nextDraft.files[result.workspacePath] === result.resolved.content) {
+      continue;
+    }
+    nextDraft = addLocalFile(
+      nextDraft,
+      result.workspacePath,
+      result.resolved.content,
+    );
     importedPaths.push(result.workspacePath);
+    if (result.resolved.truncated) {
+      truncatedPaths.push(result.workspacePath);
+    }
   }
 
   return {
     draft: nextDraft,
     binaries: [...nextBinaries.values()],
     importedPaths,
+    truncatedPaths,
     didScrub,
   };
 }

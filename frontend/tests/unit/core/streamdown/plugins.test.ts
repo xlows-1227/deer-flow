@@ -1,10 +1,14 @@
 import rehypeRaw from "rehype-raw";
 import { expect, test } from "vitest";
 
-import { reasoningPlugins, streamdownPlugins } from "@/core/streamdown/plugins";
+import {
+  reasoningPlugins,
+  untrustedMarkdownPlugins,
+} from "@/core/streamdown/plugins";
 
-test("streamdownPlugins includes rehypeRaw", () => {
-  expect(streamdownPlugins.rehypePlugins).toContain(rehypeRaw);
+test("untrustedMarkdownPlugins does not parse raw HTML", () => {
+  const flat = untrustedMarkdownPlugins.rehypePlugins?.flat();
+  expect(flat).not.toContain(rehypeRaw);
 });
 
 test("reasoningPlugins does not include rehypeRaw", () => {

@@ -44,19 +44,6 @@ logger = logging.getLogger(__name__)
 # autobegun transaction afterwards and the actual SELECT starts read-only.
 _READ_ONLY_SESSION_STATEMENTS: tuple[str, ...] = ("SET SESSION TRANSACTION READ ONLY",)
 
-# ``SHOW GRANTS`` output markers that indicate the account can write.
-_WRITE_GRANT_MARKERS = (
-    "ALL PRIVILEGES",
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "CREATE",
-    "DROP",
-    "ALTER",
-    "GRANT OPTION",
-    "SUPER",
-)
-
 
 class BaseMySQLProtocolDatabaseAdapter:
     type = "database"
@@ -68,7 +55,9 @@ class BaseMySQLProtocolDatabaseAdapter:
     # ``session_transaction``: enforce SET SESSION TRANSACTION READ ONLY.
     # ``account_privileges``: the engine has no usable read-only transaction, so
     # no session statement is executed; the SQL guard is the primary gate and the
-    # optional ``require_read_only_account`` policy adds an account-level check.
+    # ``require_read_only_account`` account check defaults to ON for these engines
+    # (see ``_require_read_only_account``), because otherwise the connector would
+    # ship without any database-level read-only guarantee.
     read_only_enforcement = "session_transaction"
 
     def __init__(self, *, engine_factory: EngineFactory | None = None) -> None:
@@ -107,7 +96,7 @@ class BaseMySQLProtocolDatabaseAdapter:
     async def test(self, instance: ConnectorInstance, secrets: dict[str, Any]) -> ConnectorTestResult:
         start = time.perf_counter()
         engine = self._engine_factory(self.build_url(instance, self._secret_payload(secrets)))
-        require_read_only_account = bool((instance.default_policy or {}).get("require_read_only_account", False))
+        require_read_only_account = self._require_read_only_account(instance)
         try:
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
@@ -127,6 +116,17 @@ class BaseMySQLProtocolDatabaseAdapter:
             raise ConnectorExecutionError(redact_secret_text(str(exc)), recoverable=True) from exc
         finally:
             await engine.dispose()
+
+    def _require_read_only_account(self, instance: ConnectorInstance) -> bool:
+        """Whether the account-level gate applies to this instance.
+
+        ``account_privileges`` engines (StarRocks) have no transaction-level
+        read-only guarantee, so the gate defaults to ON for them and an explicit
+        policy value can only keep it on (the merge is sticky-OR). Engines with a
+        real read-only session keep the historical opt-in default of OFF.
+        """
+        default = self.read_only_enforcement == "account_privileges"
+        return bool((instance.default_policy or {}).get("require_read_only_account", default))
 
     async def _probe_read_only_enforcement(self, conn: Any, require_read_only_account: bool) -> tuple[bool | None, str | None]:
         """Report whether this connection has a real read-only guarantee.
@@ -185,25 +185,44 @@ class BaseMySQLProtocolDatabaseAdapter:
     async def probe_account_privileges(self, conn: Any) -> dict[str, Any]:
         """Best-effort ``SHOW GRANTS`` hint for the connection test.
 
+        Uses the same fail-closed parser as the query-time gate
+        (``privileges.assess_grant_lines``) instead of substring matching:
+        ``GRANT SELECT, FILE ON *.*`` is writable and a SELECT grant on a table
+        named ``update_log`` is not, and substring matching gets both backwards.
+
         The result is advisory: accounts with write privileges are allowed to
         run SELECT by default, and this probe never blocks saving.
         Set ``require_read_only_account`` to turn it into a query-time gate.
         """
         try:
             result = await conn.execute(text("SHOW GRANTS"))
-            grants = " ".join(" ".join(str(value) for value in row) for row in result)
+            rows = [" ".join(str(value) for value in row) for row in result]
         except Exception as exc:  # noqa: BLE001 - probe must not break the test
             return {
                 "write_access": "unknown",
                 "detail": f"无法通过 SHOW GRANTS 判断账号权限：{redact_secret_text(str(exc))[:300]}",
             }
-        upper = grants.upper()
-        markers = [marker for marker in _WRITE_GRANT_MARKERS if marker in upper]
-        if markers:
+        assessment = assess_grant_lines(rows)
+        if assessment.write_privileges:
             return {
                 "write_access": "granted",
-                "markers": markers,
-                "detail": f"SHOW GRANTS 显示账号具备写相关权限：{', '.join(markers)}",
+                "markers": list(assessment.write_privileges),
+                "detail": f"SHOW GRANTS 显示账号具备写相关权限：{', '.join(assessment.write_privileges)}",
+            }
+        if assessment.elevated:
+            return {
+                "write_access": "unknown",
+                "elevated": list(assessment.elevated),
+                "detail": (
+                    "SHOW GRANTS 显示账号具备高权限（"
+                    f"{', '.join(assessment.elevated)}），可观察他人会话 / 加锁 / 读取 binlog，"
+                    "无法视为只读账号。"
+                ),
+            }
+        if assessment.unresolved or not assessment.grants:
+            return {
+                "write_access": "unknown",
+                "detail": "SHOW GRANTS 输出无法判定账号是否只读：" + ("; ".join(assessment.unresolved)[:300] or "没有任何授权记录"),
             }
         return {
             "write_access": "read_only",
@@ -256,9 +275,16 @@ class BaseMySQLProtocolDatabaseAdapter:
         *,
         secrets: dict[str, Any] | None = None,
     ) -> QueryResult | ConnectorMetadata:
-        db_policy = policy if isinstance(policy, DatabasePolicy) else DatabasePolicy.model_validate(policy)
-        if capability == "database.query":
-            return await self.query(instance, str(args["sql"]), db_policy, context, secrets=secrets or dict(args.get("secrets") or {}))
+        if capability == DATABASE_QUERY:
+            # There is deliberately no raw-SQL path through ``execute()``: it
+            # would run ``args["sql"]`` without the AST guard or policy merge.
+            # ``database.query`` is routed to ``ConnectorService.query_database``
+            # (see ``_DATABASE_ROUTES``), so reaching this line is a programming
+            # error we refuse instead of honouring.
+            raise ConnectorValidationError(
+                "database.query 不能通过 execute() 执行：必须经过 ConnectorService.query_database() 的只读 SQL 守卫。",
+                recoverable=True,
+            )
         if capability == "database.schema.inspect":
             return await self.introspect(instance, secrets or dict(args.get("secrets") or {}))
         raise ConnectorValidationError(f"Unsupported database capability: {capability}")
@@ -278,7 +304,11 @@ class BaseMySQLProtocolDatabaseAdapter:
         try:
             async with engine.connect() as conn:
                 await self.before_query(conn, policy)
-                result = await asyncio.wait_for(conn.execute(text(sql)), timeout=policy.statement_timeout_ms / 1000)
+                # ``exec_driver_sql`` sends the statement verbatim. ``text(sql)``
+                # would treat a literal such as ``SELECT ':foo'`` as a bind
+                # parameter and fail (or worse, silently rebind) even though the
+                # guard already validated the text.
+                result = await asyncio.wait_for(conn.exec_driver_sql(sql), timeout=policy.statement_timeout_ms / 1000)
                 columns = [QueryColumn(name=str(col), type=None) for col in result.keys()]
                 rows: list[list[Any]] = []
                 truncated = False
@@ -302,10 +332,11 @@ class BaseMySQLProtocolDatabaseAdapter:
           failure is rejected (hard guarantee).
         - ``statement_only``: never execute the engine's unsupported statement;
           the SQL guard remains the primary control.
-        - ``require_read_only_account`` (opt-in): additionally require the
-          account's ``SHOW GRANTS`` output to prove it has no write privileges.
-          Checked on every query; there is no cache, so a DBA revocation takes
-          effect on the next query.
+        - ``require_read_only_account``: additionally require the account's
+          ``SHOW GRANTS`` output to prove it has no write (or elevated)
+          privileges. Default ON for ``account_privileges`` engines through the
+          registry policy; checked on every query with no cache, so a DBA
+          revocation takes effect on the next query.
         """
         if self.read_only_enforcement == "session_transaction":
             for statement in self.read_only_session_statements():
@@ -359,6 +390,17 @@ class BaseMySQLProtocolDatabaseAdapter:
                 "只读账号校验失败：当前数据库账号具备写权限（"
                 f"{', '.join(assessment.write_privileges)}），已拒绝执行。"
                 "请为该 Connector 配置仅含 SELECT 权限的账号，或将 require_read_only_account 关闭。",
+                recoverable=True,
+            )
+        if assessment.elevated:
+            # PROCESS / LOCK TABLES / REPLICATION SLAVE do not write, but they
+            # expose other sessions' SQL, allow blocking production writers, or
+            # stream the binlog. None of that belongs to a read-only connector.
+            raise ConnectorSqlReadOnlyAccountError(
+                "只读账号校验失败：当前数据库账号具备高权限（"
+                f"{', '.join(assessment.elevated)}），已拒绝执行。"
+                "PROCESS 会泄露其他会话正在执行的 SQL，LOCK TABLES 可能造成阻塞，"
+                "REPLICATION SLAVE/REPLICA 可读取 binlog。请改用仅含 SELECT 权限的账号。",
                 recoverable=True,
             )
         if assessment.unresolved:

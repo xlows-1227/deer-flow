@@ -3,8 +3,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   convertWorkspaceDraftToServerDraft,
   deleteLocalDraft,
+  getLocallyEditedPaths,
   isReadableSkillServerFile,
   loadLocalDraft,
+  markLocalFileEdited,
   mergeServerEntriesIntoDraft,
   saveLocalDraft,
   workspaceDirectoryToServerPath,
@@ -159,6 +161,7 @@ test("saveLocalDraft persists and loads a local draft", () => {
     ...draft,
     displayName: "",
     descriptionZh: "",
+    editedPaths: [],
   });
 });
 
@@ -189,8 +192,9 @@ test("saveLocalDraft evicts other skill drafts and retries after storage failure
   expect(storage.data.has(`${DRAFT_STORAGE_PREFIX}thread-1`)).toBe(true);
 });
 
-test("saveLocalDraft does not throw when the current draft exceeds storage quota", () => {
+test("saveLocalDraft keeps the previous snapshot when the quota is still exceeded", () => {
   const storage = createSessionStorageMock();
+  storage.data.set(`${DRAFT_STORAGE_PREFIX}thread-1`, "previous-snapshot");
   storage.setItem.mockImplementation(() => {
     throw new Error("quota exceeded");
   });
@@ -204,8 +208,12 @@ test("saveLocalDraft does not throw when the current draft exceeds storage quota
     }),
   ).not.toThrow();
   expect(saveLocalDraft("thread-1", createEmptyDraftForTest())).toBe(false);
-  expect(storage.removeItem).toHaveBeenCalledWith(
+  // The old body must survive: deleting it loses the draft silently.
+  expect(storage.removeItem).not.toHaveBeenCalledWith(
     `${DRAFT_STORAGE_PREFIX}thread-1`,
+  );
+  expect(storage.data.get(`${DRAFT_STORAGE_PREFIX}thread-1`)).toBe(
+    "previous-snapshot",
   );
 });
 
@@ -217,6 +225,24 @@ test("deleteLocalDraft ignores storage removal failures", () => {
   vi.stubGlobal("sessionStorage", storage);
 
   expect(() => deleteLocalDraft("thread-1")).not.toThrow();
+});
+
+test("markLocalFileEdited keeps a saved file protected from thread imports", () => {
+  const draft = markLocalFileEdited(
+    {
+      skillName: "demo",
+      directories: [],
+      files: { "skills/SKILL.md": "local" },
+    },
+    "skills/SKILL.md",
+  );
+
+  // Saving clears `dirty`, so the marker is the only thing that survives.
+  const afterSave = markLocalFileEdited(draft, "skills/SKILL.md");
+  expect(afterSave).toBe(draft);
+  expect(getLocallyEditedPaths(afterSave)).toEqual(
+    new Set(["skills/SKILL.md"]),
+  );
 });
 
 function createEmptyDraftForTest(): SkillLocalDraft {
