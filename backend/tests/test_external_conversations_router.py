@@ -114,6 +114,22 @@ def test_create_get_and_idempotent_replay_never_expose_thread_id(monkeypatch):
     assert "thread_id" not in fetched.json()
 
 
+def test_create_reports_attributes_that_will_not_reach_the_model(monkeypatch):
+    client, _ = _make_client(monkeypatch)
+    crowded = {f"attr_{index}": index for index in range(40)}
+    response = client.post("/api/v1/external/conversations", json={"metadata": crowded})
+    assert response.status_code == 201
+    assert response.json()["attributes_dropped"] == {
+        "over_ceiling": 8,
+        "unusable": 0,
+        "inside_values": 0,
+    }
+
+    fitting = client.post("/api/v1/external/conversations", json={"metadata": {"tier": "gold"}})
+    assert fitting.status_code == 201
+    assert "attributes_dropped" not in fitting.json()
+
+
 def test_idempotency_conflict_and_external_mapping_conflict(monkeypatch):
     client, _ = _make_client(monkeypatch)
     first = {"source": "crm", "external_conversation_id": "crm-1"}

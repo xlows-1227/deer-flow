@@ -147,6 +147,28 @@ async def build_effective_app_config(*, user_id: str | None = None) -> AppConfig
     return merged.model_copy(update={"extensions": extensions})
 
 
+async def resolve_owner_model_config(model_name: str, *, owner_user_id: str | None) -> ModelConfig | None:
+    """Resolve *model_name* in the owner-merged effective configuration.
+
+    A published agent's model belongs to its owner, so the public API and the
+    run worker have to read the model's capabilities from this single source.
+    Looking the model up in the caller's configuration answers a different
+    question and can report "no vision" for a model that does support images.
+    """
+    if not model_name:
+        return None
+    try:
+        config = await build_effective_app_config(user_id=owner_user_id)
+    except Exception:
+        logger.warning("Could not build the effective configuration for owner %r", owner_user_id, exc_info=True)
+        return None
+    try:
+        return config.get_model_config(model_name)
+    except Exception:
+        logger.warning("Could not resolve model %r in the owner configuration", model_name, exc_info=True)
+        return None
+
+
 @asynccontextmanager
 async def effective_app_config_scope(user_id: str | None):
     """Push merged AppConfig for the given user for the duration of the block."""

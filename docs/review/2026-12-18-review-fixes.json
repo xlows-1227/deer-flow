@@ -1,0 +1,1557 @@
+{
+  "generated_at": "2026-12-18T18:45:00+08:00",
+  "repo": "deer-flow",
+  "base_commit": "6ff5ab21",
+  "summary": {
+    "fixed": 45,
+    "refuted": 3,
+    "partial": 10,
+    "not_fixed": 1,
+    "regressions": 0
+  },
+  "items": [
+    {
+      "id": "A1",
+      "group": "connectors-sql-guard",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "空白归一化会改写字符串字面量",
+      "problem": "_normalize_sql 用 re.sub(r\"\\s+\", \" \", sql) 全局折叠空白，会改写引号内的多空格/换行，导致实际执行的 SQL 与调用方提交的不一致。",
+      "fix_summary": "改为逐字符状态机：引号（单引号/双引号/反引号）内字节级复制并处理反斜杠转义与双写引号，只在引号外折叠空白。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L534-L585",
+          "change": "重写 _normalize_sql 为引号感知的归一化"
+        },
+        {
+          "path": "backend/docs/CONNECTORS.md",
+          "lines": "L264-L265",
+          "change": "补充「只在引号外折叠空白」的文档说明"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_sql_safety.py（与另外 5 个 connectors 测试文件同批运行）",
+          "result": "通过"
+        }
+      ],
+      "residual": "反斜杠转义按 MySQL 语义处理，未覆盖 NO_BACKSLASH_ESCAPES 会话设置下的字面量解析差异。"
+    },
+    {
+      "id": "A2",
+      "group": "connectors-sql-guard",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "函数白名单靠渲染名正则，引号/库名限定可绕过",
+      "problem": "白名单比对的是 func.sql() 渲染出的 name(...)，sqlglot 会丢弃反引号与库名限定，于是把 SLEEP(5) 写成反引号形式即可通过；原判断中「db.pwn(1) 可绕过」不成立（sqlglot 保留源码偏移）。",
+      "fix_summary": "新增 token 流检查（IDENTIFIER 紧跟左括号即拒；VAR 前一个 token 为点号即拒），Anonymous 节点改为从 AST 取 this 并用 meta.start 之前的字符判断是否带库名，渲染名正则只用于库自身生成的节点类。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L664-L698",
+          "change": "新增 _assert_unquoted_unqualified_calls（tokenizer 级检查）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L700-L740",
+          "change": "新增 _function_name：Anonymous 走 AST + 偏移判断，其余走 _RENDERED_CALL_RE"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L742-L754",
+          "change": "_check_functions 串联 token 检查与白名单比对"
+        },
+        {
+          "path": "backend/docs/CONNECTORS.md",
+          "lines": "L232-L240",
+          "change": "文档说明引号标识符与库名限定的拒绝规则"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_sql_guard.py（新增引号函数名/库名限定用例）",
+          "result": "通过"
+        }
+      ],
+      "residual": "词法判断依赖 sqlglot tokenizer 对该方言的分词结果，未做穷举 fuzz；其它方言的标识符引号（如双引号）由同一规则覆盖但未单独断言。"
+    },
+    {
+      "id": "A3",
+      "group": "connectors-sql-guard",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "require_limit 可被覆盖、巨大 LIMIT 不收敛",
+      "problem": "策略合并只对 require_read_only_account 做粘性 OR，require_limit 可被更窄的 grant 覆盖成 false；同时显式超大 LIMIT（如 MySQL 的 18446744073709551615）完全绕过 max_rows。",
+      "fix_summary": "require_limit 并入粘性 OR；采集每个 LIMIT 数字字面量的源码区间，按右到左把超过 max_rows 的值替换为 max_rows；顶层 LIMIT 不是数字常量则直接拒绝。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/policy.py",
+          "lines": "L54-L62",
+          "change": "require_limit 与 require_read_only_account 一起走粘性 OR"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L756-L784",
+          "change": "新增 _collect_limit_spans，顶层非数字 LIMIT 抛 ConnectorSqlUnparseableError"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/sql_safety.py",
+          "lines": "L909-L937",
+          "change": "finalize_read_only_sql 调用 _cap_explicit_limits"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/schemas.py",
+          "lines": "L113-L121",
+          "change": "DatabasePolicy.require_limit 注释改为粘性语义"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_policy.py 与 tests/test_connectors_sql_guard.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "LIMIT 5, 100000 只替换行数字面量（offset 不动）；参数化 LIMIT 一律拒绝，若将来支持绑定参数需重做。"
+    },
+    {
+      "id": "A4",
+      "group": "connectors-sql-guard",
+      "verdict": "refuted",
+      "status": "fixed",
+      "title": "database.query 的 execute 分支实际不可达",
+      "problem": "review 认为适配器 execute() 里存在一条不过 AST 守卫的 database.query 分支。实际上 ConnectorService 的 _DATABASE_ROUTES 已把该 capability 路由到 query_database，execute() 的分支不可达。",
+      "fix_summary": "既然不可达，就把该分支改成显式抛 ConnectorValidationError（fail-closed），并在注释里写明必须走 ConnectorService.query_database。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L273-L289",
+          "change": "database.query 到 execute() 直接抛 ConnectorValidationError"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/service.py",
+          "lines": "L58-L62",
+          "change": "既有 _DATABASE_ROUTES 证明正常路径不经过 execute()"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_capability_enforcement.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "A5",
+      "group": "connectors-sql-guard",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "text() 把 :foo 当绑定参数",
+      "problem": "守卫校验的是原始 SQL 文本，但执行时用 text(sql)，SQLAlchemy 会把字面量里的 :foo 当绑定参数，导致报错或语义改变。",
+      "fix_summary": "改用 conn.exec_driver_sql(sql) 原样下发语句。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L303-L315",
+          "change": "text(sql) 改为 exec_driver_sql(sql) 并补注释"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_adapter_guard.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "exec_driver_sql 不走参数绑定，说明连接器从不传参；将来若引入参数化查询需要换 API 并重新评估守卫。"
+    },
+    {
+      "id": "A6",
+      "group": "connectors-sql-guard",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "StarRocks 默认没有只读保证",
+      "problem": "StarRocks 不支持 SET SESSION TRANSACTION READ ONLY，read_only_session_statements 为空，而 require_read_only_account 默认 false，等于该引擎完全没有数据库级只读保证。",
+      "fix_summary": "为 account_privileges 引擎单独构造默认策略，把 require_read_only_account 置为 true；适配器默认值跟随 read_only_enforcement；MySQL 仍为 false。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/registry.py",
+          "lines": "L280-L293",
+          "change": "新增 account_privileges_default_policy（require_read_only_account=True）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/registry.py",
+          "lines": "L318-L324",
+          "change": "StarRocks 注册改用该默认策略"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L120-L129",
+          "change": "新增 _require_read_only_account，account_privileges 引擎默认 True"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/schemas.py",
+          "lines": "L122-L130",
+          "change": "DatabasePolicy 注释说明分层默认值"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_policy.py 与 tests/test_connectors_capability_enforcement.py",
+          "result": "通过"
+        },
+        {
+          "kind": "manual",
+          "detail": "读取 registry.py L270-L279 确认 MySQL 默认仍为 require_read_only_account=False",
+          "result": "通过"
+        }
+      ],
+      "residual": "现网 StarRocks 若用可写账号会全部被拒，属预期 fail-closed，需要运维换 SELECT-only 账号（见「需运维」）。未连真实 StarRocks 验证。"
+    },
+    {
+      "id": "A7",
+      "group": "connectors-sql-guard",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "两套 GRANTS 解析漂移",
+      "problem": "连接测试用子串匹配（_WRITE_GRANT_MARKERS），查询期门禁用 privileges.assess_grant_lines，两者结论不一致：GRANT SELECT, FILE ON *.* 被判只读，表名叫 update_log 的 SELECT 反被判不可写。",
+      "fix_summary": "删除 _WRITE_GRANT_MARKERS，连接测试改用 assess_grant_lines，与查询期门禁共用同一解析器；输出按 write/elevated/unresolved 三种结论分流。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L186-L232",
+          "change": "probe_account_privileges 改用 assess_grant_lines"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L44-L55",
+          "change": "删除 _WRITE_GRANT_MARKERS 子串匹配表"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/privileges.py",
+          "lines": "L115-L186",
+          "change": "assess_grant_lines 增加 elevated 归类"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_privilege_parsing.py 与 tests/test_connectors_adapter_guard.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "A8",
+      "group": "connectors-sql-guard",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "PROCESS / LOCK TABLES / REPLICATION SLAVE 被归入安全权限",
+      "problem": "这三类权限不写数据，但 PROCESS 暴露他人会话 SQL、LOCK TABLES 可阻塞生产写入、REPLICATION SLAVE 可读 binlog，原来的 _SAFE_PRIVILEGES 把它们当只读放行。",
+      "fix_summary": "从安全集移出，单列 _ELEVATED_PRIVILEGES；GrantAssessment.is_read_only 计入 elevated；查询期门禁对 elevated 给出专门的拒绝理由。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/privileges.py",
+          "lines": "L54-L84",
+          "change": "拆出 _ELEVATED_PRIVILEGES 并说明原因"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/privileges.py",
+          "lines": "L89-L186",
+          "change": "GrantAssessment 增加 elevated 字段并参与 is_read_only"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/connectors/adapters/database.py",
+          "lines": "L390-L406",
+          "change": "before_query 对 elevated 抛 ConnectorSqlReadOnlyAccountError"
+        },
+        {
+          "path": "backend/docs/CONNECTORS.md",
+          "lines": "L286-L300",
+          "change": "文档补充 elevated 权限的拒绝规则"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_privilege_parsing.py（新增 PROCESS / LOCK TABLES / REPLICATION 用例）",
+          "result": "通过"
+        }
+      ],
+      "residual": "只覆盖 MySQL 风格 GRANT 行；StarRocks 的授权语法差异由 unresolved fail-closed 兜底，未逐条断言。"
+    },
+    {
+      "id": "A9",
+      "group": "connectors-sql-guard",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "先解析后授权",
+      "problem": "原实现先 analyze_read_only_sql 再 authorize，未授权调用方可以用「能不能解析」当 oracle，并让服务端替它消耗解析 CPU。",
+      "fix_summary": "先对请求的 capability 做一次授权，失败再退到 system catalog capability，两者都失败才拒绝；授权通过后才解析，解析出的 capability 集合再逐个复核（按 capability 缓存决策）。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/connectors/service.py",
+          "lines": "L561-L605",
+          "change": "新增 _authorize 闭包与 pre-parse 授权，解析后按 required_capabilities 复核"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_connectors_capability_enforcement.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "pre-parse 授权同时命中「请求 capability」或「system catalog capability」即放行，随后由解析结果复核；该两段式语义未加专门单测覆盖混合表场景。"
+    },
+    {
+      "id": "B1",
+      "group": "public-api",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "加图片 part 即跳档到附件预算",
+      "problem": "_message_byte_cap 只要消息里有一个图片 part，就把文本上限抬到 public_api.total_bytes，等价于用附件预算放宽了 Agent 的 max_input_bytes。",
+      "fix_summary": "拆成 _enforce_input_budget：文本按 MessageUsage.text 对 max_input_bytes 判，附件由 prepare_message_content 按 public_api.* 判，两类各管各的上限。",
+      "files": [
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L772-L800",
+          "change": "删除 _message_byte_cap，改为 _enforce_input_budget"
+        },
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L801-L815",
+          "change": "_reserve_quota 接收 usage 而不是 message_content"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_agent_public_api.py 与 tests/test_public_api_attachments.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "total_bytes 仍由 prepare_message_content 判定，两条限额不再互相抬升，但也没有合并成单一上限。"
+    },
+    {
+      "id": "B2",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "file_path 图片配额按引用长度低估",
+      "problem": "schema 期按 file_path 字符串长度估算，真实图片以 base64 物化到模型，配额与成本被严重低估。",
+      "fix_summary": "新增 MessageUsage 出参，_prepare_file_path_part 用 _base64_length(image_bytes) 计入 image/total，视频按引用、其它附件按虚拟路径，配额与输入预算都用真实值。",
+      "files": [
+        {
+          "path": "backend/app/gateway/external/attachments.py",
+          "lines": "L61-L80",
+          "change": "新增 MessageUsage（含 attachments 属性）"
+        },
+        {
+          "path": "backend/app/gateway/external/attachments.py",
+          "lines": "L180-L232",
+          "change": "prepare_message_content 支持 usage 出参"
+        },
+        {
+          "path": "backend/app/gateway/external/attachments.py",
+          "lines": "L259-L311",
+          "change": "_prepare_file_path_part 按真实 base64 长度计量"
+        },
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L1037-L1055",
+          "change": "run 流程先建 MessageUsage 再传给附件与预算"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_public_api_attachments.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "schema 期 _content_part_sizes 仍按引用长度估算（用于单 part 上限），只是不再决定配额。"
+    },
+    {
+      "id": "B3",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "run 路由 body 上限取 120MB",
+      "problem": "run 路由 body 上限直接等于 public_api.total_bytes（配置为 120MB），任何合法消息都不可能产生这么大的 body，等于放过超大请求。",
+      "fix_summary": "改为 min(public_api.total_bytes, _MAX_MESSAGE_BYTES=4MB) + 64KB 信封；常量从 agent_public_api 动态读取，导入失败时回落 4MB。",
+      "files": [
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L88-L120",
+          "change": "request_body_limit 取 min(total_bytes, message_cap) + 信封"
+        },
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L109-L120",
+          "change": "新增 _run_message_byte_cap 与 _DEFAULT_RUN_MESSAGE_BYTES"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_external_api_audit.py::test_run_route_body_limit_follows_public_api_total_bytes",
+          "result": "通过"
+        }
+      ],
+      "residual": "上传路由仍豁免该预检，由 uploads.max_file_size / max_total_size 管。"
+    },
+    {
+      "id": "B3b",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "chunked 请求绕过 Content-Length",
+      "problem": "原有预检只读 Content-Length，分块传输没有该头，可以绕过 body 上限。",
+      "fix_summary": "新增 _RequestBodyLimitMiddleware 包在审计中间件内层，在 ASGI receive 累计字节，超限直接写 413 并把后续 receive 变成 http.disconnect，让下游 body 解析 fail-closed。",
+      "files": [
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L149-L233",
+          "change": "新增 _RequestBodyLimitMiddleware（receive 计数 + 413 + http.disconnect）"
+        },
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L236-L240",
+          "change": "ExternalAuditMiddleware 内层挂载该中间件"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "tests/test_external_api_audit.py 只覆盖带 Content-Length 的 413 用例，chunked 直连用例不存在",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "无 chunked 场景单测；依赖 BaseHTTPMiddleware 层不覆写已发送响应这一行为，未做并发/分片压力验证。"
+    },
+    {
+      "id": "B4",
+      "group": "public-api",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "anthropic 路径 vision_not_supported 是死代码",
+      "problem": "当前轮图片块被协议层丢弃时一律抛 LLMCallFailedError，VisionCapabilityMiddleware 的提示在 anthropic 协议下永远走不到，两种协议行为不一致。",
+      "fix_summary": "丢弃当前轮图片块时先查 context 的 supports_vision：明确为 False 则追加与 VisionCapabilityMiddleware 相同的提示文本；未知则维持报错。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/agents/middlewares/llm_error_handling_middleware.py",
+          "lines": "L478-L525",
+          "change": "dropped_turn_images 分支改为按 supports_vision 分流"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/agents/middlewares/llm_error_handling_middleware.py",
+          "lines": "L856-L884",
+          "change": "新增 _vision_notice / _append_vision_notice（不修改原 messages）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/agents/middlewares/tool_error_handling_middleware.py",
+          "lines": "L113-L121",
+          "change": "注释说明该中间件是 provider 前最后一层"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_llm_error_handling_middleware.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "只认 context 里显式的 supports_vision=False；缺该键时按未知处理并继续报错，未做真实 anthropic 接口联调。"
+    },
+    {
+      "id": "B5",
+      "group": "public-api",
+      "verdict": "refuted",
+      "status": "not_fixed",
+      "title": "owner 作用域配置与全局不一致",
+      "problem": "review 认为附件预算的 owner 作用域配置与全局 public_api 配置不一致。",
+      "fix_summary": "复核后不成立：_prepare_attachments 与 _enforce_input_budget 读取的是同一个 AppConfig.public_api（未找到 owner 级覆盖源），本批未改该逻辑，只在 config.yaml 新增 public_api 段。",
+      "files": [
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L904-L935",
+          "change": "无改动；budget 仍取 getattr(app_config, public_api) 或 PublicApiConfig()"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "阅读 _prepare_attachments 与 _enforce_input_budget 的配置来源，确认同一对象",
+          "result": "通过"
+        }
+      ],
+      "residual": "public_api 只存在于 config.yaml（不进 git），部署侧需手工同步；这一点属运维项，不是作用域不一致。"
+    },
+    {
+      "id": "B5b",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "模型不存在时返回 422 而非 404",
+      "problem": "published 模型被删除/禁用后 get_model_config 返回 None，原逻辑落到 vision_not_supported（422），误导调用方去查视觉能力。",
+      "fix_summary": "model_config 为 None 时改抛 404 model_unavailable，并给出「由所有者改用可用模型」的可操作信息。",
+      "files": [
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L956-L970",
+          "change": "新增 _model_unavailable_error（404 model_unavailable）"
+        },
+        {
+          "path": "backend/app/gateway/routers/agent_public_api.py",
+          "lines": "L984-L995",
+          "change": "_ensure_model_supports_images 区分「模型不存在」与「不支持视觉」"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_agent_public_api.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "该分支只在带图片时触发（image_parts>0 才进入校验），纯文本 run 遇到被删除的模型仍在 worker 内失败。"
+    },
+    {
+      "id": "B6",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "审计 resource_id 提前写、无长度上限、无限流",
+      "problem": "未验证凭据就把调用方可控的 URL 片段写进审计 resource_id；审计字段无列宽上限，超长会被 PostgreSQL 拒绝且异常被吞，整行审计丢失；未认证请求可无限刷审计与 key 查询。",
+      "fix_summary": "resource_id 移到凭据验证通过后写入；新增 _AUDIT_COLUMN_WIDTHS 按列宽截断；未认证尝试 30 次/60s 后返回 429，并对跟踪表做容量上限。",
+      "files": [
+        {
+          "path": "backend/app/gateway/external/agent_auth.py",
+          "lines": "L21-L56",
+          "change": "新增未认证尝试计数与 429 判定"
+        },
+        {
+          "path": "backend/app/gateway/external/agent_auth.py",
+          "lines": "L89-L133",
+          "change": "resource_id 改为验证通过后写入，401/404 分支计入失败次数"
+        },
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L40-L64",
+          "change": "新增 _AUDIT_COLUMN_WIDTHS"
+        },
+        {
+          "path": "backend/app/gateway/external/audit.py",
+          "lines": "L135-L152",
+          "change": "_bounded_audit_payload 逐字段截断后再落库"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_external_api_audit.py 与 tests/test_external_api_auth.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "429 限流是进程内 dict，多副本不共享，且按 client host 计数（反代后可能是网关 IP）；列宽截断无专门单测。"
+    },
+    {
+      "id": "B7",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "formatter._fmt 私有属性",
+      "problem": "apply_formatter_to_uvicorn 直接读 formatter._fmt，自定义 Formatter 未调用父类 __init__ 时没有该属性，会在 import 期抛 AttributeError 中断启动。",
+      "fix_summary": "改用 getattr(formatter, \"_fmt\", None) 并判类型后再检查 asctime。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/config/logging_config.py",
+          "lines": "L100-L110",
+          "change": "私有属性改为 getattr 防御式读取"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "后端导入链在 pytest 全量运行中正常启动（日志配置在 import 期执行）",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "B8",
+      "group": "public-api",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "capability_warnings 死字段",
+      "problem": "后端 UserModelRecord 仍返回 capability_warnings，但已无任何写入方，前端保存后据此决定是否留在弹窗，形成永远为空的死分支。",
+      "fix_summary": "后端删除字段；前端删除类型声明、保存后警告状态与弹窗内警告块，保存成功一律关闭弹窗。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/user_models/schemas.py",
+          "lines": "L30-L42",
+          "change": "删除 capability_warnings 字段"
+        },
+        {
+          "path": "frontend/src/core/models/config-api.ts",
+          "lines": "L19-L25",
+          "change": "CustomModel 删除 capability_warnings"
+        },
+        {
+          "path": "frontend/src/components/workspace/settings/model-settings-page.tsx",
+          "lines": "L186-L225",
+          "change": "删除 formWarnings 状态与保存后分支"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_user_models_service.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "C1",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "预检只看 body.context",
+      "problem": "worker 会从 configurable/context 读 skill_name，而 422 预检只看 body.context；客户端把 skill_name 放进 configurable 即可绕过预检。",
+      "fix_summary": "新增 _forced_skill_candidates 收集 body.context 与 config.configurable/context，取值冲突返回 400 conflicting_skill_name；skill_name 加入客户端可写字段剥离名单；预检通过后把该值钉回两个容器。",
+      "files": [
+        {
+          "path": "backend/app/gateway/services.py",
+          "lines": "L157-L235",
+          "change": "新增 _CLIENT_STRIPPED_CONFIGURABLE_KEYS、_forced_skill_candidates、_resolve_effective_forced_skill、_apply_effective_forced_skill"
+        },
+        {
+          "path": "backend/app/gateway/services.py",
+          "lines": "L610-L620",
+          "change": "_inject_caller_skill_grants_and_validate 返回 effective skill"
+        },
+        {
+          "path": "backend/app/gateway/services.py",
+          "lines": "L676-L684",
+          "change": "run config 组装后钉住 forced_skill"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_external_skill_policy.py（授权面回归）",
+          "result": "通过"
+        }
+      ],
+      "residual": "冲突 400 与 configurable 剥离没有专门单测，仅代码审阅；冲突检测只覆盖这三个容器。"
+    },
+    {
+      "id": "C2",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "技能存在性 oracle",
+      "problem": "对他人未共享的技能返回 skill_not_owned，对不存在的技能返回 skill_not_found，调用方可以据此枚举别人有哪些技能。",
+      "fix_summary": "非本人且未共享一律 skill_not_found；只有可证实属于调用方目录（或历史遗留无 owner 元数据）才报 skill_not_enabled。",
+      "files": [
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L213-L258",
+          "change": "重写 _classify_unusable_skill 的判定顺序"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_shared_skill_runtime_access.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "C3",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "GET /skills/custom/{name}/files 越权读取",
+      "problem": "文件树接口不过归属校验，任意登录用户可列出他人 custom 技能的文件结构。",
+      "fix_summary": "路由层先按 owner/admin/已证实共享判定，共享只读时用 shared_read=True 再取；存储层 list_custom_skill_files 统一加闸门，无权限与不存在都返回 404。",
+      "files": [
+        {
+          "path": "backend/app/gateway/routers/skills.py",
+          "lines": "L1123-L1165",
+          "change": "list_custom_skill_files 增加 _resolve_auth + 共享/管理员判定"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/skills/storage/skill_storage.py",
+          "lines": "L556-L586",
+          "change": "新增 _can_access_custom_skill_dir 闸门与 shared_read 参数"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_skills_custom_router.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "shared_read 是 Python 层约定（非类型约束），新增调用方需自行证明已获得读授权。"
+    },
+    {
+      "id": "C4",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "外部 psid API 不校验磁盘 owner",
+      "problem": "外部接口自己按 skill_shares 行推导共享名单，不看目录当前 owner，owner 转移或手改 .owners 后过期行仍授权。",
+      "fix_summary": "改为复用 load_shared_skill_grants（含磁盘 owner 一致性校验与 active owner 过滤），并新增 _same_user_id 做大小写无关比较。",
+      "files": [
+        {
+          "path": "backend/app/gateway/routers/skills_external.py",
+          "lines": "L198-L252",
+          "change": "_get_shared_skill_grants 复用 gateway 单一事实源"
+        },
+        {
+          "path": "backend/app/gateway/routers/skills_external.py",
+          "lines": "L250-L256",
+          "change": "新增 _same_user_id"
+        },
+        {
+          "path": "backend/app/gateway/routers/skills_external.py",
+          "lines": "L473-L478",
+          "change": "详情/下载接口先 401 再查技能，避免不存在的账号探测"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_external_skill_runtime.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "C5",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "requires.connectors[].purpose 未转义进 prompt",
+      "problem": "capability/purpose 原样拼进 <connector> 标签，用户可写 </purpose></connector_requirements><skill> 之类内容注入 prompt 结构。",
+      "fix_summary": "写入侧校验（禁止尖括号与控制字符、限制长度），渲染点统一 _prompt_text 转义 XML 特殊字符并截断，老技能也受保护。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/skills/parser.py",
+          "lines": "L12-L40",
+          "change": "新增 check_connector_requirement_text（长度 64/512，禁尖括号与控制字符）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/skills/validation.py",
+          "lines": "L100-L115",
+          "change": "校验流程接入 connector 文本规则"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/agents/lead_agent/prompt.py",
+          "lines": "L603-L665",
+          "change": "新增 _prompt_text 并在 name/description/location/capability/purpose 渲染点转义"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_skills_parser.py 与 tests/test_skills_validation.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "校验只作用于 requires.connectors[]；其它 SKILL.md 字段仍只依赖渲染点转义。"
+    },
+    {
+      "id": "C6",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "两处 fail-open",
+      "problem": "扩展配置读取失败时 _is_globally_enabled 返回 True（等于所有共享继续生效）；_active_owner_ids 在仓库异常时返回 None（等于跳过 owner 存活过滤）。",
+      "fix_summary": "配置缺失视为无覆盖、损坏视为停用；只在「完全没有 auth 子系统」时返回 None，其它异常返回空集合并告警，即 fail-closed。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/skills/grants.py",
+          "lines": "L141-L166",
+          "change": "_is_globally_enabled 区分缺失/损坏"
+        },
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L66-L120",
+          "change": "_active_owner_ids 只在 RuntimeError（无 auth 子系统）时放行，其余异常 fail-closed"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_shared_skill_runtime_access.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "memory/CLI 等无 auth 子系统部署仍信任 grant（无用户目录可校验），该分支保留。"
+    },
+    {
+      "id": "C7",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "usable_skill_names 与 ensure_run_skill_available 主体不一致",
+      "problem": "可用技能集合由 owner 隔离存储按环境 user contextvar 解析，而 grants 是按显式 user_id 加载的，两者主体可能不同，导致授权了一个调用方其实无法使用的技能。",
+      "fix_summary": "usable_skill_names 增加 user_id 参数，在 runtime_user_scope 内求值；ensure_run_skill_available 传入同一 user_id。",
+      "files": [
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L187-L211",
+          "change": "usable_skill_names 进入 runtime_user_scope 求值"
+        },
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L260-L280",
+          "change": "ensure_run_skill_available 传入 user_id"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_shared_skill_runtime_access.py",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "C8",
+      "group": "skill-authorization",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "_active_owner_ids 先 lower 再查库",
+      "problem": "先把 id 全部 lower 再查库，混合大小写的 id 查不到行，其共享会被静默丢弃。",
+      "fix_summary": "用原始 id 查库，命中后 casefold 入集合；调用方比较时同样 casefold。",
+      "files": [
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L66-L120",
+          "change": "raw_ids 查库 + active.add(casefold)"
+        },
+        {
+          "path": "backend/app/gateway/skill_access.py",
+          "lines": "L147-L170",
+          "change": "比较处改 casefold"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_shared_skill_runtime_access.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "若库中同时存在仅大小写不同的两个账号（理论上不应存在），active 集合会把它们合并成一条，行为未定义。"
+    },
+    {
+      "id": "C9",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "_friendly_error_message 匹配过宽",
+      "problem": "只要错误文本含 forced skill 且含 is not 就统一提示「可能被停用/撤销共享/删除」，四类真实原因（不在白名单、他人未共享、已停用、不存在）无法区分。",
+      "fix_summary": "新增 _forced_skill_rejection_message，按四类前缀分别给中文提示，未命中才回落到通用句。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/runtime/runs/worker.py",
+          "lines": "L4474-L4490",
+          "change": "新增 _forced_skill_rejection_message（四类映射）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/runtime/runs/worker.py",
+          "lines": "L4540-L4545",
+          "change": "_friendly_error_message 改调新函数"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "未找到针对 _forced_skill_rejection_message 的单测，本次未运行相关用例",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "靠 agent/gateway 两处错误文案前缀做字符串匹配，任一处改文案会退化到兜底句。"
+    },
+    {
+      "id": "C10",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "allow_nested_copy 语义过宽",
+      "problem": "删除流程复用 ensure_safe_support_path(allow_nested_copy=True)，把「可删除」与「可写入」两个语义绑在同一个开关上，后续容易被误用成写入旁路。",
+      "fix_summary": "新增专用 ensure_deletable_support_path（仅做容器与越权约束，不做写形状校验），写入路径仍走 allow-list，删除流程改用它。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/skills/storage/skill_storage.py",
+          "lines": "L257-L283",
+          "change": "新增 ensure_deletable_support_path"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/skills/storage/skill_storage.py",
+          "lines": "L142-L170",
+          "change": "删除 allow_nested_copy 参数，写形状校验改为无条件执行"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/skills/storage/skill_storage.py",
+          "lines": "L650-L655",
+          "change": "删除流程改用新解析器"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/tools/skill_manage_tool.py",
+          "lines": "L280-L288",
+          "change": "remove_file 改用 ensure_deletable_support_path"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_skills_custom_router.py（skill_manage_tool 有 1 条 HEAD 自带失败，与本改动无关）",
+          "result": "通过"
+        }
+      ],
+      "residual": "删除仍允许清理 <skill>/skills/<skill>/... 历史残留，这是刻意保留的能力。"
+    },
+    {
+      "id": "C11",
+      "group": "skill-authorization",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "graph 缓存指纹每次读盘",
+      "problem": "_enabled_skills_state_fingerprint 每次调用都读并解析 extensions_config.json，而它参与编译图缓存键，等于每个 run 都付一次磁盘读 + JSON 解析。",
+      "fix_summary": "改为 stat 的 st_mtime_ns + st_size；文件不存在返回 (0,0)，不可读返回 (-1,-1)，与真实文件区分，损坏文件不会复用旧 prompt。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/agents/lead_agent/prompt.py",
+          "lines": "L29-L45",
+          "change": "指纹改为 stat 元数据"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "未运行针对该指纹的单测；仅随 test_llm_error_handling_middleware 等批量运行间接执行导入",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "mtime 精度有限（极短窗口内同 size 改写可能同指纹）；改用 stat 后不再检测内容级损坏，只检测文件变化。"
+    },
+    {
+      "id": "D1",
+      "group": "sandbox-loop-detection",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "子代理 run_id 缺失",
+      "problem": "中间件按 (thread_id, run_id) 存每 run 状态，子代理只注入 thread_id，所有子代理与父 run 共用 default 桶，循环窗口/待办队列互相污染。",
+      "fix_summary": "在子代理 run config 的 context 中补 run_id = result.task_id。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/subagents/executor.py",
+          "lines": "L496-L506",
+          "change": "context[\"run_id\"] = result.task_id"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_subagent_executor.py（新增断言）",
+          "result": "通过"
+        }
+      ],
+      "residual": "未做端到端验证（真实子代理执行下循环检测窗口是否真正隔离）。"
+    },
+    {
+      "id": "D2",
+      "group": "sandbox-loop-detection",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "str_replace 句柄不刷新",
+      "problem": "读文件时若触发沙箱重建，写回仍用旧句柄，导致刚读到的内容写到已废弃容器，编辑丢失。",
+      "fix_summary": "新增 _execute_on_sandbox 返回实际服务的 sandbox；str_replace 在文件锁内重取句柄，读写之间若容器变化则整段重做，最多 2 次。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L1461-L1520",
+          "change": "新增 _execute_on_sandbox（返回 result + sandbox）"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L2219-L2255",
+          "change": "str_replace 锁内重取句柄 + 最多 2 次重做"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L62",
+          "change": "新增 _STR_REPLACE_MAX_ATTEMPTS"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_sandbox_tools_security.py（mock 复现句柄变化）",
+          "result": "通过"
+        }
+      ],
+      "residual": "用 mock 复现，未在真实 aio 沙箱里制造「重建发生在读写之间」的场景。"
+    },
+    {
+      "id": "D3",
+      "group": "sandbox-loop-detection",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "连接错误原样重放 bash/append",
+      "problem": "只要被判为连接错误就重建并重放，bash 与 append 写入可能已执行，重放会重复副作用；且失败信息不区分「没送达」与「结果未知」。",
+      "fix_summary": "新增 is_sandbox_outcome_unknown / is_sandbox_retry_safe；非幂等操作只重建不重放，抛结构化 SandboxUnavailableError（带 operation 与 outcome_unknown）；bash 与 append 标记为非幂等。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/exceptions.py",
+          "lines": "L32-L45",
+          "change": "新增 _OUTCOME_UNKNOWN_MARKERS"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/exceptions.py",
+          "lines": "L93-L146",
+          "change": "新增 is_sandbox_outcome_unknown / is_sandbox_retry_safe"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/exceptions.py",
+          "lines": "L220-L255",
+          "change": "SandboxUnavailableError 增加 operation / outcome_unknown"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L1520-L1545",
+          "change": "_execute_on_sandbox 非幂等分支：重建但不重放"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L1728-L1736",
+          "change": "bash_tool 传 idempotent=False"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L2133-L2145",
+          "change": "write_file 按 append 决定幂等性"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_sandbox_tools_security.py",
+          "result": "通过"
+        }
+      ],
+      "residual": "httpx/requests 的异常分类只按类型与文案匹配；未在真实容器里制造读超时验证 outcome_unknown 端到端行为。"
+    },
+    {
+      "id": "D4",
+      "group": "sandbox-loop-detection",
+      "verdict": "partial",
+      "status": "deferred",
+      "title": "before_agent 清窗口",
+      "problem": "before_agent/abefore_agent 每次图调用都无条件重置 hash 窗口，恢复运行（checkpoint 重放）会丢掉恢复前累计的重复计数。",
+      "fix_summary": "只补注释说明该重置是刻意行为（(thread_id, run_id) 仍隔离不同 run），未改逻辑，作为已知限制保留。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/agents/middlewares/loop_detection_middleware.py",
+          "lines": "L763-L780",
+          "change": "仅新增两段说明性注释"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "对照 diff 确认无行为改动",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "恢复运行会丢失恢复前的循环计数，属于刻意 defer 的已知限制，未加单测。"
+    },
+    {
+      "id": "D5",
+      "group": "sandbox-loop-detection",
+      "verdict": "refuted",
+      "status": "fixed",
+      "title": "context setdefault 与注释矛盾",
+      "problem": "review 认为 _install_runtime_context 对 thread_id/run_id 用 setdefault 与「服务端上下文必须覆盖客户端」的注释矛盾。",
+      "fix_summary": "复核后不成立：setdefault 的语义是「父 Runtime 已安装的值优先，只补缺失」，会话属性仍无条件覆写；补 docstring 澄清这两类字段的差异，行为不变。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/runtime/runs/worker.py",
+          "lines": "L3756-L3772",
+          "change": "新增 docstring 说明 setdefault 与无条件覆写的边界"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "对照 diff：只有 docstring 新增，setdefault 语句本身未变",
+          "result": "通过"
+        }
+      ],
+      "residual": null
+    },
+    {
+      "id": "D6",
+      "group": "sandbox-loop-detection",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "磁盘采样租约分支覆盖",
+      "problem": "磁盘硬上限回收依赖「是否有活跃 run 租约」，in-process 租约短路分支没有测试覆盖，回归时容易误杀运行中的沙箱。",
+      "fix_summary": "新增用例：in-process 租约存在时，durable 租约探针不得被调用，且沙箱不能被销毁。",
+      "files": [
+        {
+          "path": "backend/tests/test_sandbox_disk_governance.py",
+          "lines": "L98-L133",
+          "change": "新增 test_hard_limit_is_short_circuited_by_an_in_process_run_lease"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "pytest tests/test_sandbox_disk_governance.py（随 7 文件批次运行）",
+          "result": "通过"
+        }
+      ],
+      "residual": "只覆盖 in-process 短路；durable 租约探针自身抛错/超时的路径仍未覆盖。"
+    },
+    {
+      "id": "D7",
+      "group": "sandbox-loop-detection",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "BrowserMetrics rm -rf EBUSY",
+      "problem": "BrowserMetrics 目录可能是 tmpfs 挂载点，rm -rf 会清空内容后 rmdir 失败（EBUSY），清理被判定失败并反复告警。",
+      "fix_summary": "改为 mkdir -p + find -mindepth 1 -delete，只删内容不删目录，空目录也算成功。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/community/aio_sandbox/aio_sandbox_provider.py",
+          "lines": "L91-L105",
+          "change": "BROWSER_METRICS_CLEANUP_COMMAND 改为 find -delete"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "未找到针对该命令的单测，本次未在真实容器执行",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "未在 tmpfs 挂载的真实沙箱里验证 EBUSY 场景。"
+    },
+    {
+      "id": "D8",
+      "group": "sandbox-loop-detection",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "sandbox/tools.py 既有循环导入",
+      "problem": "deerflow.tools 在 import 期构建工具注册表，generate_image_tool 反向 import 本模块，导致以 deerflow.sandbox.tools 为入口时循环导入；ThreadDataState 与 Runtime 都在运行期被导入。",
+      "fix_summary": "ThreadDataState 改为 TYPE_CHECKING 注解导入（配合 from __future__ import annotations），Runtime 改到模块中部、两个被反向依赖的 helper 定义之后延迟导入。",
+      "files": [
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L1-L32",
+          "change": "future annotations + TYPE_CHECKING 导入 ThreadDataState"
+        },
+        {
+          "path": "backend/packages/harness/deerflow/sandbox/tools.py",
+          "lines": "L1680-L1690",
+          "change": "延迟导入 deerflow.tools.types.Runtime"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "python -c \"import deerflow.sandbox.tools\"",
+          "result": "通过"
+        }
+      ],
+      "residual": "延迟导入位于模块中部，若将来在该行之前新增运行期使用 Runtime 的代码会 NameError。属超出原 review 清单的必要改动。"
+    },
+    {
+      "id": "E1",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "存储型 XSS（无 raw 插件集 + CSP）",
+      "problem": "共享插件集包含 rehype-raw，技能文件、生成文档、memory markdown 等不可信内容会被解析成真实 DOM，构成存储型 XSS。",
+      "fix_summary": "rehype-raw 移出共享插件集并更名为 untrustedMarkdownPlugins，9 个渲染调用点（7 个文件）全部改用；next.config.js 增加 CSP（object-src none、base-uri self、frame-ancestors self）。实测真正可执行的向量是 iframe srcdoc，script 标签本就不执行。",
+      "files": [
+        {
+          "path": "frontend/src/core/streamdown/plugins.ts",
+          "lines": "L11-L38",
+          "change": "删除 rehypeRaw，导出 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/app/workspace/files/page.tsx",
+          "lines": "L1129-L1134",
+          "change": "改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/app/workspace/skills/create/page.tsx",
+          "lines": "L274-L278",
+          "change": "改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/components/workspace/artifacts/artifact-file-detail.tsx",
+          "lines": "L382-L388, L515-L520",
+          "change": "两处渲染点改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/components/workspace/messages/markdown-content.tsx",
+          "lines": "L38-L42",
+          "change": "默认 remarkPlugins 改取安全插件集"
+        },
+        {
+          "path": "frontend/src/components/workspace/settings/memory-settings-page.tsx",
+          "lines": "L551-L567",
+          "change": "两处渲染点改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-file-viewer.tsx",
+          "lines": "L243-L248",
+          "change": "改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/skill-detail-dialog.tsx",
+          "lines": "L523-L528",
+          "change": "改用 untrustedMarkdownPlugins"
+        },
+        {
+          "path": "frontend/next.config.js",
+          "lines": "L43-L66, L116-L128",
+          "change": "新增 CSP 与 headers()"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "npx vitest run tests/unit/core/streamdown/plugins.test.ts",
+          "result": "通过"
+        },
+        {
+          "kind": "manual",
+          "detail": "父批次浏览器实测：iframe srcdoc 可执行、script 不执行；本会话未复测",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "CSP 仍含 script-src 'unsafe-inline'（App Router 内联引导脚本且未配置 nonce）；frame-src 允许 blob:/data: 供 HTML 预览；未跑 next build 验证产物。"
+    },
+    {
+      "id": "E1b",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "聊天消息路径 srcdoc 仍可执行",
+      "problem": "聊天消息为了渲染内联 HTML 仍保留 rehype-raw + rehypeEscapeUnknownTags，但只转义未知标签，浏览器已知的 iframe 会保留，srcdoc 里的脚本在子上下文执行。",
+      "fix_summary": "新增 DENIED_HTML_TAGS 拒绝清单（iframe/object/embed/script/style/form/input/button/textarea/meta/link/base），在 SVG 内同样生效，命中即在 rehype 阶段降级为文本；新增 4 条单测。",
+      "files": [
+        {
+          "path": "frontend/src/core/rehype/index.ts",
+          "lines": "L139-L170",
+          "change": "新增 DENIED_HTML_TAGS 并接入 isKnownTag"
+        },
+        {
+          "path": "frontend/tests/unit/core/rehype/escape-unknown-tags.test.ts",
+          "lines": "L1-L106",
+          "change": "新增 4 条用例（危险标签降级、srcdoc 不存活、svg 内 script、常规标签保留）"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "npx vitest run tests/unit/core/rehype/escape-unknown-tags.test.ts",
+          "result": "通过"
+        }
+      ],
+      "residual": "拒绝清单只列 12 个标签，其它浏览器已知标签仍依赖 rehype-raw + React 属性过滤兜底，未逐标签穷举。"
+    },
+    {
+      "id": "E2",
+      "group": "frontend",
+      "verdict": "partial",
+      "status": "fixed",
+      "title": "缓存 mtime 回灌覆盖本地编辑",
+      "problem": "线程导入只用 dirty tab 与 modified_at 判断是否保留本地内容：保存后 tab 不再 dirty，本地编辑会被导入覆盖；同 mtime 原地改写还会命中旧缓存。",
+      "fix_summary": "草稿新增 editedPaths 标记（编辑/保存/新建/重命名/删除/重组同步维护），导入时与 dirty tab 合并成 preservePaths；缓存键增加 size；编辑器侧把重组后路径映射回导入空间。",
+      "files": [
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-local-draft.ts",
+          "lines": "L9-L20, L148-L175",
+          "change": "新增 editedPaths 与 markLocalFileEdited / getLocallyEditedPaths / clearLocalFileEdited"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-thread-import.ts",
+          "lines": "L155-L175",
+          "change": "artifact 缓存键加入 size"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/editor/skill-editor-workspace.tsx",
+          "lines": "L886-L960",
+          "change": "preservePaths 合并 dirty tab 与 editedPaths，并做路径空间映射"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-ai-create-workspace.tsx",
+          "lines": "L501-L530",
+          "change": "导入前合并 editedPaths 到 preservePaths"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "npx vitest run tests/unit/components/workspace/skills/skill-thread-import.test.ts tests/unit/core/skills/skill-local-draft.test.ts",
+          "result": "通过"
+        }
+      ],
+      "residual": "标记只覆盖编辑器与 AI 创建两条前端写入路径；服务器端合并或其它写入点仍可能覆盖本地。未做双端并发编辑 E2E。"
+    },
+    {
+      "id": "E3",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "导入无大小上限",
+      "problem": "线程导入把多 MB 文件整体拉进草稿，会同时撑爆 sessionStorage、React state 与编辑器，配额失败还会丢掉整份草稿。",
+      "fix_summary": "单文件超过 5MB 只保留前 256KB（按 UTF-8 字节截断，去掉半个码点），artifact 缓存按字节 8MB + 500 条双上限淘汰，截断路径通过 truncatedPaths 透出并 toast 提示。",
+      "files": [
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-thread-import.ts",
+          "lines": "L136-L230",
+          "change": "新增 MAX_IMPORT_TEXT_BYTES / MAX_IMPORT_TEXT_KEEP_BYTES、按字节缓存与淘汰"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-thread-import.ts",
+          "lines": "L459-L518",
+          "change": "resolveTextContent 返回截断标记并写缓存"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-thread-import.ts",
+          "lines": "L524-L650",
+          "change": "importThreadOutputsIntoDraft 返回 truncatedPaths"
+        },
+        {
+          "path": "frontend/src/components/workspace/skills/ai-create/skill-local-draft.ts",
+          "lines": "L112-L135",
+          "change": "配额失败不再删除当前草稿快照"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "npx vitest run tests/unit/components/workspace/skills/skill-thread-import.test.ts（含截断与同 mtime 重取用例）",
+          "result": "通过"
+        }
+      ],
+      "residual": "截断后文件内容不完整，只有 toast 提示；二进制文件走原路径未设上限。"
+    },
+    {
+      "id": "E4",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "skills 页硬编码中文",
+      "problem": "/workspace/skills 页所有文案（标题、筛选、空态、徽章、删除确认）写死中文，英文界面不生效。",
+      "fix_summary": "改为 t.skillsPage.*，在 zh-CN / en-US / types.ts 三处新增 skillsPage 段（含 actionsLabel / deleteConfirm 两个函数型 key）。",
+      "files": [
+        {
+          "path": "frontend/src/app/workspace/skills/page.tsx",
+          "lines": "L45-L80",
+          "change": "引入 useI18n，FILTERS 改为按 key 取文案"
+        },
+        {
+          "path": "frontend/src/core/i18n/locales/zh-CN.ts",
+          "lines": "L816-L848",
+          "change": "新增 skillsPage 段"
+        },
+        {
+          "path": "frontend/src/core/i18n/locales/en-US.ts",
+          "lines": "L859-L895",
+          "change": "新增 skillsPage 段"
+        },
+        {
+          "path": "frontend/src/core/i18n/locales/types.ts",
+          "lines": "L631-L662",
+          "change": "Translations 增加 skillsPage 类型"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "lint",
+          "detail": "仅跑 vitest 单测；未跑 tsc --noEmit / eslint / next build",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "i18n key 只做过静态审阅与单测，未做类型检查与页面级 E2E。"
+    },
+    {
+      "id": "E5",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "core/skills/api.ts 不校验 response.ok",
+      "problem": "loadSkills 直接 await response.json()，5xx 返回 {detail} 时 skills 为 undefined，调用方当作「所有技能消失」。",
+      "fix_summary": "先判 response.ok，非 2xx 用 readErrorMessage 抛错，再解析 json.skills。",
+      "files": [
+        {
+          "path": "frontend/src/core/skills/api.ts",
+          "lines": "L55-L68",
+          "change": "loadSkills 增加 response.ok 校验"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "lint",
+          "detail": "仅静态审阅；未跑 eslint / tsc",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "该文件其它接口原本就有 ok 校验，本次只修 loadSkills；无单测。"
+    },
+    {
+      "id": "E6",
+      "group": "frontend",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "capability_warnings 前端死分支",
+      "problem": "模型设置页仍按 saved.capability_warnings 决定是否保留弹窗并标黄提示，但后端已不再产生该字段，分支永远走不到。",
+      "fix_summary": "删除 formWarnings 状态、保存后的警告分支与弹窗内警告块；保存成功统一关闭弹窗（与 B8 的后端删字段配套）。",
+      "files": [
+        {
+          "path": "frontend/src/components/workspace/settings/model-settings-page.tsx",
+          "lines": "L132-L135, L186-L225, L610-L625",
+          "change": "删除 formWarnings 相关状态/分支/UI"
+        },
+        {
+          "path": "frontend/src/core/models/config-api.ts",
+          "lines": "L19-L25",
+          "change": "删除 capability_warnings 类型"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "unit",
+          "detail": "后端 pytest tests/test_user_models_service.py 通过；前端删除为类型级改动，未跑 tsc",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "未跑 tsc / next build，删除后是否存在未使用导入未做编译级确认。"
+    },
+    {
+      "id": "X1",
+      "group": "additional-batch",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "沙箱预装 OCR（非 review 项）",
+      "problem": "image-reading 技能依赖 rapidocr，但运行期 pip 安装要 10 分钟量级且沙箱常无外网；关键发现是此前环境里的 deer-flow-sandbox:enhanced 只是 base 镜像重打 tag，requirements-enhanced.txt 实际没进镜像，OCR 一直缺失。",
+      "fix_summary": "requirements-enhanced.txt 固定 rapidocr-onnxruntime==1.4.4；Dockerfile 增加 PIP_INDEX_URL 构建参数；ocr.py 增加预装探针与 rapidocr_source/install_allowed 输出，运行期安装改为显式开关（--allow-install 或 DEERFLOW_OCR_ALLOW_INSTALL=1，超时 900s），缺失时秒级失败并提示换 enhanced 镜像；SKILL.md 与 config.example.yaml 同步。",
+      "files": [
+        {
+          "path": "docker/sandbox/requirements-enhanced.txt",
+          "lines": "L30-L33",
+          "change": "新增 rapidocr-onnxruntime==1.4.4"
+        },
+        {
+          "path": "docker/sandbox/Dockerfile",
+          "lines": "L21-L33",
+          "change": "新增 ARG PIP_INDEX_URL 并透传给两次 pip install"
+        },
+        {
+          "path": "skills/public/image-reading/scripts/ocr.py",
+          "lines": "L37-L56",
+          "change": "新增 RAPIDOCR_PIN / INSTALL_ENV / _install_allowed / _rapidocr_hint"
+        },
+        {
+          "path": "skills/public/image-reading/scripts/ocr.py",
+          "lines": "L81-L100",
+          "change": "新增真实 import 探针 _probe_rapidocr"
+        },
+        {
+          "path": "skills/public/image-reading/scripts/ocr.py",
+          "lines": "L134-L148",
+          "change": "check 输出 rapidocr_source= 与 install_allowed="
+        },
+        {
+          "path": "skills/public/image-reading/SKILL.md",
+          "lines": "L72-L92",
+          "change": "改为预装优先、默认不联网、缺失时的处理分支"
+        },
+        {
+          "path": "config.example.yaml",
+          "lines": "L686-L693",
+          "change": "增加 deer-flow-sandbox:enhanced 本地构建示例"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "父批次在真实沙箱执行 ocr.py check，输出 rapidocr_source=preinstalled；镜像体积 +1.43GB、运行期安装约 10 分钟为父批次记录，本会话未重建镜像复测",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "镜像需用本批 Dockerfile 重建才生效；本会话未复测镜像体积与构建耗时；默认关闭运行期安装，缺失时依赖运维换镜像。"
+    },
+    {
+      "id": "X2",
+      "group": "additional-batch",
+      "verdict": "confirmed",
+      "status": "fixed",
+      "title": "配置与文档同步（非 review 项）",
+      "problem": "本批新增的 skills.base_allowed_tools、public_api 预算、沙箱配额与只读账号门禁语义需要落到配置样例与运维文档，否则部署侧无法感知。",
+      "fix_summary": "config.example.yaml 增加 base_allowed_tools 与 connector 策略注释；config.yaml 增加 base_allowed_tools、public_api、沙箱配额/磁盘阈值；CONNECTORS.md 同步守卫与门禁说明。",
+      "files": [
+        {
+          "path": "config.example.yaml",
+          "lines": "L913-L925",
+          "change": "新增 skills.base_allowed_tools"
+        },
+        {
+          "path": "config.example.yaml",
+          "lines": "L1191-L1206",
+          "change": "connector 策略注释（require_limit / require_read_only_account）"
+        },
+        {
+          "path": "config.yaml",
+          "lines": "L876",
+          "change": "新增 skills.base_allowed_tools"
+        },
+        {
+          "path": "config.yaml",
+          "lines": "L1015-L1024",
+          "change": "新增 public_api 附件预算"
+        },
+        {
+          "path": "config.yaml",
+          "lines": "L655-L710",
+          "change": "新增沙箱配额、内存/CPU 限制、磁盘阈值、tmpfs、浏览器开关说明"
+        }
+      ],
+      "verification": [
+        {
+          "kind": "manual",
+          "detail": "对照 diff 与工作区行号逐条核对，未做配置加载校验（config.yaml 版本落后提示为既有问题）",
+          "result": "未覆盖"
+        }
+      ],
+      "residual": "config.yaml 不进 git，部署侧需手工同步；运行时会提示 config 版本 10 落后于 12（既有问题，非本批引入）。"
+    }
+  ]
+}

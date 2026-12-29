@@ -28,7 +28,17 @@ const IMPORT_SOURCE_PREFIXES = ["outputs/", "workspace/"] as const;
 const REJECTED_MOUNT_PREFIXES = ["mnt/skills/", "mnt/acp-workspace/"] as const;
 
 /** Third-party/vendored trees that must never enter the skill editor draft. */
-const EXCLUDED_IMPORT_SEGMENTS = new Set(["_vendor", "node_modules", ".git"]);
+const EXCLUDED_IMPORT_SEGMENTS = new Set(["_vendor", "node_modules"]);
+
+/**
+ * Dot segments are excluded wholesale: `.git`, `.venv`, `.pytest_cache` and
+ * `.security-scan.json` are tooling/temporary state, never part of a skill.
+ * The skill listing API hides dot entries for the same reason, so importing
+ * them would build a draft full of paths the gateway refuses to write.
+ */
+function isDotSegment(segment: string) {
+  return segment.startsWith(".");
+}
 
 function isRejectedSandboxMountPath(path: string) {
   const normalized = path.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -43,7 +53,10 @@ export function isExcludedImportPath(path: string) {
     .replace(/\\/g, "/")
     .toLowerCase()
     .split("/")
-    .some((segment) => EXCLUDED_IMPORT_SEGMENTS.has(segment));
+    .some(
+      (segment) =>
+        EXCLUDED_IMPORT_SEGMENTS.has(segment) || isDotSegment(segment),
+    );
 }
 
 export function isImportableSandboxPath(sandboxPath: string) {

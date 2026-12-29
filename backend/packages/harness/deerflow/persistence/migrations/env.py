@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -32,9 +33,16 @@ if config.config_file_name is not None:
     # which has no timestamp. Startup migrations run inside the gateway, so
     # restore DeerFlow's timestamped formatter (levels stay as configured by
     # the ini) to keep every subsequent log line timestamped.
-    from deerflow.config.logging_config import apply_unified_formatter
+    #
+    # The formatter is applied only when the caller asks for it
+    # (``DEER_FLOW_UNIFIED_LOG_FORMATTER=1``): the migration environment
+    # stays free of application formatting, and the gateway — the only
+    # caller that needs the timestamped output — opts in around its own
+    # upgrade call.
+    if os.environ.get("DEER_FLOW_UNIFIED_LOG_FORMATTER") == "1":
+        from deerflow.config.logging_config import apply_unified_formatter
 
-    apply_unified_formatter()
+        apply_unified_formatter()
 
 target_metadata = Base.metadata
 

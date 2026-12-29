@@ -30,6 +30,25 @@ DEFAULT_EXTERNAL_SCOPES = [
 _KEY_RE = re.compile(r"^dfk_([0-9a-f]{32})_([A-Za-z0-9_-]{40,})$")
 
 
+def conversation_attribute_drops(metadata: dict[str, Any] | None) -> dict[str, int]:
+    """Count the conversation attributes that will not reach the model.
+
+    The conversation-level ``metadata`` is injected as conversation
+    attributes and bounded key by key (key count, serialized size, key name,
+    value type, nesting).  The counts are returned to the caller with the
+    create response so an over-supplied ``metadata`` is visible right away
+    instead of surfacing later as a missing field.
+    """
+    from deerflow.runtime.runs.worker import _bound_conversation_attributes_report
+
+    report = _bound_conversation_attributes_report(metadata or {})
+    return {
+        "over_ceiling": report.dropped_budget,
+        "unusable": report.dropped_invalid,
+        "inside_values": report.dropped_partial,
+    }
+
+
 class APIKeyService:
     def __init__(self, repository: APIKeyRepository, config: ExternalAPIConfig | None = None) -> None:
         self._repo = repository

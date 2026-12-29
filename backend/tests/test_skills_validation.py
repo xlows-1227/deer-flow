@@ -212,3 +212,22 @@ class TestValidateSkillFrontmatter:
         assert valid is True
         assert msg == "Skill is valid!"
         assert name == "demo-skill"
+
+    def test_accepts_crlf_line_endings(self, tmp_path):
+        """A skill authored on Windows must validate like one authored on Linux."""
+        skill_dir = _write_skill(
+            tmp_path,
+            "---\r\nname: my-skill\r\ndescription: A skill\r\n---\r\n\r\nBody\r\n",
+        )
+        valid, msg, name = _validate_skill_frontmatter(skill_dir)
+        assert valid is True
+        assert name == "my-skill"
+
+    def test_accepts_a_trailing_space_after_the_frontmatter_fence(self, tmp_path):
+        skill_dir = _write_skill(
+            tmp_path,
+            "--- \nname: my-skill\ndescription: A skill\n--- \n\nBody\n",
+        )
+        valid, msg, name = _validate_skill_frontmatter(skill_dir)
+        assert valid is True
+        assert name == "my-skill"

@@ -43,9 +43,10 @@ from app.gateway.external.attachments import (
     count_image_parts,
     prepare_message_content,
 )
-from app.gateway.external.service import ExternalConversationService
+from app.gateway.external.service import ExternalConversationService, conversation_attribute_drops
 from app.gateway.routers.thread_runs import RunCreateRequest
 from app.gateway.services import format_sse, start_run
+from deerflow.agents.middlewares.vision_capability_middleware import VISION_UNSUPPORTED_CODE
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import get_paths
 from deerflow.config.public_api_config import PublicApiConfig
@@ -116,7 +117,6 @@ class TextContentPart(BaseModel):
 class _ImageUrlNested(BaseModel):
     url: str = Field(
         min_length=1,
-        max_length=5_000,
         description=(
             "Either a publicly reachable HTTP(S) URL, or a RFC 2397 data URI such as "
             "``data:image/png;base64,<base64-bytes>``."
@@ -153,7 +153,29 @@ ContentPart = Annotated[
 ]
 
 _MAX_MESSAGE_PARTS = 32
-_MAX_MESSAGE_BYTES = 4_000_000  # 4 MB — covers images as data URIs or long text+image payloads
+# Fallback ceiling when the live budget cannot be resolved. It mirrors the
+# ``public_api.total_bytes`` default so a configuration problem cannot shrink
+# the schema bound below the budget the attachment validation applies.
+_MAX_MESSAGE_BYTES = 8_000_000
+
+
+def _configured_message_byte_cap() -> int:
+    """Per-message byte ceiling, aligned with the configured attachment budget.
+
+    ``public_api.total_bytes`` is authoritative: the request schema must never
+    reject a message that the attachment budget would accept (or the other way
+    round). The static constant is only the fallback used when the live
+    configuration cannot be resolved.
+    """
+    try:
+        from deerflow.config import get_app_config
+
+        budget = getattr(get_app_config(), "public_api", None)
+        total = int(getattr(budget, "total_bytes", 0))
+    except Exception:  # noqa: BLE001 - configuration problems must not break validation
+        logger.debug("Falling back to the static run message byte cap", exc_info=True)
+        return _MAX_MESSAGE_BYTES
+    return total if total > 0 else _MAX_MESSAGE_BYTES
 
 
 def _content_part_sizes(part: Any) -> int:
@@ -230,14 +252,16 @@ class AgentRunCreateRequest(_PublicModel):
         if isinstance(value, str):
             if not value.strip():
                 raise ValueError("message must not be blank")
-            if len(value.encode("utf-8")) > _MAX_MESSAGE_BYTES:
-                raise ValueError(f"message exceeds {_MAX_MESSAGE_BYTES} bytes")
+            byte_cap = _configured_message_byte_cap()
+            if len(value.encode("utf-8")) > byte_cap:
+                raise ValueError(f"message exceeds {byte_cap} bytes")
             return value
         if isinstance(value, list):
             if not value:
                 raise ValueError("message parts list must not be empty")
             if len(value) > _MAX_MESSAGE_PARTS:
                 raise ValueError(f"message has more than {_MAX_MESSAGE_PARTS} parts")
+            byte_cap = _configured_message_byte_cap()
             total_bytes = 0
             has_text = False
             for p in value:
@@ -246,8 +270,8 @@ class AgentRunCreateRequest(_PublicModel):
                         raise ValueError("message contains a blank text part")
                     has_text = True
                 total_bytes += _content_part_sizes(p)
-                if total_bytes > _MAX_MESSAGE_BYTES:
-                    raise ValueError(f"message exceeds {_MAX_MESSAGE_BYTES} bytes")
+                if total_bytes > byte_cap:
+                    raise ValueError(f"message exceeds {byte_cap} bytes")
             # If every part is image-only (no text) → keep to the same strict
             # behaviour the Web UI has always enforced at submission time:
             # pure-image inputs are rejected up-front so the caller doesn't
@@ -941,7 +965,7 @@ def _vision_unsupported_error(*, model_name: str, image_parts: int) -> HTTPExcep
     return HTTPException(
         status_code=422,
         detail={
-            "code": "vision_not_supported",
+            "code": VISION_UNSUPPORTED_CODE,
             "message": (
                 f"当前模型 '{model_name}' 不支持图片识别（supports_vision=false），"
                 f"本次请求包含 {image_parts} 张图片。请改用支持视觉的模型，或先把图片转成文字描述后再提问。"
@@ -968,22 +992,51 @@ def _model_unavailable_error(*, model_name: str) -> HTTPException:
     )
 
 
-def _ensure_model_supports_images(
+async def _resolve_published_model_config(
+    model_name: str,
+    *,
+    app_config: AppConfig | None,
+    owner_user_id: str | None,
+) -> Any:
+    """Resolve the model configuration the run will actually use.
+
+    Per-user models are merged into the *effective* configuration when the run
+    starts, so the pre-flight vision check has to look at the same merged
+    view. Looking only at the static configuration would report a published
+    Agent that runs on a user model as "model unavailable" and would decide
+    the vision capability from a different source than the runtime does.
+    """
+    get_model_config = getattr(app_config, "get_model_config", None)
+    if get_model_config is None:
+        return None
+    model_config = get_model_config(model_name)
+    if model_config is not None or not owner_user_id:
+        return model_config
+    from deerflow.config.effective_config import resolve_owner_model_config
+
+    return await resolve_owner_model_config(model_name, owner_user_id=owner_user_id)
+
+
+async def _ensure_model_supports_images(
     message_content: Any,
     *,
     model_name: str,
     app_config: AppConfig | None,
+    owner_user_id: str | None = None,
 ) -> None:
     """Reject image input for a non-vision model instead of silently dropping it."""
     image_parts = count_image_parts(message_content)
     if image_parts <= 0:
         return
-    get_model_config = getattr(app_config, "get_model_config", None)
-    if get_model_config is None:
+    if getattr(app_config, "get_model_config", None) is None:
         # No model registry on this config object (lightweight test doubles);
         # nothing to validate against.
         return
-    model_config = get_model_config(model_name)
+    model_config = await _resolve_published_model_config(
+        model_name,
+        app_config=app_config,
+        owner_user_id=owner_user_id,
+    )
     if model_config is None:
         # A deleted/disabled model is a lifecycle problem, not a capability
         # one: reporting ``vision_not_supported`` would send the caller chasing
@@ -1063,10 +1116,11 @@ async def _start_public_run(
         conversation_scope=conversation_id,
         idempotency_key=idempotency_key,
     )
-    _ensure_model_supports_images(
+    await _ensure_model_supports_images(
         message_content,
         model_name=context.model_name,
         app_config=app_config,
+        owner_user_id=scope.owner_user_id,
     )
     # Resolve all lifecycle/Release authority before claiming the key. A
     # missing, suspended, or invalid Agent must remain immediately retryable.
@@ -1226,7 +1280,17 @@ async def _public_sse_consumer(
                 yield ": heartbeat\n\n"
                 continue
             if entry is END_SENTINEL:
-                yield format_sse("end", None, event_id=entry.id or None)
+                # The payload is diagnostic only (devtools / client logs): the
+                # close decision was already made by the bridge tombstone.
+                yield format_sse(
+                    "end",
+                    {
+                        "run_id": record.run_id,
+                        "conversation_id": conversation_id,
+                        "status": record.status.value,
+                    },
+                    event_id=entry.id or None,
+                )
                 return
             if entry.event == "metadata":
                 data = {"run_id": record.run_id, "conversation_id": conversation_id}
@@ -1322,7 +1386,7 @@ async def create_agent_conversation(
             status_code=409,
             detail={"code": "external_conversation_exists", "conversation_id": exc.conversation_id},
         ) from exc
-    return serialize_agent_conversation(row)
+    return serialize_agent_conversation(row, attributes_dropped=conversation_attribute_drops(body.metadata))
 
 
 @router.get("/conversations/{conversation_id}")
@@ -1397,6 +1461,10 @@ async def upload_files_to_agent_conversation(
         return await perform_upload_for_thread(ctx=ctx, files=files)
     except HTTPException as exc:
         if exc.status_code != 413:
+            raise
+        if isinstance(exc.detail, dict) and exc.detail.get("code"):
+            # Structured upload rejections (e.g. ``image_too_large``) keep
+            # their own error code instead of the generic ceiling one.
             raise
         # Upload ceilings come from ``uploads.max_file_size`` / ``max_total_size``
         # and must be distinguishable from the run-level attachment budget.

@@ -418,6 +418,14 @@ class TokenUsageMiddleware(AgentMiddleware):
         return -1, 0
 
     def _request_input_tokens(self, request: ModelRequest) -> int:
+        """Estimate the input tokens the *next* model call will be billed for.
+
+        The estimate is what the provider will charge for the upcoming
+        request, not what this run has already spent: the provider re-sends
+        (and re-bills) the whole prefix on every call. When the previous call
+        of this turn reported its input tokens, that number is the most
+        accurate base; otherwise the whole prompt is estimated.
+        """
         messages: list[Any] = list(request.messages)
         # The provider-reported input tokens of the previous call already cover the
         # system prompt, tool schemas and the whole prefix. Only the assistant step
@@ -485,6 +493,11 @@ class TokenUsageMiddleware(AgentMiddleware):
             return request
         consumed = self._cumulative_tokens(list(request.messages))
         estimated_input = self._request_input_tokens(request)
+        # ``max_tokens_per_run`` bounds the tokens the run is *billed* for, so
+        # the budget that is left for the upcoming answer is the limit minus
+        # what this run already spent minus what the upcoming request will
+        # cost. The prefix is billed twice on purpose (once by the previous
+        # call, once again by the next one), not double counted by mistake.
         remaining = limit - consumed - estimated_input
         logger.info(
             "published token preflight: consumed=%s limit=%s estimated_input=%s remaining=%s",

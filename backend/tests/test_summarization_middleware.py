@@ -146,6 +146,29 @@ def test_dynamic_context_reminder_is_preserved_across_summarization() -> None:
         assert DynamicContextMiddleware().before_agent(followup_state, _runtime()) is None
 
 
+def test_summarization_input_is_stripped_of_display_tool_markers() -> None:
+    """压缩摘要的输入必须剥掉展示标记，否则模型会把标记回吐进摘要。"""
+    middleware = _middleware()
+    captured: list[str] = []
+    middleware.model.invoke = lambda messages, *args, **kwargs: captured.append(str(messages)) or SimpleNamespace(text="summary")
+
+    middleware.before_model(
+        {
+            "messages": [
+                HumanMessage(content="user-1 [工具调用: query_database]"),
+                AIMessage(content="assistant-1"),
+                HumanMessage(content="user-2"),
+                AIMessage(content="assistant-2"),
+            ]
+        },
+        _runtime(),
+    )
+
+    summarized = "\n".join(captured)
+    assert "user-1" in summarized
+    assert "[工具调用" not in summarized
+
+
 def test_before_summarization_hook_not_called_when_threshold_not_met() -> None:
     captured: list[SummarizationEvent] = []
     middleware = _middleware(before_summarization=[captured.append], trigger=("messages", 10))
@@ -659,3 +682,26 @@ def test_memory_flush_hook_passes_runtime_user_id(monkeypatch: pytest.MonkeyPatc
 
     queue.add_nowait.assert_called_once()
     assert queue.add_nowait.call_args.kwargs["user_id"] == "alice"
+
+
+def test_marker_only_assistant_message_never_reaches_the_summarizer() -> None:
+    """A turn that carries nothing but a marker was never an answer."""
+    middleware = _middleware()
+    captured: list[str] = []
+    middleware.model.invoke = lambda messages, *args, **kwargs: captured.append(str(messages)) or SimpleNamespace(text="summary")
+
+    middleware.before_model(
+        {
+            "messages": [
+                AIMessage(content="[工具调用: query_database]"),
+                HumanMessage(content="user-1"),
+                HumanMessage(content="user-2"),
+                AIMessage(content="assistant-2"),
+            ]
+        },
+        _runtime(),
+    )
+
+    summarized = "\n".join(captured)
+    assert "[工具调用" not in summarized
+    assert "user-1" in summarized

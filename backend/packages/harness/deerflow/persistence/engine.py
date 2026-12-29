@@ -110,7 +110,22 @@ async def _run_pending_alembic_revisions(engine: AsyncEngine, backend: str) -> N
         import asyncio
 
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, command.upgrade, cfg, "head")
+        # The migration environment replaces the root log handler with
+        # Alembic's (timestamp-less) formatter.  Ask it to restore
+        # DeerFlow's timestamped formatter for this run only, so the
+        # migration environment itself stays free of application
+        # formatting.
+        import os
+
+        previous_formatter_flag = os.environ.get("DEER_FLOW_UNIFIED_LOG_FORMATTER")
+        os.environ["DEER_FLOW_UNIFIED_LOG_FORMATTER"] = "1"
+        try:
+            await loop.run_in_executor(None, command.upgrade, cfg, "head")
+        finally:
+            if previous_formatter_flag is None:
+                os.environ.pop("DEER_FLOW_UNIFIED_LOG_FORMATTER", None)
+            else:
+                os.environ["DEER_FLOW_UNIFIED_LOG_FORMATTER"] = previous_formatter_flag
         logger.info("Auto-applied Alembic revisions on %s backend (url=%s)", backend, async_url)
     except Exception as exc:
         # Don't crash startup — the column may already be in place or the

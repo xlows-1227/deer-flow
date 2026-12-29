@@ -196,13 +196,16 @@ def get_enabled_skills_for_config(
     storage = get_or_new_skill_storage(app_config=app_config) if app_config is not None else get_or_new_skill_storage()
     skills = list(storage.load_skills(enabled_only=True))
     if parsed_grants:
-        known_names = {skill.name for skill in skills}
-        skills.extend(
-            skill
-            for skill in resolve_granted_skills(parsed_grants, app_config=app_config)
-            if skill.enabled and skill.name not in known_names
-        )
-        skills.sort(key=lambda skill: skill.name)
+        granted = [skill for skill in resolve_granted_skills(parsed_grants, app_config=app_config) if skill.enabled]
+        if granted:
+            # A shared copy replaces the same-name copy the caller already has
+            # (typically a built-in): the run must execute the copy the caller
+            # can actually reach, exactly like the skills list and the External
+            # API pick it.  Dropping the grant instead left the recipient with
+            # the built-in while the API listed the shared custom copy.
+            by_name = {skill.name: skill for skill in skills}
+            by_name.update({skill.name: skill for skill in granted})
+            skills = sorted(by_name.values(), key=lambda skill: skill.name)
     with _enabled_skills_lock:
         if len(_enabled_skills_by_config_cache) >= _ENABLED_SKILLS_BY_CONFIG_CACHE_MAX_SIZE:
             # Grant signatures + enable-state fingerprints make every distinct

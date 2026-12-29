@@ -127,7 +127,7 @@ def test_run_route_body_limit_follows_public_api_total_bytes(monkeypatch) -> Non
     """One reflect-able ceiling: public_api.total_bytes, not a second constant."""
     from app.gateway.external import audit
 
-    monkeypatch.setattr(audit, "_public_api_total_bytes", lambda: 4_000_000)
+    monkeypatch.setattr(audit, "_run_message_byte_cap", lambda: 4_000_000)
 
     run_limit = audit.request_body_limit("/api/v1/agents/pa_1/conversations/c_1/runs/wait")
     assert run_limit is not None and run_limit > 4_000_000
@@ -265,3 +265,23 @@ def test_failed_agent_auth_is_scoped_to_target_owner_without_response_leakage():
         serialized_response = response.text
         assert "owner-1" not in serialized_response
         assert "pa_2" not in serialized_response
+
+
+def test_run_route_body_limit_follows_the_configured_message_cap(monkeypatch) -> None:
+    """One reflect-able ceiling: the configured message cap, not a second constant."""
+    from app.gateway.external import audit
+
+    monkeypatch.setattr(audit, "_run_message_byte_cap", lambda: 4_000_000)
+
+    run_limit = audit.request_body_limit("/api/v1/agents/pa_1/conversations/c_1/runs/wait")
+    assert run_limit == 4_000_000 + audit._RUN_BODY_ENVELOPE_ALLOWANCE
+
+
+def test_run_route_body_limit_is_not_clamped_to_a_second_constant(monkeypatch) -> None:
+    """A configured budget of eight inline images must reach the body ceiling."""
+    from app.gateway.external import audit
+
+    monkeypatch.setattr(audit, "_run_message_byte_cap", lambda: 120_000_000)
+
+    run_limit = audit.request_body_limit("/api/v1/agents/pa_1/conversations/c_1/runs/wait")
+    assert run_limit == 120_000_000 + audit._RUN_BODY_ENVELOPE_ALLOWANCE

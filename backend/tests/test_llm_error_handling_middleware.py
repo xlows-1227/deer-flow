@@ -5,7 +5,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+    message_chunk_to_message,
+)
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.empty_assistant_guard import (
@@ -20,6 +27,7 @@ from deerflow.agents.middlewares.llm_error_handling_middleware import (
     LLM_QUOTA_ERROR_TEXT,
     LLMCallFailedError,
     LLMErrorHandlingMiddleware,
+    restore_streamed_tool_calls,
 )
 from deerflow.agents.middlewares.token_usage_middleware import (
     PublishedRunTokenLimitError,
@@ -1114,6 +1122,48 @@ def test_filter_request_messages_keeps_historical_file_path_without_failing() ->
     assert filtered.messages[2] is current
 
 
+def test_filter_request_messages_replaces_historical_file_path_for_non_anthropic() -> None:
+    """OpenAI-compatible endpoints answer 400 to a replayed ``file_path`` block."""
+    historical = HumanMessage(content=[{"type": "file_path", "path": "/mnt/user-data/uploads/pic.png"}])
+    ai = AIMessage(content="described")
+    current = HumanMessage(content=[{"type": "text", "text": "tell me more"}])
+    request = _RequestStub([historical, ai, current], model=_model_stub("openai-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    sent = filtered.messages[0].content
+    assert [part["type"] for part in sent] == ["text"]
+    assert "pic.png" in sent[0]["text"]
+    assert "/mnt/user-data/uploads/pic.png" in sent[0]["text"]
+    assert "view_image" in sent[0]["text"]
+    # checkpoint untouched, current turn untouched
+    assert historical.content == [{"type": "file_path", "path": "/mnt/user-data/uploads/pic.png"}]
+    assert filtered.messages[2] is current
+
+
+def test_filter_request_messages_keeps_non_image_file_path_for_non_anthropic() -> None:
+    historical = HumanMessage(content=[{"type": "file_path", "path": "/mnt/user-data/uploads/report.txt"}])
+    current = HumanMessage(content="next")
+    request = _RequestStub([historical, current], model=_model_stub("openai-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered is request
+
+
+def test_filter_request_messages_fails_when_current_turn_file_path_is_unrequestable() -> None:
+    """A current-turn image reference is never silently dropped on any protocol."""
+    unresolved = {"type": "file_path", "path": "/mnt/user-data/uploads/pic.png"}
+    historical = HumanMessage(content=[{"type": "file_path", "path": "/mnt/user-data/uploads/old.png"}])
+    current = HumanMessage(content=[{"type": "text", "text": "describe"}, unresolved])
+    request = _RequestStub([historical, AIMessage(content="ok"), current], model=_model_stub("openai-chat"))
+
+    with pytest.raises(LLMCallFailedError) as exc_info:
+        LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert exc_info.value.reason == "image_block_dropped"
+
+
 def test_filter_request_messages_drops_stream_events_for_non_anthropic_only() -> None:
     """Other providers keep their own blocks (e.g. image_url); only stream events go."""
     text = {"type": "text", "text": "hi"}
@@ -1160,4 +1210,313 @@ def test_worker_maps_forced_skill_rejection_to_actionable_message() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 流式 tool_use：partial_json 拼装 + 展示标记回灌
+# ---------------------------------------------------------------------------
 
+
+def test_streaming_partial_args_merge_into_tool_calls() -> None:
+    """分片到达的参数能拼成一个完整 tool_call（标准流式聚合路径）。"""
+    chunks = [
+        AIMessageChunk(
+            content=[],
+            tool_call_chunks=[
+                {"name": "query_database", "args": "", "id": "toolu_1", "index": 0, "type": "tool_call_chunk"}
+            ],
+        ),
+        AIMessageChunk(
+            content=[{"type": "input_json_delta", "index": 0, "partial_json": '{"sql": '}],
+            tool_call_chunks=[{"name": None, "args": '{"sql": ', "id": None, "index": 0, "type": "tool_call_chunk"}],
+        ),
+        AIMessageChunk(
+            content=[{"type": "input_json_delta", "index": 0, "partial_json": '"SELECT 1"}'}],
+            tool_call_chunks=[{"name": None, "args": '"SELECT 1"}', "id": None, "index": 0, "type": "tool_call_chunk"}],
+        ),
+    ]
+    accumulated = chunks[0]
+    for chunk in chunks[1:]:
+        accumulated = accumulated + chunk
+
+    message = message_chunk_to_message(accumulated)
+
+    assert message.tool_calls == [
+        {
+            "name": "query_database",
+            "args": {"sql": "SELECT 1"},
+            "id": "toolu_1",
+            "type": "tool_call",
+        }
+    ]
+
+
+def test_restore_streamed_tool_calls_from_merged_partial_json() -> None:
+    """聚合后的 tool_use 块保留 id/name/partial_json，但 tool_calls 为空时可重建。"""
+    message = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "reason", "signature": "sig", "index": 0},
+            {
+                "type": "tool_use",
+                "id": "toolu_abc",
+                "name": "query_database",
+                "input": {},
+                "index": 1,
+                "partial_json": '{"sql": "SELECT 1", "connector": "mysql"}',
+            },
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert restored.tool_calls == [
+        {
+            "name": "query_database",
+            "args": {"sql": "SELECT 1", "connector": "mysql"},
+            "id": "toolu_abc",
+            "type": "tool_call",
+        }
+    ]
+
+
+def test_restore_streamed_tool_calls_from_delta_blocks() -> None:
+    """参数以独立 input_json_delta 块存在时，按 index 拼接并解析。"""
+    message = AIMessage(
+        content=[
+            {"type": "tool_use", "id": "toolu_x", "name": "query_database", "input": {}, "index": 2},
+            {"type": "input_json_delta", "index": 2, "partial_json": '{"sql": '},
+            {"type": "input_json_delta", "index": 2, "partial_json": '"SELECT 2"}'},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert restored.tool_calls == [
+        {
+            "name": "query_database",
+            "args": {"sql": "SELECT 2"},
+            "id": "toolu_x",
+            "type": "tool_call",
+        }
+    ]
+
+
+def test_restore_streamed_tool_calls_does_not_duplicate_existing() -> None:
+    """已有同名同 id 的真实 tool_calls 时不得重复添加。"""
+    message = AIMessage(
+        content=[
+            {
+                "type": "tool_use",
+                "id": "toolu_keep",
+                "name": "query_database",
+                "input": {},
+                "index": 0,
+                "partial_json": '{"sql": "SELECT 1"}',
+            }
+        ],
+        tool_calls=[
+            {"name": "query_database", "args": {"sql": "SELECT 1"}, "id": "toolu_keep", "type": "tool_call"}
+        ],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert len(restored.tool_calls) == 1
+
+
+def test_restore_streamed_tool_calls_from_delta_blocks_and_marker_names() -> None:
+    """网关连 tool_use 起始块都没发：从标记文本取名字、从 delta 取参数。"""
+    message = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "r", "signature": "s", "index": 0},
+            {"type": "text", "text": "[工具调用: query_database]"},
+            {"type": "input_json_delta", "index": 1, "partial_json": '{"sql": "SELECT 1"}'},
+            {"type": "text", "text": "[工具调用: list_connectors]"},
+            {"type": "input_json_delta", "index": 2, "partial_json": "{}"},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert [c["name"] for c in restored.tool_calls] == ["query_database", "list_connectors"]
+    assert restored.tool_calls[0]["args"] == {"sql": "SELECT 1"}
+    assert restored.tool_calls[1]["args"] == {}
+
+
+def test_restore_streamed_tool_calls_pairs_names_by_position_not_by_index() -> None:
+    """网关乱序发事件时，名字必须跟着它在流中的位置走，而不是按 index 排序硬凑。"""
+    message = AIMessage(
+        content=[
+            {"type": "text", "text": "[工具调用: alpha]"},
+            {"type": "input_json_delta", "index": 2, "partial_json": '{"x": 2}'},
+            {"type": "text", "text": "[工具调用: beta]"},
+            {"type": "input_json_delta", "index": 1, "partial_json": '{"x": 1}'},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert [(c["name"], c["args"]) for c in restored.tool_calls] == [
+        ("alpha", {"x": 2}),
+        ("beta", {"x": 1}),
+    ]
+
+
+def test_restore_streamed_tool_calls_keeps_repeated_tool_names() -> None:
+    """同一个工具被调用两次时，两次都要重建出来。"""
+    message = AIMessage(
+        content=[
+            {"type": "text", "text": "[工具调用: query_database]"},
+            {"type": "input_json_delta", "index": 1, "partial_json": '{"sql": "SELECT 1"}'},
+            {"type": "text", "text": "[工具调用: query_database]"},
+            {"type": "input_json_delta", "index": 2, "partial_json": '{"sql": "SELECT 2"}'},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert [(c["name"], c["args"]) for c in restored.tool_calls] == [
+        ("query_database", {"sql": "SELECT 1"}),
+        ("query_database", {"sql": "SELECT 2"}),
+    ]
+
+
+def test_restore_streamed_tool_calls_skips_arguments_without_a_marker() -> None:
+    """没有对应标记的参数宁可丢弃，也不能安到别的工具上。"""
+    message = AIMessage(
+        content=[
+            {"type": "text", "text": "[工具调用: alpha]"},
+            {"type": "input_json_delta", "index": 1, "partial_json": '{"x": 1}'},
+            {"type": "input_json_delta", "index": 2, "partial_json": '{"x": 2}'},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert [(c["name"], c["args"]) for c in restored.tool_calls] == [("alpha", {"x": 1})]
+
+
+def test_restore_streamed_tool_calls_ignores_marker_without_args() -> None:
+    """只有标记文本、没有可解析参数时不臆造工具调用。"""
+    message = AIMessage(
+        content=[
+            {"type": "text", "text": "我来查一下"},
+            {"type": "text", "text": "[工具调用: query_database]"},
+        ],
+        tool_calls=[],
+    )
+
+    restored = restore_streamed_tool_calls(message)
+
+    assert restored.tool_calls == []
+
+
+def test_filter_request_messages_strips_display_tool_markers() -> None:
+    """请求副本里剥离 [工具调用: …] 标记，checkpoint 原文保持不变。"""
+    marker = "[工具调用: query_database]"
+    ai = AIMessage(content=f"我来查一下\n{marker}", tool_calls=[
+        {"name": "query_database", "args": {"sql": "SELECT 1"}, "id": "toolu_1", "type": "tool_call"}
+    ])
+    original = ai.content
+    request = _RequestStub([HumanMessage(content="go"), ai], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[1].content == "我来查一下"
+    assert ai.content == original  # checkpoint/原文未被修改
+
+
+def test_filter_request_messages_strips_markers_from_tool_and_human_messages() -> None:
+    """工具结果与人类消息里的标记同样会被剥离，否则会重新喂回模型。"""
+    tool_message = ToolMessage(content="rows: 1\n[工具调用: query_database]", tool_call_id="toolu_1")
+    human_message = HumanMessage(content="[工具调用: query_database] 请继续")
+    request = _RequestStub([human_message, tool_message], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[0].content == "请继续"
+    assert filtered.messages[1].content == "rows: 1"
+
+
+def test_filter_request_messages_keeps_a_tool_message_that_only_carries_a_marker() -> None:
+    """只有标记的工具消息保持原样：剥空后的空轮次比留着标记更糟。"""
+    tool_message = ToolMessage(content="[工具调用: query_database]", tool_call_id="toolu_1")
+    request = _RequestStub([HumanMessage(content="go"), tool_message], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[1].content == "[工具调用: query_database]"
+
+
+def test_filter_request_messages_strips_marker_text_blocks_from_list_content() -> None:
+    """列表内容里的纯标记文本块被移除，其它块（tool_use/thinking）保留。"""
+    thinking = {"type": "thinking", "thinking": "reason", "signature": "sig", "index": 0}
+    marker_block = {"type": "text", "text": "[工具调用: query_database]"}
+    tool_use = {"type": "tool_use", "id": "toolu_1", "name": "query_database", "input": {"sql": "SELECT 1"}, "index": 1}
+    ai = AIMessage(content=[thinking, marker_block, tool_use], tool_calls=[
+        {"name": "query_database", "args": {"sql": "SELECT 1"}, "id": "toolu_1", "type": "tool_call"}
+    ])
+    request = _RequestStub([HumanMessage(content="go"), ai], model=_model_stub("anthropic-chat"))
+
+    filtered = LLMErrorHandlingMiddleware._filter_request_messages(request)
+
+    assert filtered.messages[1].content == [thinking, tool_use]
+
+
+def test_ensure_response_has_payload_strips_imitated_markers_before_persist() -> None:
+    """模型模仿吐出的 [工具调用: …] 不允许随响应落盘（tool_calls 才是徽标来源）。"""
+    thinking = {"type": "thinking", "thinking": "plan", "signature": "", "index": 0}
+    marker_block = {"type": "text", "text": "[工具调用: ls]"}
+    delta = {"type": "input_json_delta", "partial_json": '{"path": "."}', "index": 1}
+    ai = AIMessage(
+        content=[thinking, marker_block, delta],
+        tool_calls=[
+            {"name": "ls", "args": {"path": "."}, "id": "toolu_1", "type": "tool_call"}
+        ],
+    )
+
+    response = LLMErrorHandlingMiddleware._ensure_response_has_payload(ai)
+
+    assert response.content == [thinking, delta]
+    assert response.tool_calls and response.tool_calls[0]["name"] == "ls"
+    assert ai.content == [thinking, marker_block, delta]  # 入参对象不被就地修改
+
+
+def test_ensure_response_has_payload_rejects_marker_only_text_without_tool_calls() -> None:
+    """A response that carries nothing but a marker is an empty turn."""
+    ai = AIMessage(content="[工具调用: query_database]")
+
+    with pytest.raises(EmptyAssistantMessageError):
+        LLMErrorHandlingMiddleware._ensure_response_has_payload(ai)
+
+
+def test_ensure_response_has_payload_strips_markers_from_a_text_response() -> None:
+    """Markers are a display artefact: they must not reach the stored history."""
+    ai = AIMessage(content="[工具调用: query_database]\n今天的数据如下")
+
+    response = LLMErrorHandlingMiddleware._ensure_response_has_payload(ai)
+
+    assert response.content == "今天的数据如下"
+    assert ai.content == "[工具调用: query_database]\n今天的数据如下"
+
+
+def test_restored_tool_call_ids_differ_between_messages() -> None:
+    """A reconstructed id must not repeat across the turns of a conversation."""
+    def _message(name: str) -> AIMessage:
+        return AIMessage(
+            content=[
+                {"type": "text", "text": f"[工具调用: {name}]"},
+                {"type": "input_json_delta", "partial_json": '{"path": "."}', "index": 0},
+            ]
+        )
+
+    first = restore_streamed_tool_calls(_message("alpha"))
+    second = restore_streamed_tool_calls(_message("beta"))
+
+    assert first.tool_calls and second.tool_calls
+    assert first.tool_calls[0]["id"] != second.tool_calls[0]["id"]
+    assert first.tool_calls[0]["id"].startswith("toolu_restored_")

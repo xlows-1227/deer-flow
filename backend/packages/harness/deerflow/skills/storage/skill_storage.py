@@ -5,12 +5,19 @@ from __future__ import annotations
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from deerflow.skills.types import SKILL_MD_FILE, Skill, SkillCategory  # noqa: F401
 
 logger = logging.getLogger(__name__)
+
+# ``load_skills`` also runs on the prompt-cache background thread, so one user
+# action can scan the same tree several times.  Duplicate-name collisions are
+# reported once per process instead of once per scan.  The map is keyed by
+# skill name and holds the last reported state, so it stays bounded by the
+# number of skill names and a changed tree is reported again.
+_REPORTED_DUPLICATE_SKILLS: dict[str, tuple[str, str, tuple[str, ...]]] = {}
 
 _SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -501,14 +508,39 @@ class SkillStorage(ABC):
     # Final template-method flows
     # ------------------------------------------------------------------
 
-    def load_skills(self, *, enabled_only: bool = False) -> list[Skill]:
-        """Discover all skills, merge enabled state, sort and optionally filter.
+    @staticmethod
+    def _skill_preference_key(skill: Skill) -> tuple[int, int, int, float]:
+        """Rank two skills that share a name; the lower key wins.
 
-        Origin: ``deerflow.skills.loader.load_skills``.
+        A custom skill outranks a public one with the same name.  A skill
+        directory that sits directly under ``public/`` or ``custom/`` is the
+        canonical location, so it outranks a copy that was left in a nested
+        folder.  Within the same depth, a directory whose name matches the
+        frontmatter ``name`` outranks a renamed copy.  The newest file wins
+        the remaining ties so the winner is stable across restarts.
+        """
+        relative = Path(skill.relative_path)
+        depth = len(relative.parts)
+        name_matches_dir = 0 if relative.name == skill.name else 1
+        category_rank = 0 if skill.category == SkillCategory.CUSTOM else 1
+        try:
+            mtime = skill.skill_file.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        return (category_rank, depth, name_matches_dir, -mtime)
+
+    def _parse_skill_candidates(self) -> dict[str, list[Skill]]:
+        """Parse every skill file on disk, grouped by skill name.
+
+        Several directories may declare the same skill name (a renamed copy, a
+        version snapshot left in the skill tree, an archive extracted twice).
+        The copies are kept side by side instead of being merged away, so a
+        caller that resolves visibility per owner can still fall back to the
+        built-in copy when the custom copy belongs to somebody else.
         """
         from deerflow.skills.parser import parse_skill_file
 
-        skills_by_name: dict[str, Skill] = {}
+        candidates: dict[str, list[Skill]] = {}
         for category, category_root, md_path in self._iter_skill_files():
             owner_id = self._resolve_skill_owner_hook(category, md_path.parent)
             skill = parse_skill_file(
@@ -517,13 +549,34 @@ class SkillStorage(ABC):
                 relative_path=md_path.parent.relative_to(category_root),
                 owner_user_id=owner_id,
             )
-            if skill:
-                skills_by_name[skill.name] = skill
+            if not skill:
+                logger.warning(
+                    "Skipping skill file with invalid frontmatter: %s",
+                    md_path,
+                )
+                continue
+            candidates.setdefault(skill.name, []).append(skill)
+        return candidates
 
-        skills = list(skills_by_name.values())
+    def load_skill_candidates(self) -> dict[str, list[Skill]]:
+        """Every discovered skill copy, grouped by skill name.
 
-        # Merge enabled state from extensions config (re-read every call so
-        # changes made by another process are picked up immediately).
+        Unlike :meth:`load_skills` no copy is dropped.  A custom skill that
+        shares its name with a built-in skill only replaces the built-in one
+        for the callers that can reach that custom copy, so the visibility
+        decision has to be made with both copies at hand.
+        """
+        candidates = self._parse_skill_candidates()
+        self._merge_enabled_state([skill for group in candidates.values() for skill in group])
+        return candidates
+
+    @staticmethod
+    def _merge_enabled_state(skills: list[Skill]) -> None:
+        """Merge the enable toggle from the extensions config into *skills*.
+
+        The config is re-read on every call so a change made by another
+        process is picked up immediately.
+        """
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
 
@@ -533,8 +586,115 @@ class SkillStorage(ABC):
         except Exception as e:
             logger.warning("Failed to load extensions config: %s", e)
 
+    @classmethod
+    def _report_duplicate_skill(cls, skill_name: str, group: list[Skill], winner: Skill) -> None:
+        """Log a same-name collision once per process state.
+
+        Two copies in the same category are a genuine duplicate (a stale
+        version snapshot, an archive extracted twice) and are reported as a
+        warning.  A custom copy that carries the name of a built-in skill is
+        the sanctioned way to customise a built-in, so it is reported as
+        information only — otherwise every scan would warn about a deliberate
+        override.
+        """
+        paths = [skill.skill_file for skill in group]
+        ignored = [path for path in paths if path != winner.skill_file]
+        report_key = (skill_name, str(winner.skill_file), tuple(str(path) for path in ignored))
+        if _REPORTED_DUPLICATE_SKILLS.get(skill_name) == report_key:
+            return
+        _REPORTED_DUPLICATE_SKILLS[skill_name] = report_key
+        if len({skill.category for skill in group}) > 1:
+            logger.info(
+                "Custom skill %r overrides the built-in skill of the same name; using %s and ignoring: %s",
+                skill_name,
+                winner.skill_file,
+                ", ".join(str(path) for path in ignored),
+            )
+            return
+        logger.warning(
+            "Duplicate skill name %r found in %d locations; using %s and ignoring: %s",
+            skill_name,
+            len(paths),
+            winner.skill_file,
+            ", ".join(str(path) for path in ignored),
+        )
+
+    def load_skills(self, *, enabled_only: bool = False) -> list[Skill]:
+        """Discover all skills, merge enabled state, sort and optionally filter.
+
+        Several directories may declare the same skill name (a renamed copy, a
+        version snapshot left in the skill tree, an archive extracted twice).
+        The winner is picked deterministically and every shadowed copy is
+        logged, so a stale duplicate can no longer silently replace the real
+        skill.
+        """
+        candidates = self._parse_skill_candidates()
+
+        skills_by_name: dict[str, Skill] = {}
+        for skill_name, group in candidates.items():
+            winner = min(group, key=self._skill_preference_key)
+            skills_by_name[skill_name] = winner
+            if len(group) > 1:
+                self._report_duplicate_skill(skill_name, group, winner)
+
+        for skill in skills_by_name.values():
+            directory_name = Path(skill.relative_path).name
+            if directory_name != skill.name:
+                # Renamed directories and renamed copies are common in existing
+                # trees (several built-in skills ship this way), so this is
+                # informational: only an actual name collision is a warning.
+                logger.info(
+                    "Skill %r is stored in directory %r; the frontmatter name is what "
+                    "addresses the skill on disk.",
+                    skill.name,
+                    directory_name,
+                )
+
+        skills = list(skills_by_name.values())
+
+        # Merge enabled state from extensions config (re-read every call so
+        # changes made by another process are picked up immediately).
+        self._merge_enabled_state(skills)
+
         if enabled_only:
             skills = [s for s in skills if s.enabled]
+
+        skills.sort(key=lambda s: s.name)
+        return skills
+
+    def load_skills_for_caller(
+        self,
+        *,
+        is_visible: Callable[[Skill], bool],
+        enabled_only: bool = False,
+    ) -> list[Skill]:
+        """Load the skills one caller may see, resolving same-name copies per copy.
+
+        A custom skill may carry the name of a built-in skill: that is the
+        supported way to customise a built-in.  Such a copy replaces the
+        built-in only for the callers that can reach it, so the winner of a
+        name group is picked among the copies that are visible to *this*
+        caller.  A caller that cannot reach the custom copy keeps seeing the
+        built-in one.
+
+        ``is_visible`` decides per copy; it must not widen access beyond what
+        the caller is allowed to see.
+        """
+        candidates = self._parse_skill_candidates()
+        all_skills = [skill for group in candidates.values() for skill in group]
+        self._merge_enabled_state(all_skills)
+
+        skills: list[Skill] = []
+        for skill_name, group in candidates.items():
+            visible = [skill for skill in group if is_visible(skill)]
+            if enabled_only:
+                visible = [skill for skill in visible if skill.enabled]
+            if not visible:
+                continue
+            winner = min(visible, key=self._skill_preference_key)
+            if len(visible) > 1:
+                self._report_duplicate_skill(skill_name, visible, winner)
+            skills.append(winner)
 
         skills.sort(key=lambda s: s.name)
         return skills
@@ -562,6 +722,25 @@ class SkillStorage(ABC):
         their existing filtering.
         """
         return True
+
+    def can_access_custom_skill_dir(self, skill_dir: Path) -> bool:
+        """Whether the current caller scope may reach ``skill_dir``.
+
+        Public counterpart of :meth:`_can_access_custom_skill_dir` for callers
+        that only hold a directory path — for example the tool that reports
+        leftover directories under ``skills/custom/``.  It must never be used
+        to widen what a caller may read; it only decides what may be *named*.
+        """
+        return self._can_access_custom_skill_dir(skill_dir)
+
+    def custom_skill_owner(self, skill_dir: Path) -> str | None:
+        """Owner metadata recorded for ``skill_dir``, or ``None`` when there is none.
+
+        It separates "a leftover that belongs to somebody else" (owner recorded,
+        not reachable) from "an unowned leftover" (no metadata, nothing to leak).
+        Backends without ownership metadata return ``None`` for everything.
+        """
+        return None
 
     def list_custom_skill_files(self, name: str, *, shared_read: bool = False) -> list[dict[str, str | int | None]]:
         """Return a flat list of files and directories under custom/<name>/.
@@ -609,16 +788,31 @@ class SkillStorage(ABC):
         {".skill", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"},
     )
 
-    def read_custom_skill_file(self, name: str, relative_path: str) -> str:
-        """Read a text file under custom/<name>/ by relative path."""
+    def read_custom_skill_file(self, name: str, relative_path: str, *, shared_read: bool = False) -> str:
+        """Read a text file under custom/<name>/ by relative path.
+
+        ``shared_read`` may only be set by a caller that has *already* proven a
+        read grant (share row, admin) for this skill; it never comes from a
+        request field.  It lifts the ownership gate, not the path validation.
+        """
         normalized_name = self.validate_skill_name(name)
-        self.ensure_custom_skill_is_editable(normalized_name)
+        skill_dir = self.get_custom_skill_dir(normalized_name)
+        if shared_read:
+            if not skill_dir.exists():
+                raise FileNotFoundError(f"Custom skill '{normalized_name}' not found.")
+        else:
+            self.ensure_custom_skill_is_editable(normalized_name)
         normalized_path = relative_path.replace("\\", "/").lstrip("/")
         if normalized_path == SKILL_MD_FILE:
+            if shared_read:
+                skill_md = skill_dir / SKILL_MD_FILE
+                if not skill_md.is_file():
+                    raise FileNotFoundError(f"File '{normalized_path}' not found for skill '{normalized_name}'.")
+                return skill_md.read_text(encoding="utf-8")
             return self.read_custom_skill(name)
         if Path(normalized_path).suffix.lower() in self._BINARY_READ_SUFFIXES:
             raise ValueError(f"Binary file '{normalized_path}' cannot be read as text.")
-        target = self.validate_relative_path(normalized_path, self.get_custom_skill_dir(normalized_name))
+        target = self.validate_relative_path(normalized_path, skill_dir)
         if not target.is_file():
             raise FileNotFoundError(f"File '{normalized_path}' not found for skill '{normalized_name}'.")
         return target.read_text(encoding="utf-8")

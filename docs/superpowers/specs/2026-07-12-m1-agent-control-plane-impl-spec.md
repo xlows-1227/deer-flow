@@ -432,7 +432,7 @@ M1 的 `current_release_id` 指针切换为 M2 的"草稿/发布分离"与"运�
 
 ## 15. 代码评审修复（2026-07-12）
 
-M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-control-plane-code-review.md](./2026-07-12-m1-agent-control-plane-code-review.md)）：
+M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-control-plane-code-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r1)）：
 
 ### Critical-1：ID/FK 列宽 PostgreSQL 兼容
 所有 ID/FK 列由 `String(32)` 扩为 `String(64)`。生成的 ID 形如 `pa_`/`rel_`/`skr_` + 32 位 hex（最长 36 字符），`String(32)` 在 PostgreSQL 下会插入失败。模型、两个 Alembic 迁移均已同步，并新增回归测试 `test_id_and_fk_columns_fit_generated_ids` 锁定列宽 ≥ 生成 ID 长度。
@@ -460,7 +460,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 16. 第二轮代码复审（2026-07-12）
 
-第二轮复审文档：[2026-07-12-m1-agent-control-plane-code-rereview.md](./2026-07-12-m1-agent-control-plane-code-rereview.md)
+第二轮复审文档：[2026-07-12-m1-agent-control-plane-code-rereview.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r2)
 
 复审结论：**Ready to merge：No**。当前仍有 2 个 Critical 与 5 个 Important 问题待修复，重点包括 PostgreSQL 迁移升级安全性、draft 乐观并发的数据库级原子性、发布事务边界、公开 Skill revision 去重、生产可用性校验、导入适配器与对话式工具镜像完整性。
 
@@ -500,7 +500,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 17. 第三轮代码复审（2026-07-12）
 
-第三轮复审文档：[2026-07-12-m1-agent-control-plane-code-third-review.md](./2026-07-12-m1-agent-control-plane-code-third-review.md)
+第三轮复审文档：[2026-07-12-m1-agent-control-plane-code-third-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r3)
 
 复审结论：**Ready to merge：No**。本轮确认数据库级 CAS、Release + pointer 原子提交、禁用 Skill 拒绝、导入 visibility 与部分工具镜像已得到实质修复；但仍有 2 个 Critical、5 个 Important 与 4 个 Minor 问题。
 
@@ -539,7 +539,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 18. 第四轮代码复审（2026-07-12）
 
-第四轮复审文档：[2026-07-12-m1-agent-control-plane-code-fourth-review.md](./2026-07-12-m1-agent-control-plane-code-fourth-review.md)
+第四轮复审文档：[2026-07-12-m1-agent-control-plane-code-fourth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r4)
 
 复审结论：**Ready to merge：No**。本轮确认短 Alembic revision、旧 public revision canonical 合并、nullability、owner-aware 模型、strict active 与精确 IntegrityError 重试均有实质修复；但仍有 1 个 Critical、3 个 Important 与 5 个 Minor 问题。
 
@@ -549,7 +549,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 19. 第四轮代码复审修复（2026-07-12）
 
-第四轮复审文档：[2026-07-12-m1-agent-control-plane-code-fourth-review.md](./2026-07-12-m1-agent-control-plane-code-fourth-review.md)
+第四轮复审文档：[2026-07-12-m1-agent-control-plane-code-fourth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r4)
 
 ### Critical-1：旧 revision 兼容升级
 删除已可能被 SQLite 应用的 `2026_07_12_widen_published_agent_ids` 导致迁移图断裂。已恢复该文件为 no-op stub（其工作由短 ID 子迁移完成），`2026_07_12_widen_agent_ids.down_revision` 指向它。图：`agent_releases → widen_published_agent_ids (no-op) → widen_agent_ids`。新增旧 stamp→新 head 升级回归测试。
@@ -572,7 +572,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 20. 第五轮代码复审（2026-07-12）
 
-第五轮复审文档：[2026-07-12-m1-agent-control-plane-code-fifth-review.md](./2026-07-12-m1-agent-control-plane-code-fifth-review.md)
+第五轮复审文档：[2026-07-12-m1-agent-control-plane-code-fifth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r5)
 
 复审结论：**Ready to merge：No**。本轮确认上一版 SQLite revision stamp 已能升级、普通 publish UOW 失败时不再留下孤儿 Skill revision、Connector 平台总开关/配置异常已 fail closed、混合 Skills 的有效子集可落库；但仍有 1 个 Critical、3 个 Important 与 5 个 Minor 问题。
 
@@ -582,7 +582,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 21. 第五轮代码复审修复（2026-07-12）
 
-第五轮复审文档：[2026-07-12-m1-agent-control-plane-code-fifth-review.md](./2026-07-12-m1-agent-control-plane-code-fifth-review.md)
+第五轮复审文档：[2026-07-12-m1-agent-control-plane-code-fifth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r5)
 
 ### Critical-1：PostgreSQL 主链长 ID stamp
 兼容 stub 的 `upgrade()` 现在先将 `alembic_version.version_num` 扩为 `VARCHAR(64)`（PostgreSQL `ALTER TYPE` / SQLite batch），使 36 字符 revision 可被 stamp。新 PG 库从 `agent_releases` 升级时：stub 扩列→stamp 长 ID→短 ID 子迁移做实际工作→stamp 短 ID。同步修正短 ID 迁移文件头 `Revises:` 指向长 ID stub。
@@ -602,7 +602,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 22. 第六轮代码复审（2026-07-13）
 
-第六轮复审文档：[2026-07-13-m1-agent-control-plane-code-sixth-review.md](./2026-07-13-m1-agent-control-plane-code-sixth-review.md)
+第六轮复审文档：[2026-07-13-m1-agent-control-plane-code-sixth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r6)
 
 复审结论：**Ready to merge：No**。本轮确认 PostgreSQL 长 revision stamp、Skill revision SAVEPOINT 并发去重、Connector registry 校验、`skills=[]`、全部无效 Skills 落库和空 description 清空语义已经修复；当前无 Critical，仍有 1 个 Important 与 6 个 Minor。
 
@@ -612,7 +612,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 23. 第六轮代码复审修复（2026-07-13）
 
-第六轮复审文档：[2026-07-13-m1-agent-control-plane-code-sixth-review.md](./2026-07-13-m1-agent-control-plane-code-sixth-review.md)
+第六轮复审文档：[2026-07-13-m1-agent-control-plane-code-sixth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r6)
 
 ### Important-1：unresolved Skills 反馈
 `filter_selectable_skills()` 改为返回 `(selectable, unresolved)` 元组。`setup_agent`/`update_agent` 在 ToolMessage 中附加 `Warning: skills not available and were excluded: ...` 并通过 `logger.warning` 结构化记录。调用方可知道哪些 Skill 未生效。
@@ -630,7 +630,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 24. 第七轮代码复审（2026-07-13）
 
-第七轮复审文档：[2026-07-13-m1-agent-control-plane-code-seventh-review.md](./2026-07-13-m1-agent-control-plane-code-seventh-review.md)
+第七轮复审文档：[2026-07-13-m1-agent-control-plane-code-seventh-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r7)
 
 复审结论：**Ready to merge：No**。本轮确认普通 unresolved Skills 已能在 ToolMessage 中列出、Import 测试函数边界已修复、Skill revision SAVEPOINT 的生产去重逻辑可通过强制双 SELECT-miss 竞争；当前无 Critical，仍有 2 个 Important 与 6 个 Minor。
 
@@ -640,7 +640,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 25. 第七轮代码复审修复（2026-07-13）
 
-第七轮复审文档：[2026-07-13-m1-agent-control-plane-code-seventh-review.md](./2026-07-13-m1-agent-control-plane-code-seventh-review.md)
+第七轮复审文档：[2026-07-13-m1-agent-control-plane-code-seventh-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r7)
 
 ### Important-1：SQLite 失败 publish 不再留下孤儿 Skill revision
 `_get_or_create_in_session` 不再使用 SAVEPOINT。改用方言级 `INSERT ... ON CONFLICT DO NOTHING`（PostgreSQL）或 SQLite 等效语句，直接在共享事务内执行，从不抛出 IntegrityError，从不创建可能泄漏过外层回滚的嵌套事务。失败 publish 后 revision 数严格为 0。新增不同内容连续失败的回归测试。
@@ -652,7 +652,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 26. 第八轮代码复审（2026-07-13）
 
-第八轮复审文档：[2026-07-13-m1-agent-control-plane-code-eighth-review.md](./2026-07-13-m1-agent-control-plane-code-eighth-review.md)
+第八轮复审文档：[2026-07-13-m1-agent-control-plane-code-eighth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r8)
 
 复审结论：**Ready to merge：No**。本轮通过两个不同 Skill 内容的失败发布专项验证，确认 ON CONFLICT 实现已关闭 SQLite 孤儿 revision 问题；强制双 SELECT-miss 并发也只产生一条 canonical revision。当前无 Critical，仍有 1 个 Important 与 8 个 Minor。
 
@@ -662,7 +662,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 27. 第八轮代码复审修复（2026-07-13）
 
-第八轮复审文档：[2026-07-13-m1-agent-control-plane-code-eighth-review.md](./2026-07-13-m1-agent-control-plane-code-eighth-review.md)
+第八轮复审文档：[2026-07-13-m1-agent-control-plane-code-eighth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r8)
 
 ### Important-1：同 loop 镜像 + 如实 ToolMessage
 移除 `_run_mirror_sync`（跨线程新事件循环共享 AsyncEngine 违反 SQLAlchemy 单 loop 约束）。setup/update 恢复在主 loop 上 `loop.create_task` 调度镜像。ToolMessage 不再声称 DB 镜像成功——它报告文件系统写入（同步已完成）和同步确定的 Skill 可用性（unresolved 作为警告列出）。镜像失败全部记录日志。
@@ -677,7 +677,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 28. 第九轮代码复审（2026-07-13）
 
-第九轮复审文档：[2026-07-13-m1-agent-control-plane-code-ninth-review.md](./2026-07-13-m1-agent-control-plane-code-ninth-review.md)
+第九轮复审文档：[2026-07-13-m1-agent-control-plane-code-ninth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r9)
 
 复审结论：**Ready to merge：No**。本轮确认不同内容失败 publish 测试已补 `await` 并注册第二个 Skill，ON CONFLICT UOW 与 CLAUDE 基础事实保持修复；当前无 Critical，仍有 2 个 Important 与 7 个 Minor。
 
@@ -687,7 +687,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 29. 第九轮代码复审修复（2026-07-13）
 
-第九轮复审文档：[2026-07-13-m1-agent-control-plane-code-ninth-review.md](./2026-07-13-m1-agent-control-plane-code-ninth-review.md)
+第九轮复审文档：[2026-07-13-m1-agent-control-plane-code-ninth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r9)
 
 ### Important-1：async tool 直接 await DraftService
 `setup_agent` 和 `update_agent` 改为 `async def`（原生 async LangChain tool）。LangChain `_arun()` 直接在 Gateway 事件循环上调用 coroutine（不经 executor），因此 `DraftService` 的 `await` 在拥有全局 `AsyncEngine` 的同一 loop 上执行——无跨 loop 共享。
@@ -699,7 +699,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 30. 第十轮代码复审（2026-07-13）
 
-第十轮复审文档：[2026-07-13-m1-agent-control-plane-code-tenth-review.md](./2026-07-13-m1-agent-control-plane-code-tenth-review.md)
+第十轮复审文档：[2026-07-13-m1-agent-control-plane-code-tenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r10)
 
 复审结论：**Ready to merge：No**。本轮确认 setup/update 已改为原生 async LangChain tool，Gateway 异步路径不再经 executor/new loop 使用全局 AsyncEngine；持久化已配置时，DB 失败也会返回错误。当前无 Critical，仍有 2 个 Important 与 8 个 Minor。
 
@@ -709,7 +709,7 @@ M1 通过代码评审后，以下问题已修复（详见 [2026-07-12-m1-agent-c
 
 ## 31. 第十轮代码复审修复（2026-07-13）
 
-第十轮复审文档：[2026-07-13-m1-agent-control-plane-code-tenth-review.md](./2026-07-13-m1-agent-control-plane-code-tenth-review.md)
+第十轮复审文档：[2026-07-13-m1-agent-control-plane-code-tenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r10)
 
 ### Important-1：DB-first 写入顺序，无部分状态
 setup_agent 和 update_agent 改为 **先 DB 写入（DraftService，权威事实来源），再写兼容文件系统**。DB 失败（且持久化已配置）时文件系统完全不被触碰——不产生 DB-only 身份、仅文件系统 Agent 或分叉状态。当持久化不可用（CLI）时，文件系统是事实来源，文件系统错误向上传播为工具失败。setup 的多次 DraftService 调用合并为 create/metadata + 单次 update_draft_bundle（soul + skills 一次提交）。
@@ -724,7 +724,7 @@ setup_agent 和 update_agent 改为 **先 DB 写入（DraftService，权威事�
 
 ## 32. 第十一轮代码复审（2026-07-13）
 
-第十一轮复审文档：[2026-07-13-m1-agent-control-plane-code-eleventh-review.md](./2026-07-13-m1-agent-control-plane-code-eleventh-review.md)
+第十一轮复审文档：[2026-07-13-m1-agent-control-plane-code-eleventh-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r11)
 
 复审结论：**Ready to merge：No**。本轮确认两条 setup 未 await 测试已真实执行、async Gateway 路径保持同 loop、同步 `.func` 已存在，setup 的 SOUL 与 Skills 也已合并为单次 draft bundle；当前无 Critical，仍有 2 个 Important 与 8 个 Minor。
 
@@ -734,7 +734,7 @@ setup_agent 和 update_agent 改为 **先 DB 写入（DraftService，权威事�
 
 ## 33. 第十一轮代码复审修复（2026-07-13）
 
-第十一轮复审文档：[2026-07-13-m1-agent-control-plane-code-eleventh-review.md](./2026-07-13-m1-agent-control-plane-code-eleventh-review.md)
+第十一轮复审文档：[2026-07-13-m1-agent-control-plane-code-eleventh-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r11)
 
 ### Important-1：单事务 authoring UOW 与可恢复兼容文件事务
 
@@ -754,7 +754,7 @@ setup_agent 和 update_agent 改为 **先 DB 写入（DraftService，权威事�
 
 ## 34. 第十二轮代码复审（2026-07-13）
 
-第十二轮复审文档：[2026-07-13-m1-agent-control-plane-code-twelfth-review.md](./2026-07-13-m1-agent-control-plane-code-twelfth-review.md)
+第十二轮复审文档：[2026-07-13-m1-agent-control-plane-code-twelfth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r12)
 
 复审结论：**Ready to merge：No**。本轮确认单 SQL commit、普通文件/DB 异常补偿、live persistence 同步入口隔离、Skill barrier、生产 Import、bundle CAS、SQLite schema 与 PostgreSQL CI migration gate 均有实质修复；当前无 Critical，仍有 2 个 Important 与 4 个 Minor。
 
@@ -764,7 +764,7 @@ setup_agent 和 update_agent 改为 **先 DB 写入（DraftService，权威事�
 
 ## 35. 第十二轮代码复审修复（2026-07-13）
 
-第十二轮复审文档：[2026-07-13-m1-agent-control-plane-code-twelfth-review.md](./2026-07-13-m1-agent-control-plane-code-twelfth-review.md)
+第十二轮复审文档：[2026-07-13-m1-agent-control-plane-code-twelfth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r12)
 
 ### Important-1：持久化模式取消文件/数据库双写
 
@@ -788,7 +788,7 @@ duplicate setup 在锁定 owner + slug identity 后继续用 `SELECT ... FOR UPD
 
 ## 36. 第十三轮代码复审（2026-07-13）
 
-第十三轮复审文档：[2026-07-13-m1-agent-control-plane-code-thirteenth-review.md](./2026-07-13-m1-agent-control-plane-code-thirteenth-review.md)
+第十三轮复审文档：[2026-07-13-m1-agent-control-plane-code-thirteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r13)
 
 复审结论：**Ready to merge：No**。第十二轮提出的文件/数据库双写、duplicate setup lost update、Ruff 格式、失效故障测试、串行 partial CAS 与 Connector grants 返回值问题均已关闭；当前无 Critical，仍有 4 个 Important 与 3 个 Minor。
 
@@ -800,7 +800,7 @@ duplicate setup 在锁定 owner + slug identity 后继续用 `SELECT ... FOR UPD
 
 ## 37. 第十三轮代码复审修复（2026-07-13）
 
-第十三轮复审文档：[2026-07-13-m1-agent-control-plane-code-thirteenth-review.md](./2026-07-13-m1-agent-control-plane-code-thirteenth-review.md)
+第十三轮复审文档：[2026-07-13-m1-agent-control-plane-code-thirteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r13)
 
 ### Important-1：数据库 miss 的 owner 旧文件只读回退
 
@@ -828,7 +828,7 @@ Hydration 统一调用 `compose_agent_instructions(agent_markdown, soul_markdown
 
 ## 38. 第十四轮代码复审（2026-07-14）
 
-第十四轮复审文档：[2026-07-14-m1-agent-control-plane-code-fourteenth-review.md](./2026-07-14-m1-agent-control-plane-code-fourteenth-review.md)
+第十四轮复审文档：[2026-07-14-m1-agent-control-plane-code-fourteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r14)
 
 复审结论：**Ready to merge：No**。第十三轮的 4 个 Important 与 3 个 Minor 均已关闭；当前无 Critical，新发现 2 个 Important 与 2 个 Minor。
 
@@ -840,7 +840,7 @@ Hydration 统一调用 `compose_agent_instructions(agent_markdown, soul_markdown
 
 ## 39. 第十四轮代码复审修复（2026-07-14）
 
-第十四轮复审文档：[2026-07-14-m1-agent-control-plane-code-fourteenth-review.md](./2026-07-14-m1-agent-control-plane-code-fourteenth-review.md)
+第十四轮复审文档：[2026-07-14-m1-agent-control-plane-code-fourteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r14)
 
 ### Important-1：发布草稿快照与 revision 一致性边界
 
@@ -865,7 +865,7 @@ Hydration 统一调用 `compose_agent_instructions(agent_markdown, soul_markdown
 
 ## 40. 第十五轮代码复审（2026-07-14）
 
-第十五轮复审文档：[2026-07-14-m1-agent-control-plane-code-fifteenth-review.md](./2026-07-14-m1-agent-control-plane-code-fifteenth-review.md)
+第十五轮复审文档：[2026-07-14-m1-agent-control-plane-code-fifteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r15)
 
 复审结论：**Ready to merge：No**。第十四轮的单 SQL 草稿发布快照、最终 revision 重检、Alembic logger 与 slug 契约已实质关闭；Skill 快照已做到解析后不再重读和缺失 fail closed，但 `load_skills()` 解析出的 caps 与随后捕获的文件 bytes 仍可来自不同内容版本。当前无 Critical，仍有 3 个 Important 与 2 个 Minor。
 
@@ -891,7 +891,7 @@ Hydration 统一调用 `compose_agent_instructions(agent_markdown, soul_markdown
 
 ## 41. 第十六轮代码复审（2026-07-14）
 
-第十六轮复审文档：[2026-07-14-m1-agent-control-plane-code-sixteenth-review.md](./2026-07-14-m1-agent-control-plane-code-sixteenth-review.md)
+第十六轮复审文档：[2026-07-14-m1-agent-control-plane-code-sixteenth-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r16)
 
 复审结论：**Ready to merge：Yes（需以 PostgreSQL CI 门禁通过为准）**。第十五轮的 3 个 Important 与 2 个 Minor 均已实质关闭；Spec 轴未发现缺失需求、scope creep 或明确行为回归。本轮新增 0 个 Critical、0 个 Important、3 组非阻塞 Minor。
 

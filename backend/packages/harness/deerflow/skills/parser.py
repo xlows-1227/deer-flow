@@ -33,13 +33,19 @@ def check_connector_requirement_text(field: str, value: str, skill_file: Path | 
         raise ValueError(f"requires.connectors {field} in {skill_file} is too long ({len(value)} characters). Maximum is {limit} characters.")
 
 
+# The leading YAML frontmatter block of a SKILL.md file.  The pattern accepts
+# CRLF line endings and a trailing space after the ``---`` fences, so a file
+# written on Windows parses the same way as one written on Linux.
+SKILL_FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", re.DOTALL)
+
+
 def parse_skill_frontmatter(content: str, skill_file: Path) -> dict[str, Any]:
     """Parse the leading YAML frontmatter mapping from SKILL.md content.
 
     Raises ValueError when the leading block is missing, contains invalid YAML,
     or does not decode to a mapping.
     """
-    front_matter_match = re.match(r"^---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n|$)", content, re.DOTALL)
+    front_matter_match = SKILL_FRONTMATTER_RE.match(content)
     if front_matter_match is None:
         raise ValueError(f"missing YAML frontmatter in {skill_file}")
 

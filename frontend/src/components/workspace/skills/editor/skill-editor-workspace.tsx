@@ -40,6 +40,7 @@ import {
   addLocalFile,
   buildRenamedChildPath,
   buildTreeFromLocalDraft,
+  collectServerSubSkillDirs,
   convertWorkspaceDraftToServerDraft,
   countDirectoryEntries,
   createEmptyLocalDraft,
@@ -47,6 +48,7 @@ import {
   findWorkspaceSkillMdPath,
   getCurrentDirectory,
   getLocallyEditedPaths,
+  hasSameDraftContent,
   markLocalFileEdited,
   readLocalFileContent,
   remapPathUnderPrefix,
@@ -66,7 +68,11 @@ import {
   loadCustomSkillVersionSnapshot,
   mergeCustomSkillSnapshotIntoDraft,
 } from "@/components/workspace/skills/ai-create/skill-server-import";
-import { importThreadOutputsIntoDraft } from "@/components/workspace/skills/ai-create/skill-thread-import";
+import {
+  createImportScheduler,
+  importThreadOutputsIntoDraft,
+  type ImportSchedulerOptions,
+} from "@/components/workspace/skills/ai-create/skill-thread-import";
 import {
   extractSkillManageServerPath,
   getDefaultExpandedPaths,
@@ -96,6 +102,7 @@ import { cn } from "@/lib/utils";
 import {
   applySkillDraftChangeToBaseline,
   buildSkillDraftChanges,
+  planSkillChangeWrites,
   type SkillDraftChange,
 } from "./skill-editor-utils";
 
@@ -179,6 +186,9 @@ function remapPathToSkillFolder(
   return normalized;
 }
 
+/**
+ * Normalize a draft so it lives under a named skill folder.
+ */
 function normalizeSkillEditorDraft(
   draft: SkillLocalDraft,
   fallbackSkillName: string,
@@ -561,6 +571,20 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
     () => new Set(["skills", `skills/${pathSkillName}`]),
     [pathSkillName],
   );
+  // Sub-skills that already exist on the server. The gateway only writes
+  // inside a registered sub-skill, so the editor needs the same list to tell
+  // a legal sub-skill path from an illegal top-level folder.
+  const subSkillDirs = useMemo(
+    () =>
+      baselineDraft
+        ? collectServerSubSkillDirs(baselineDraft, pathSkillName)
+        : [],
+    [baselineDraft, pathSkillName],
+  );
+  const serverPathOptions = useMemo(
+    () => ({ subSkillDirs }),
+    [subSkillDirs],
+  );
   const showEditorPanel = openTabs.length > 0;
   const [settings] = useThreadSettings(threadId);
   const skillContext = useMemo(
@@ -852,7 +876,9 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
             organizedDraft.skillName ?? skillName,
           ),
         );
-        setDraft(organizedDraft);
+        if (!hasSameDraftContent(draftRef.current, organizedDraft)) {
+          setDraft(organizedDraft);
+        }
         applyImportedPathsToTree(
           organizedPaths,
           setExpandedPaths,
@@ -879,7 +905,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
 
   importServerSkillFilesRef.current = importServerSkillFiles;
 
-  const runThreadFileImport = useCallback(
+  const runThreadFileImportInner = useCallback(
     async (options: { replaceExisting?: boolean } = {}) => {
       const currentThread = threadRef.current;
       if (isNewThreadRef.current || isLoadingRef.current || !currentThread) {
@@ -965,6 +991,25 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
       }
     },
     [highlightPaths, skillName, threadId],
+  );
+
+  // Coalesce overlapping triggers. Every new message batch used to start its
+  // own full-thread scan (re-fetch the sandbox listing, re-queue every
+  // artifact) and those scans piled up behind the artifact request gate.
+  // At most one extra pass is queued now, so a burst cannot fan out.
+  const threadImportPassRef = useRef(runThreadFileImportInner);
+  threadImportPassRef.current = runThreadFileImportInner;
+  const threadImportSchedulerRef = useRef<
+    ((options?: ImportSchedulerOptions) => Promise<string[]>) | null
+  >(null);
+  threadImportSchedulerRef.current ??= createImportScheduler((options) =>
+    threadImportPassRef.current(options),
+  );
+  const scheduledThreadFileImport = threadImportSchedulerRef.current;
+
+  const runThreadFileImport = useCallback(
+    (options?: ImportSchedulerOptions) => scheduledThreadFileImport(options),
+    [scheduledThreadFileImport],
   );
 
   runThreadFileImportRef.current = runThreadFileImport;
@@ -1192,11 +1237,31 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
       return;
     }
 
+    // Validate every write before touching the server. The gateway answers the
+    // first out-of-layout path with a 400, so a single stray file (probe or
+    // validation script left in the skill root) used to abort the loop after
+    // some files were already written and made every retry fail on it again.
+    const writePlan = planSkillChangeWrites(
+      targetChanges,
+      pathSkillName,
+      serverPathOptions,
+    );
+    if (writePlan.skippedServerPaths.length > 0) {
+      toast.warning(
+        `以下文件不属于技能目录规范，已跳过写入：${writePlan.skippedServerPaths.join("、")}。技能目录只支持 SKILL.md、README.md / AGENTS.md 以及 scripts/、references/、templates/、assets/、skills/ 子目录。`,
+      );
+      if (targetChange) return;
+    }
+    const skippedChangePaths = new Set(
+      writePlan.skipped.map((change) => change.path),
+    );
+
     setIsApplying(true);
     try {
       const serverDraft = convertWorkspaceDraftToServerDraft(
         effectiveDraft,
         pathSkillName,
+        serverPathOptions,
       );
       const skillMdWorkspacePath = findWorkspaceSkillMdPath(effectiveDraft);
       const skillMdChange = targetChanges.find(
@@ -1220,7 +1285,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
         }
       }
 
-      for (const change of targetChanges) {
+      for (const change of writePlan.writable) {
         const serverPath = workspacePathToServerPath(
           change.path,
           pathSkillName,
@@ -1234,7 +1299,26 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
         }
       }
 
-      const appliedDraft = effectiveDraft;
+      // A skipped write never reached the server, so the baseline keeps the
+      // server content for that path: the file stays a pending change instead
+      // of looking applied, and a file that only exists in the draft stays
+      // out of the baseline.
+      const appliedDraft: SkillLocalDraft = {
+        ...effectiveDraft,
+        files: Object.fromEntries(
+          Object.entries(effectiveDraft.files)
+            .filter(
+              ([path]) =>
+                !skippedChangePaths.has(path) || path in baselineDraft.files,
+            )
+            .map(([path, content]) => [
+              path,
+              skippedChangePaths.has(path)
+                ? (baselineDraft.files[path] ?? content)
+                : content,
+            ]),
+        ),
+      };
       setBaselineDraft((current) => {
         if (!current) return current;
         if (!targetChange) return appliedDraft;
@@ -1244,7 +1328,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
           targetChange,
         );
       });
-      setDraft(appliedDraft);
+      setDraft(effectiveDraft);
       setOpenTabs((current) =>
         current.map((tab) => ({ ...tab, dirty: false })),
       );
@@ -1259,7 +1343,7 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
           action: "edit",
           message: targetChange
             ? `applied ${targetChange.path}`
-            : `applied ${targetChanges.length} file(s)`,
+            : `applied ${writePlan.writable.length} file(s)`,
         });
         if (versionsOpen) void refetchVersions();
       } catch (error) {
@@ -1278,7 +1362,11 @@ export function SkillEditorWorkspace({ skillName }: { skillName: string }) {
         toast.success(`已应用 ${targetChange.path}`);
       } else {
         setReviewOpen(false);
-        toast.success("修改已应用");
+        toast.success(
+          skippedChangePaths.size > 0
+            ? "其余修改已应用，被跳过的文件仍留在审查列表里"
+            : "修改已应用",
+        );
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "应用修改失败");

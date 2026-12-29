@@ -501,6 +501,10 @@ export const enUS: Translations = {
       grantsHighRiskConfirmDescription: (capability, connector) =>
         `“${capability}” on ${connector} can reach system catalogs, export results, or run generic actions.`,
       grantsHighRiskConfirmAction: "Grant anyway",
+      grantsHighRiskRevokeTitle: "Revoke high-risk capabilities?",
+      grantsHighRiskRevokeDescription: (count, connector) =>
+        `This change removes ${count} granted high-risk capabilit${count === 1 ? "y" : "ies"} from ${connector}.`,
+      grantsHighRiskRevokeAction: "Revoke anyway",
       grantsMatrixPermissionColumn: "Permission",
       grantsMatrixSelectAll: (connector) =>
         `Select every capability of ${connector}`,
@@ -917,6 +921,8 @@ export const enUS: Translations = {
     toolCallOmitted: (count: number) =>
       `${count} tool call${count === 1 ? "" : "s"} executed`,
     toolCallOmittedDetail: "The following is a summary of internal tool calls",
+    emptyReplyHint:
+      "No displayable reply was generated (the model may have tried to call a tool without succeeding). Try again or rephrase the question.",
     expandToolCalls: "Show details",
     collapseToolCalls: "Collapse",
   },
@@ -1087,6 +1093,7 @@ export const enUS: Translations = {
       empty: "No custom models yet. Add one to use it in chat.",
       addModel: "Add model",
       editModel: "Edit model",
+      deleteModel: "Delete model",
       formDescription:
         "Choose OpenAI or Anthropic protocol. The model name must be unique within your account.",
       name: "Name",

@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -3076,7 +3077,43 @@ def _extract_text_from_chunk(chunk: Any) -> str:
         return ""
 
 
-def _clean_aimessage_content(obj: Any, is_streaming_chunk: bool = False, skip_space_restoration: bool = False) -> Any:
+def _display_copy_of_message(message: Any) -> Any:
+    """Return a copy that is safe to mutate for display.
+
+    ``stream_mode="messages"`` yields the very same ``AIMessageChunk`` objects
+    that LangChain also aggregates into the final ``AIMessage`` that LangGraph
+    persists.  Patching them in place therefore leaked the display marker
+    ``[工具调用: …]`` into the stored history (and the model imitated it on
+    the next turn), so every display-only mutation must happen on a copy.
+
+    ``model_copy()`` is shallow: the copy shares the ``additional_kwargs``
+    dict with the original, so rewriting ``reasoning_content`` on the copy
+    would rewrite the persisted chunk as well (the cleaned English text loses
+    the spaces between words).  The dict is therefore copied as well.
+    """
+    copy_method = getattr(message, "model_copy", None)
+    if callable(copy_method):
+        try:
+            duplicate = copy_method()
+        except Exception:
+            logger.debug("display copy failed; using original message", exc_info=True)
+            return message
+        additional_kwargs = getattr(duplicate, "additional_kwargs", None)
+        if isinstance(additional_kwargs, dict):
+            try:
+                duplicate.additional_kwargs = dict(additional_kwargs)
+            except Exception:  # pragma: no cover - the model may be immutable
+                logger.debug("could not copy additional_kwargs of the display message", exc_info=True)
+        return duplicate
+    return message
+
+
+def _clean_aimessage_content(
+    obj: Any,
+    is_streaming_chunk: bool = False,
+    skip_space_restoration: bool = False,
+    inject_tool_markers: bool = False,
+) -> Any:
     """Recursively strip raw tool-call markers from AIMessage/AIMessageChunk content.
     
     Args:
@@ -3087,6 +3124,12 @@ def _clean_aimessage_content(obj: Any, is_streaming_chunk: bool = False, skip_sp
             Markers should only be added to the final complete AIMessage in values mode.
         skip_space_restoration: If True, skip English space restoration (for streaming chunks
             where individual chunks are too small for correct restoration).
+        inject_tool_markers: If True, additionally inject the display-only
+            ``[工具调用: name]`` / ``[工具调用已省略]`` markers.
+            **Only pass True for payloads that are published to clients.**
+            Persisted history (checkpoint / run events) must stay marker-free:
+            models imitate these markers and echo them back as answers, and the
+            frontend derives the same badges from ``tool_calls`` anyway.
     """
     if obj is None:
         return None
@@ -3103,10 +3146,10 @@ def _clean_aimessage_content(obj: Any, is_streaming_chunk: bool = False, skip_sp
                     for item in v
                 ]
             else:
-                cleaned[k] = _clean_aimessage_content(v, is_streaming_chunk=is_streaming_chunk, skip_space_restoration=skip_space_restoration)
+                cleaned[k] = _clean_aimessage_content(v, is_streaming_chunk=is_streaming_chunk, skip_space_restoration=skip_space_restoration, inject_tool_markers=inject_tool_markers)
         return cleaned
     if isinstance(obj, (list, tuple)):
-        return [_clean_aimessage_content(item, is_streaming_chunk=is_streaming_chunk, skip_space_restoration=skip_space_restoration) for item in obj]
+        return [_clean_aimessage_content(item, is_streaming_chunk=is_streaming_chunk, skip_space_restoration=skip_space_restoration, inject_tool_markers=inject_tool_markers) for item in obj]
     if hasattr(obj, "content"):
         try:
             content = obj.content
@@ -3134,60 +3177,64 @@ def _clean_aimessage_content(obj: Any, is_streaming_chunk: bool = False, skip_sp
             else:
                 cleaned_content = ""
 
-            # Collect tool names from all sources
-            tc_names = list(extracted_names)
-            # Also try tool_calls/tool_call_chunks attributes
-            tool_calls_list = getattr(obj, "tool_calls", None)
-            tool_call_chunks_list = getattr(obj, "tool_call_chunks", None)
-            
-            if tool_calls_list:
-                for tc in tool_calls_list:
-                    name = _tool_call_display_name(tc)
-                    if name and name not in tc_names:
-                        tc_names.append(name)
-            if tool_call_chunks_list:
-                for tcc in tool_call_chunks_list:
-                    name = _tool_call_display_name(tcc)
-                    if name and name not in tc_names:
-                        tc_names.append(name)
+            # 展示标记（[工具调用: name] / [工具调用已省略]）只允许写进"发给客户端
+            # /出站通道"的副本；持久化的 checkpoint / run events 必须保持干净，
+            # 否则模型会把标记当答案模仿（见函数 docstring）。
+            if inject_tool_markers:
+                # Collect tool names from all sources
+                tc_names = list(extracted_names)
+                # Also try tool_calls/tool_call_chunks attributes
+                tool_calls_list = getattr(obj, "tool_calls", None)
+                tool_call_chunks_list = getattr(obj, "tool_call_chunks", None)
 
-            # If there are tool calls, always add markers with names
-            if tc_names:
-                marker = "[工具调用: " + ", ".join(tc_names) + "]"
-                if isinstance(obj.content, str):
-                    current_content = obj.content
-                    if current_content.strip():
-                        # Append marker to existing content
-                        obj.content = current_content + "\n" + marker
+                if tool_calls_list:
+                    for tc in tool_calls_list:
+                        name = _tool_call_display_name(tc)
+                        if name and name not in tc_names:
+                            tc_names.append(name)
+                if tool_call_chunks_list:
+                    for tcc in tool_call_chunks_list:
+                        name = _tool_call_display_name(tcc)
+                        if name and name not in tc_names:
+                            tc_names.append(name)
+
+                # If there are tool calls, always add markers with names
+                if tc_names:
+                    marker = "[工具调用: " + ", ".join(tc_names) + "]"
+                    if isinstance(obj.content, str):
+                        current_content = obj.content
+                        if current_content.strip():
+                            # Append marker to existing content
+                            obj.content = current_content + "\n" + marker
+                        else:
+                            # Replace empty content with marker
+                            obj.content = marker
+                    elif isinstance(obj.content, list):
+                        # For list-type content, append a text block with the marker
+                        has_text = False
+                        for item in obj.content:
+                            if isinstance(item, str) and item.strip():
+                                has_text = True
+                                break
+                            elif isinstance(item, dict) and item.get("text", "").strip():
+                                has_text = True
+                                break
+                        if has_text:
+                            obj.content = obj.content + [{"type": "text", "text": marker}]
+                        else:
+                            obj.content = [{"type": "text", "text": marker}]
+                elif not cleaned_content.strip() and (tool_calls_list or tool_call_chunks_list):
+                    # Only add the generic marker when the message actually has
+                    # tool_calls/tool_call_chunks but we couldn't extract names.
+                    # This prevents pure-text AI messages from getting the marker.
+                    # In streaming mode, do NOT add generic markers to empty chunks.
+                    # These markers would be accumulated into the final AI message content,
+                    # causing duplicate tool call displays.
+                    if not is_streaming_chunk:
+                        obj.content = "[工具调用已省略]"
                     else:
-                        # Replace empty content with marker
-                        obj.content = marker
-                elif isinstance(obj.content, list):
-                    # For list-type content, append a text block with the marker
-                    has_text = False
-                    for item in obj.content:
-                        if isinstance(item, str) and item.strip():
-                            has_text = True
-                            break
-                        elif isinstance(item, dict) and item.get("text", "").strip():
-                            has_text = True
-                            break
-                    if has_text:
-                        obj.content = obj.content + [{"type": "text", "text": marker}]
-                    else:
-                        obj.content = [{"type": "text", "text": marker}]
-            elif not cleaned_content.strip() and (tool_calls_list or tool_call_chunks_list):
-                # Only add the generic marker when the message actually has
-                # tool_calls/tool_call_chunks but we couldn't extract names.
-                # This prevents pure-text AI messages from getting the marker.
-                # In streaming mode, do NOT add generic markers to empty chunks.
-                # These markers would be accumulated into the final AI message content,
-                # causing duplicate tool call displays.
-                if not is_streaming_chunk:
-                    obj.content = "[工具调用已省略]"
-                else:
-                    # In streaming mode, keep empty chunks empty
-                    obj.content = "" if isinstance(obj.content, str) else obj.content
+                        # In streaming mode, keep empty chunks empty
+                        obj.content = "" if isinstance(obj.content, str) else obj.content
         except Exception:
             logger.exception("Exception in _clean_aimessage_content")
     if hasattr(obj, "additional_kwargs") and isinstance(obj.additional_kwargs, dict):
@@ -3391,12 +3438,17 @@ def _patch_one_message_content(message: Any, names: list[str], existing_text: st
 
 
 def _cache_and_patch_values_messages(run_id: str, messages: list[Any]) -> None:
-    """Fill the values cache AND in-place patch each AI message's content.
+    """Fill the values cache AND patch AI message content for display.
 
     Works on both raw LangChain message objects (``chunk`` in worker) and
     plain dict messages (serialized responses).  After this call the messages
     list can be redacted/serialized/published and clients will see the
     tool-name markers.
+
+    The patch is **copy-on-write**: patched entries replace their slot in the
+    given list, but the original message objects are never mutated, because
+    they are shared with the graph state / checkpoint.  Callers must therefore
+    pass a display list (``list(...)``), not the list that will be persisted.
 
     NOTE: Only the LAST (newest) AI message gets space restoration applied.
     Historical messages are left untouched to avoid re-processing already
@@ -3473,15 +3525,30 @@ def _cache_and_patch_values_messages(run_id: str, messages: list[Any]) -> None:
             # tool-name cache above is still refreshed for stream enrichment.
             continue
         new_content = _patch_one_message_content(m, names, content)
-        # Only mutate if actually changed to avoid spurious downstream updates.
-        if new_content != content:
-            if isinstance(m, dict):
-                m["content"] = new_content
-            else:
-                try:
-                    m.content = new_content
-                except Exception:
-                    pass
+        # Only patch if actually changed to avoid spurious downstream updates.
+        if new_content == content:
+            continue
+        # Copy-on-write: the incoming message objects belong to the graph state /
+        # checkpoint (``values`` snapshots share them).  Patching them in place
+        # wrote the display markers back into persisted history, where models
+        # imitated them.  ``messages`` is a per-publish list, so replacing the
+        # entry keeps the published payload patched and the stored state clean.
+        if isinstance(m, dict):
+            mcopy = dict(m)
+            mcopy["content"] = new_content
+            messages[idx] = mcopy
+            continue
+        copy_method = getattr(m, "model_copy", None)
+        if callable(copy_method):
+            try:
+                messages[idx] = copy_method(update={"content": new_content})
+                continue
+            except Exception:
+                logger.debug("values patch copy failed; falling back to in-place", exc_info=True)
+        try:
+            m.content = new_content
+        except Exception:
+            pass
 
 
 def _enrich_tool_call_content_in_serialized(obj: Any, *, run_id: str = "") -> None:
@@ -3607,6 +3674,18 @@ _VALID_LG_MODES = {"values", "updates", "checkpoints", "tasks", "debug", "messag
 # conversation is created); it is exposed to the run as a read-only,
 # whitelist-filtered snapshot so a request body can never widen or forge it.
 _CONVERSATION_ATTRIBUTES_KEY = "conversation_attributes"
+# How many attribute keys were dropped because a ceiling ran out (key count or
+# serialized size). Set server-side alongside the attributes so the reminder and
+# the read-only tool can tell the model the snapshot is partial.
+_CONVERSATION_ATTRIBUTES_DROPPED_KEY = "conversation_attributes_dropped"
+# How many attribute keys were dropped because they are unusable (key name too
+# long, value of an unsupported type, empty, or nested too deep). Kept apart
+# from the ceiling count so the model is told which limit was hit.
+_CONVERSATION_ATTRIBUTES_INVALID_KEY = "conversation_attributes_dropped_invalid"
+# How many parts were dropped *inside* a kept attribute value (a sub-key with
+# an unusable name, an item past the per-container cap). The attribute itself
+# is injected, but its content is incomplete.
+_CONVERSATION_ATTRIBUTES_PARTIAL_KEY = "conversation_attributes_dropped_partial"
 _MAX_CONVERSATION_ATTRIBUTES = 32
 _MAX_ATTR_KEY_CHARS = 64
 _MAX_ATTR_STRING_CHARS = 512
@@ -3615,8 +3694,47 @@ _MAX_ATTR_ITEMS = 16
 _MAX_ATTR_TOTAL_CHARS = 4096
 
 
-def _bound_attribute_value(value: Any, depth: int) -> Any:
-    """Return a size-bounded, JSON-safe copy of *value*, or ``None`` if unusable."""
+def _strip_control_characters(value: str) -> str:
+    """Remove control characters from caller-supplied text.
+
+    The attributes are untrusted caller data that ends up in the system
+    reminder; control characters (terminal escapes, zero-width joiners,
+    bidi overrides) can hide content from a reviewer or smuggle instructions
+    past a naive filter.
+    """
+    return "".join(char for char in value if char in "\n\t" or not unicodedata.category(char).startswith("C"))
+
+
+@dataclass
+class _DroppedParts:
+    """Parts that were left out inside a value that itself was kept.
+
+    The count is exact; ``names`` keeps a short sample of the paths so the
+    log can point at them without carrying the whole list.
+    """
+
+    count: int = 0
+    names: list[str] = field(default_factory=list)
+
+    def add(self, path: str) -> None:
+        self.count += 1
+        if len(self.names) < 10:
+            self.names.append(path)
+
+
+def _join_path(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _bound_attribute_value(value: Any, depth: int, dropped: _DroppedParts | None = None, path: str = "") -> Any:
+    """Return a size-bounded, JSON-safe copy of *value*, or ``None`` if unusable.
+
+    Parts left out *inside* a container are recorded in *dropped* as dotted
+    paths, so a kept attribute that lost a sub-key is reported as partial
+    instead of looking complete.  A value that is unusable as a whole returns
+    ``None`` without recording anything: the caller counts it as a dropped
+    attribute, and counting the sub-part as well would double-count it.
+    """
     if depth > _MAX_ATTR_DEPTH:
         return None
     if isinstance(value, bool):
@@ -3624,61 +3742,180 @@ def _bound_attribute_value(value: Any, depth: int) -> Any:
     if isinstance(value, (int, float)):
         return value
     if isinstance(value, str):
-        return value[:_MAX_ATTR_STRING_CHARS]
+        return _strip_control_characters(value)[:_MAX_ATTR_STRING_CHARS]
     if isinstance(value, dict):
         bounded: dict[str, Any] = {}
-        for key, item in value.items():
+        for index, (key, item) in enumerate(value.items()):
             if not isinstance(key, str) or not key or len(key) > _MAX_ATTR_KEY_CHARS:
+                if dropped is not None:
+                    dropped.add(_join_path(path, str(key)[:_MAX_ATTR_KEY_CHARS]))
                 continue
-            bounded_item = _bound_attribute_value(item, depth + 1)
+            bounded_item = _bound_attribute_value(item, depth + 1, dropped, _join_path(path, key))
             if bounded_item is not None:
                 bounded[key] = bounded_item
+            elif dropped is not None:
+                # The key was left out of the container it lived in.
+                dropped.add(_join_path(path, key))
             if len(bounded) >= _MAX_ATTR_ITEMS:
+                for rest_key in list(value.keys())[index + 1 :]:
+                    if dropped is not None:
+                        dropped.add(_join_path(path, str(rest_key)[:_MAX_ATTR_KEY_CHARS]))
                 break
         return bounded or None
     if isinstance(value, (list, tuple)):
         bounded_list = []
-        for item in value[:_MAX_ATTR_ITEMS]:
-            bounded_item = _bound_attribute_value(item, depth + 1)
+        for index, item in enumerate(value[:_MAX_ATTR_ITEMS]):
+            bounded_item = _bound_attribute_value(item, depth + 1, dropped, f"{path}[{index}]")
             if bounded_item is not None:
                 bounded_list.append(bounded_item)
+            elif dropped is not None:
+                dropped.add(f"{path}[{index}]")
+        for index in range(_MAX_ATTR_ITEMS, len(value)):
+            if dropped is not None:
+                dropped.add(f"{path}[{index}]")
         return bounded_list or None
     return None
+
+
+@dataclass(frozen=True)
+class _BoundedConversationAttributes:
+    """Result of bounding caller attributes, split by why a key was left out."""
+
+    attributes: dict[str, Any]
+    # Keys left out by a ceiling: the key-count cap or the serialized size cap.
+    dropped_budget: int
+    # Keys left out because the key name or its value is unusable (too long,
+    # unsupported type, empty container, nested too deep, unencodable).
+    dropped_invalid: int
+    # Parts left out *inside* a kept value (a sub-key with an unusable name,
+    # an item past the per-container cap). The attribute itself is injected,
+    # but its content is incomplete.
+    dropped_partial: int
+    # Sample of the dropped part paths, for the log.
+    dropped_partial_names: tuple[str, ...] = ()
 
 
 def _sanitize_conversation_attributes(raw: Any) -> dict[str, Any]:
     """Whitelist-filter conversation attributes read from thread metadata.
 
     Enforces key count, key/value length, nesting depth and a serialized size
-    ceiling so an oversized ``client_metadata`` blob cannot inflate every
-    prompt. Anything outside the whitelist is dropped silently — the reminder
-    is best-effort caller identity, never business data.
+    budget so an oversized ``client_metadata`` blob cannot inflate every
+    prompt. The budget is shared out in the caller's key order: keys are kept
+    until the next one would exceed it, the rest are left out and reported as
+    a count — see :func:`_bound_conversation_attributes_report`. The reminder is
+    best-effort caller identity, never business data.
+    """
+    return _bound_conversation_attributes_report(raw).attributes
+
+
+def _bound_conversation_attributes(raw: Any) -> tuple[dict[str, Any], int]:
+    """Return ``(attributes, dropped_key_count)`` for *raw*.
+
+    ``dropped_key_count`` covers every key that was not injected, whatever the
+    reason. See :func:`_bound_conversation_attributes_report` for the split.
+    """
+    report = _bound_conversation_attributes_report(raw)
+    return report.attributes, report.dropped_budget + report.dropped_invalid
+
+
+def _bound_conversation_attributes_report(raw: Any) -> _BoundedConversationAttributes:
+    """Bound *raw* attributes and report why keys were left out.
+
+    Keys are accumulated in their original order until adding the next one
+    would push the serialized payload past ``_MAX_ATTR_TOTAL_CHARS``, and at
+    most ``_MAX_CONVERSATION_ATTRIBUTES`` keys are kept. Every key that did not
+    make it is counted — both the ones rejected by a ceiling and the ones whose
+    value cannot be carried at all — so the caller can tell the model the
+    snapshot is partial instead of silently looking complete.
     """
     if not isinstance(raw, dict) or not raw:
-        return {}
+        return _BoundedConversationAttributes({}, 0, 0, 0)
     bounded: dict[str, Any] = {}
+    dropped_budget: list[str] = []
+    dropped_invalid: list[str] = []
+    dropped_partial = _DroppedParts()
     for key, value in raw.items():
+        display_key = key if isinstance(key, str) else str(key)
         if not isinstance(key, str) or not key or len(key) > _MAX_ATTR_KEY_CHARS:
+            # Unusable key name: a caller-side formatting problem, not a budget one.
+            dropped_invalid.append(display_key[:_MAX_ATTR_KEY_CHARS])
             continue
-        bounded_value = _bound_attribute_value(value, 0)
+        if dropped_budget:
+            # A ceiling is already spent: only tally what did not fit.
+            dropped_budget.append(display_key)
+            continue
+        if len(bounded) >= _MAX_CONVERSATION_ATTRIBUTES:
+            # Key-count ceiling. Count it: the snapshot is partial even though
+            # the serialized size is still far below the byte budget.
+            dropped_budget.append(display_key)
+            continue
+        partial = _DroppedParts()
+        bounded_value = _bound_attribute_value(value, 0, partial, key)
         if bounded_value is None:
+            # Nothing about this value can be carried (wrong type, empty, too deep).
+            # The parts collected below are part of this key, so they are not
+            # counted again as partial drops.
+            dropped_invalid.append(display_key)
+            continue
+        try:
+            encoded = json.dumps({**bounded, key: bounded_value}, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            dropped_invalid.append(display_key)
+            continue
+        if len(encoded) > _MAX_ATTR_TOTAL_CHARS:
+            dropped_budget.append(display_key)
             continue
         bounded[key] = bounded_value
-        if len(bounded) >= _MAX_CONVERSATION_ATTRIBUTES:
-            break
-    if not bounded:
-        return {}
-    try:
-        encoded = json.dumps(bounded, ensure_ascii=False, sort_keys=True)
-    except (TypeError, ValueError):
-        return {}
-    if len(encoded) > _MAX_ATTR_TOTAL_CHARS:
+        dropped_partial.count += partial.count
+        for name in partial.names:
+            if len(dropped_partial.names) < 10:
+                dropped_partial.names.append(name)
+    if dropped_budget or dropped_invalid or dropped_partial.count:
         logger.warning(
-            "Conversation attributes exceed the %d-char ceiling; dropping them",
+            "Conversation attributes: kept %d key(s); dropped %d over the %d-char/%d-key ceiling (%s); "
+            "dropped %d unusable key(s) (%s); dropped %d part(s) inside kept values (%s)",
+            len(bounded),
+            len(dropped_budget),
             _MAX_ATTR_TOTAL_CHARS,
+            _MAX_CONVERSATION_ATTRIBUTES,
+            ", ".join(dropped_budget),
+            len(dropped_invalid),
+            ", ".join(dropped_invalid),
+            dropped_partial.count,
+            ", ".join(dropped_partial.names),
         )
-        return {}
-    return bounded
+    return _BoundedConversationAttributes(
+        bounded,
+        len(dropped_budget),
+        len(dropped_invalid),
+        dropped_partial.count,
+        tuple(dropped_partial.names),
+    )
+
+
+async def _publish_conversation_attributes_warning(bridge: StreamBridge, run_id: str, report: _BoundedConversationAttributes) -> None:
+    """Tell the caller that its conversation attributes arrived incomplete.
+
+    The model sees the same information through the system reminder and the
+    read-only tool; this puts it on the run stream as well, so the caller that
+    supplied ``client_metadata`` is not left guessing why a field is missing.
+    """
+    if not (report.dropped_budget or report.dropped_invalid or report.dropped_partial):
+        return
+    try:
+        await bridge.publish(
+            run_id,
+            "warning",
+            {
+                "code": "conversation_attributes_truncated",
+                "message": "Some conversation attributes were dropped before they reached the model.",
+                "dropped_over_ceiling": report.dropped_budget,
+                "dropped_unusable": report.dropped_invalid,
+                "dropped_inside_values": report.dropped_partial,
+            },
+        )
+    except Exception:
+        logger.debug("Failed to publish conversation attributes warning for run %s", run_id, exc_info=True)
 
 
 def _build_runtime_context(
@@ -3708,7 +3945,7 @@ def _build_runtime_context(
     return runtime_ctx
 
 
-def _resolve_vision_capability(
+async def _resolve_vision_capability(
     runtime_ctx: dict[str, Any],
     app_config: AppConfig | None,
     record: RunRecord,
@@ -3719,13 +3956,31 @@ def _resolve_vision_capability(
     published context; every other run falls back to the request/thread model
     or the run record. Exposed on the runtime context so prompts, skills and
     middlewares can read the capability without a second model lookup.
+
+    A published agent's model is the *owner's* model, so it is resolved in
+    the owner-merged configuration — the same source the public API uses. The
+    caller's configuration can hold a different model under the same name, so
+    reading the flag from it would answer a different question.
     """
+    published_context = runtime_ctx.get("published_agent_context")
+    published_model_name = getattr(published_context, "model_name", None)
     candidates = (
         runtime_ctx.get("model_name"),
-        getattr(runtime_ctx.get("published_agent_context"), "model_name", None),
+        published_model_name,
         record.model_name,
     )
     model_name = next((str(value) for value in candidates if value), None)
+
+    if published_model_name:
+        from deerflow.config.effective_config import resolve_owner_model_config
+
+        model_config = await resolve_owner_model_config(
+            str(published_model_name),
+            owner_user_id=getattr(published_context, "owner_user_id", None),
+        )
+        if model_config is not None:
+            return str(published_model_name), bool(getattr(model_config, "supports_vision", False))
+
     supports_vision = False
     if app_config is not None and model_name:
         try:
@@ -3769,6 +4024,9 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
         # Conversation attributes are authoritative server-side state: always
         # overwrite so a request body can never inject or replace them.
         existing_context[_CONVERSATION_ATTRIBUTES_KEY] = runtime_context.get(_CONVERSATION_ATTRIBUTES_KEY) or {}
+        existing_context[_CONVERSATION_ATTRIBUTES_DROPPED_KEY] = runtime_context.get(_CONVERSATION_ATTRIBUTES_DROPPED_KEY) or 0
+        existing_context[_CONVERSATION_ATTRIBUTES_INVALID_KEY] = runtime_context.get(_CONVERSATION_ATTRIBUTES_INVALID_KEY) or 0
+        existing_context[_CONVERSATION_ATTRIBUTES_PARTIAL_KEY] = runtime_context.get(_CONVERSATION_ATTRIBUTES_PARTIAL_KEY) or 0
         if "supports_vision" in runtime_context:
             existing_context["supports_vision"] = runtime_context["supports_vision"]
         if runtime_context.get("model_name"):
@@ -4205,6 +4463,20 @@ async def _run_flash_direct_model(
             "no sendable messages after dropping empty assistant turns"
         )
 
+    # 请求侧剥离展示标记：flash 直连路径不经过 LLMErrorHandlingMiddleware，
+    # 这里对发往模型的副本单独处理，避免模型模仿 [工具调用: …] 标记。
+    try:
+        from deerflow.agents.middlewares.llm_error_handling_middleware import (
+            LLMErrorHandlingMiddleware,
+        )
+
+        sendable_messages = [
+            LLMErrorHandlingMiddleware._strip_display_tool_markers(m)
+            for m in sendable_messages
+        ]
+    except Exception:
+        logger.debug("Failed to strip display tool markers in flash direct path", exc_info=True)
+
     system_prompt = apply_prompt_template(
         subagent_enabled=False,
         max_concurrent_subagents=cfg.get("max_concurrent_subagents", 3),
@@ -4244,6 +4516,18 @@ async def _run_flash_direct_model(
         streamed_chunks.append(chunk)
 
     final_ai_message = message_chunk_to_message(accumulated_chunk) if accumulated_chunk is not None else AIMessage(content="")
+
+    # 流式聚合兜底：Anthropic 兼容网关有时只发 input_json_delta 而不带
+    # tool_use 起始块，LangChain 会把这些参数留在 content 里却把 tool_calls
+    # 留空，导致工具静默不执行。这里从内容块重建 tool_calls。
+    try:
+        from deerflow.agents.middlewares.llm_error_handling_middleware import (
+            restore_streamed_tool_calls,
+        )
+
+        final_ai_message = restore_streamed_tool_calls(final_ai_message)
+    except Exception:
+        logger.debug("Failed to restore streamed tool calls in flash direct path", exc_info=True)
 
     # Apply text-based tool call parser (e.g. YUMC returns ask_clarification as text)
     if not record.abort_event.is_set():
@@ -4298,9 +4582,12 @@ async def _run_flash_direct_model(
             }
 
             if "values" in lg_modes:
-                _cache_and_patch_values_messages(record.run_id, final_messages)
-                channel_values["messages"] = final_messages
-                safe_values = redactor.redact_stream_payload("values", channel_values, run_id=record.run_id)
+                # Display-only copy: the persisted ``final_messages`` stay
+                # marker-free, the published payload carries the badges.
+                display_messages = list(final_messages)
+                _cache_and_patch_values_messages(record.run_id, display_messages)
+                display_values = {**channel_values, "messages": display_messages}
+                safe_values = redactor.redact_stream_payload("values", display_values, run_id=record.run_id)
                 await bridge.publish(record.run_id, "values", serialize(safe_values, mode="values"))
 
             if not record.abort_event.is_set():
@@ -4363,7 +4650,14 @@ async def _run_flash_direct_model(
         # persists and history (run events) catches up.
         stream_ts_iso = datetime.now(UTC).isoformat()
         for chunk in streamed_chunks:
-            cleaned_chunk = _clean_aimessage_content(chunk)
+            # Display-only: streamed chunks are never persisted, so the
+            # tool-name badges are injected here and only here.
+            cleaned_chunk = _clean_aimessage_content(
+                _display_copy_of_message(chunk),
+                is_streaming_chunk=True,
+                skip_space_restoration=True,
+                inject_tool_markers=True,
+            )
             # Stamp each chunk so frontend sorting never sees a missing timestamp.
             if hasattr(cleaned_chunk, "additional_kwargs"):
                 cleaned_chunk.additional_kwargs = {
@@ -4392,10 +4686,12 @@ async def _run_flash_direct_model(
     }
 
     if "values" in lg_modes:
-        # Patch final AI message content so the banner shows tool names.
-        _cache_and_patch_values_messages(record.run_id, final_messages)
-        channel_values["messages"] = final_messages
-        safe_values = redactor.redact_stream_payload("values", channel_values, run_id=record.run_id)
+        # Display-only copy: the persisted ``final_messages`` stay marker-free,
+        # the published payload carries the tool-name badges.
+        display_messages = list(final_messages)
+        _cache_and_patch_values_messages(record.run_id, display_messages)
+        display_values = {**channel_values, "messages": display_messages}
+        safe_values = redactor.redact_stream_payload("values", display_values, run_id=record.run_id)
         await bridge.publish(record.run_id, "values", serialize(safe_values, mode="values"))
 
     if not record.abort_event.is_set():
@@ -5055,8 +5351,6 @@ async def run_agent(
                                 original_content = m.content
                                 is_empty_after_clean = False
                                 if isinstance(original_content, str):
-                                    # Extract tool names from raw text before cleaning
-                                    ext_names = _extract_tool_names_from_text(original_content)
                                     cleaned_text = _clean_model_text(original_content)
                                     needs_patch = (
                                         cleaned_text != original_content
@@ -5065,21 +5359,14 @@ async def run_agent(
                                         or "工具调用" in original_content
                                     )
                                     if needs_patch:
-                                        tc_names = list(ext_names)
-                                        if hasattr(m, "tool_calls") and m.tool_calls:
-                                            for tc in m.tool_calls:
-                                                name = _tool_call_display_name(tc)
-                                                if name and name not in tc_names:
-                                                    tc_names.append(name)
-                                        if hasattr(m, "tool_call_chunks") and m.tool_call_chunks:
-                                            for tcc in m.tool_call_chunks:
-                                                name = _tool_call_display_name(tcc)
-                                                if name and name not in tc_names:
-                                                    tc_names.append(name)
-                                        if tc_names:
-                                            m.content = cleaned_text or ("[工具调用: " + ", ".join(tc_names) + "]")
-                                        else:
-                                            m.content = cleaned_text or "[工具调用已省略]"
+                                        # 不再回写展示标记（含 [工具调用: …] /
+                                        # [工具调用已省略]）：标记一旦落盘，模型
+                                        # 下一轮就会模仿。带 tool_calls 的消息即使
+                                        # content 为空也合法；既无文本也无 tool_calls
+                                        # 的消息由请求侧守卫跳过，不必写占位符。
+                                        # 旧版本写入的标记会在上面被 _clean_model_text
+                                        # 剥掉并随本次改写一起从 checkpoint 清除。
+                                        m.content = cleaned_text
                                         needs_clean = True
                                         is_empty_after_clean = not cleaned_text
                                 if hasattr(m, "additional_kwargs") and isinstance(m.additional_kwargs, dict):
@@ -5154,6 +5441,9 @@ async def run_agent(
         # present. `runs.model_name` is persisted afterwards as the
         # effective-model reconciliation source.
         conversation_attributes: dict[str, Any] = {}
+        conversation_attributes_dropped = 0
+        conversation_attributes_dropped_invalid = 0
+        conversation_attributes_dropped_partial = 0
         if thread_store is not None:
             try:
                 thread_record = await thread_store.get(thread_id)
@@ -5166,7 +5456,16 @@ async def run_agent(
                 # thread metadata (written when the conversation was created).
                 # Filter it here, never from the run body: the idempotency hash
                 # covers the whole body, so attributes there would 409 on change.
-                conversation_attributes = _sanitize_conversation_attributes(thread_metadata.get("client_metadata"))
+                attributes_report = _bound_conversation_attributes_report(thread_metadata.get("client_metadata"))
+                conversation_attributes = attributes_report.attributes
+                conversation_attributes_dropped = attributes_report.dropped_budget
+                conversation_attributes_dropped_invalid = attributes_report.dropped_invalid
+                conversation_attributes_dropped_partial = attributes_report.dropped_partial
+                # The caller that supplied ``client_metadata`` should learn that
+                # its attributes did not arrive complete, so the truncation is
+                # published on the run stream instead of only being visible to
+                # the model.
+                await _publish_conversation_attributes_warning(bridge, run_id, attributes_report)
                 selected = {
                     key: thread_metadata[key]
                     for key in ("model_name", "mode", "reasoning_effort")
@@ -5209,7 +5508,10 @@ async def run_agent(
         # (and re-applied by ``_install_runtime_context``) so a request body can
         # never override it.
         runtime_ctx[_CONVERSATION_ATTRIBUTES_KEY] = conversation_attributes
-        model_name_for_run, supports_vision = _resolve_vision_capability(runtime_ctx, ctx.app_config, record)
+        runtime_ctx[_CONVERSATION_ATTRIBUTES_DROPPED_KEY] = conversation_attributes_dropped
+        runtime_ctx[_CONVERSATION_ATTRIBUTES_INVALID_KEY] = conversation_attributes_dropped_invalid
+        runtime_ctx[_CONVERSATION_ATTRIBUTES_PARTIAL_KEY] = conversation_attributes_dropped_partial
+        model_name_for_run, supports_vision = await _resolve_vision_capability(runtime_ctx, ctx.app_config, record)
         runtime_ctx["model_name"] = model_name_for_run
         runtime_ctx["supports_vision"] = supports_vision
         # Expose the run-scoped journal under a sentinel key so middleware can
@@ -5369,29 +5671,11 @@ async def run_agent(
                     msg_type = getattr(m, "type", "")
                     # Only clean AI and system messages, not human messages
                     if hasattr(m, "content") and msg_type in ("ai", "system", "tool"):
+                        # 只做清洗，绝不回写 [工具调用: …] 展示标记：这些消息
+                        # 会被 add_messages 并入图状态并落盘，标记一旦写进去，
+                        # 模型下一轮就会照着模仿。徽标由 values/messages 的
+                        # 展示副本按 tool_calls 生成。
                         m = _clean_aimessage_content(m)
-                        if hasattr(m, "content"):
-                            c = m.content
-                            is_empty_or_marker = (
-                                not c.strip()
-                                or c.strip() == "[工具调用已省略]"
-                                or "工具调用" in c
-                            ) if isinstance(c, str) else False
-                            if isinstance(c, str) and is_empty_or_marker:
-                                # Try to extract from content text first
-                                tc_names = _extract_tool_names_from_text(c)
-                                if hasattr(m, "tool_calls") and m.tool_calls:
-                                    for tc in m.tool_calls:
-                                        name = _tool_call_display_name(tc)
-                                        if name and name not in tc_names:
-                                            tc_names.append(name)
-                                if hasattr(m, "tool_call_chunks") and m.tool_call_chunks:
-                                    for tcc in m.tool_call_chunks:
-                                        name = _tool_call_display_name(tcc)
-                                        if name and name not in tc_names:
-                                            tc_names.append(name)
-                                if tc_names:
-                                    m.content = "[工具调用: " + ", ".join(tc_names) + "]"
                     cleaned_msgs.append(m)
                 cleaned_graph_input["messages"] = cleaned_msgs
 
@@ -5417,7 +5701,17 @@ async def run_agent(
                     logger.info("Run %s abort requested — stopping", run_id)
                     break
                 # Skip space restoration in streaming (chunks too small for correct restoration)
-                cleaned_chunk = _clean_aimessage_content(chunk, is_streaming_chunk=True, skip_space_restoration=True) if single_mode == "messages" else chunk
+                # ``inject_tool_markers`` is display-only: chunks are published, never persisted.
+                cleaned_chunk = (
+                    _clean_aimessage_content(
+                        _display_copy_of_message(chunk),
+                        is_streaming_chunk=True,
+                        skip_space_restoration=True,
+                        inject_tool_markers=True,
+                    )
+                    if single_mode == "messages"
+                    else chunk
+                )
                 # Stamp messages-mode chunks so frontend sorting never sees a missing timestamp.
                 if single_mode == "messages" and hasattr(cleaned_chunk, "additional_kwargs"):
                     cleaned_chunk.additional_kwargs = {
@@ -5425,15 +5719,19 @@ async def run_agent(
                         "timestamp": run_stream_ts,
                     }
                 sse_event = _lg_mode_to_sse_event(single_mode)
+                publish_chunk = cleaned_chunk
                 if single_mode == "values" and isinstance(cleaned_chunk, dict):
-                    # Pre-process values: ensure every AI message in state has
-                    # a [工具调用: name1, name2] marker before publishing.
+                    # Pre-process values for display: ensure every AI message in
+                    # the published snapshot has a [工具调用: name1, name2] marker.
                     # This also restores English spaces on complete messages.
+                    # The snapshot's message objects are shared with the graph
+                    # state, so patch a display copy instead of mutating them.
                     msgs = cleaned_chunk.get("messages")
                     if isinstance(msgs, list):
-                        _cache_and_patch_values_messages(run_id, msgs)
-                        cleaned_chunk["messages"] = msgs
-                safe_chunk = redactor.redact_stream_payload(single_mode, cleaned_chunk, run_id=run_id)
+                        display_msgs = list(msgs)
+                        _cache_and_patch_values_messages(run_id, display_msgs)
+                        publish_chunk = {**cleaned_chunk, "messages": display_msgs}
+                safe_chunk = redactor.redact_stream_payload(single_mode, publish_chunk, run_id=run_id)
                 serialized_chunk = serialize(safe_chunk, mode=single_mode)
                 if single_mode == "messages":
                     _enrich_tool_call_content_in_serialized(serialized_chunk, run_id=run_id)
@@ -5462,7 +5760,17 @@ async def run_agent(
                     continue
 
                 # Skip space restoration in streaming (chunks too small for correct restoration)
-                cleaned_chunk = _clean_aimessage_content(chunk, is_streaming_chunk=(mode == "messages"), skip_space_restoration=(mode == "messages")) if mode == "messages" else chunk
+                # ``inject_tool_markers`` is display-only: chunks are published, never persisted.
+                cleaned_chunk = (
+                    _clean_aimessage_content(
+                        _display_copy_of_message(chunk),
+                        is_streaming_chunk=True,
+                        skip_space_restoration=True,
+                        inject_tool_markers=True,
+                    )
+                    if mode == "messages"
+                    else chunk
+                )
                 # Stamp messages-mode chunks so frontend sorting never sees a missing timestamp.
                 if mode == "messages" and hasattr(cleaned_chunk, "additional_kwargs"):
                     cleaned_chunk.additional_kwargs = {
@@ -5470,13 +5778,17 @@ async def run_agent(
                         "timestamp": run_stream_ts,
                     }
                 sse_event = _lg_mode_to_sse_event(mode)
+                publish_chunk = cleaned_chunk
                 if mode == "values":
                     if isinstance(cleaned_chunk, dict):
                         msgs = cleaned_chunk.get("messages")
                         if isinstance(msgs, list):
-                            _cache_and_patch_values_messages(run_id, msgs)
-                            cleaned_chunk["messages"] = msgs
-                safe_chunk = redactor.redact_stream_payload(mode, cleaned_chunk, run_id=run_id)
+                            # Copy-on-write: these message objects live in the
+                            # graph state / checkpoint and must stay marker-free.
+                            display_msgs = list(msgs)
+                            _cache_and_patch_values_messages(run_id, display_msgs)
+                            publish_chunk = {**cleaned_chunk, "messages": display_msgs}
+                safe_chunk = redactor.redact_stream_payload(mode, publish_chunk, run_id=run_id)
                 serialized_chunk = serialize(safe_chunk, mode=mode)
                 if mode == "messages":
                     _enrich_tool_call_content_in_serialized(serialized_chunk, run_id=run_id)

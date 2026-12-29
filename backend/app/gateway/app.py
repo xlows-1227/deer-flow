@@ -52,7 +52,7 @@ from app.gateway.routers import (
     users,
 )
 from deerflow.config import app_config as deerflow_app_config
-from deerflow.config.app_config import apply_logging_level
+from deerflow.config.app_config import apply_config_log_level
 from deerflow.config.logging_config import apply_formatter_to_uvicorn, configure_root_logging
 
 AppConfig = deerflow_app_config.AppConfig
@@ -195,7 +195,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # snapshot on `app.state` to keep that contract enforceable.
     try:
         startup_config = get_app_config()
-        apply_logging_level(startup_config.log_level)
+        apply_config_log_level(startup_config)
         logger.info("Configuration loaded successfully")
     except Exception as e:
         error_msg = f"Failed to load configuration during gateway startup: {e}"

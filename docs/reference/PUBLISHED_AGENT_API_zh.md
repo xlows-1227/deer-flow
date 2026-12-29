@@ -115,6 +115,9 @@ curl --request POST \
 - 在同一个 Agent Key 下重复创建相同 `external_conversation_id` 会返回 `409 external_conversation_exists`，响应中包含已有 `conversation_id`。
 - Conversation 绑定创建它的 Agent Key。换一个新 Key 后不能读取旧 Key 创建的 Conversation，需要重新创建 Conversation。
 - `metadata` 必须是 JSON 对象，编码后不能超过 32 KB。
+- Conversation 级 `metadata` 是**会话属性**的唯一来源：它会被注入模型上下文（见 `docs/reference/SKILL_CONVERSATION_ATTRIBUTES_zh.md`），并按 32 键 / 4096 字符等上限逐键裁剪，键序即优先级。
+- 当会话属性无法完整注入时，响应会多出 `attributes_dropped`，三个计数分别是 `over_ceiling`（超出键数或长度上限而被整键丢弃）、`unusable`（键名过长或值类型不可用而完全无法携带）、`inside_values`（键本身保留、但值内部有条目被丢弃）。属性全部放得下时该字段不出现。
+- Run 级 `metadata` 只随 Run 记录留存，**不会**注入模型上下文。要给模型提供发起人信息，请写在创建 Conversation 时的 `metadata` 里。
 
 ## 5. 提交消息
 
@@ -199,6 +202,7 @@ curl --no-buffer --request POST \
 
 - `metadata`：包含公开的 `run_id` 和 `conversation_id`。
 - `messages-tuple`、`values`、`custom`：经过安全字段白名单过滤的运行内容。
+- `warning`：诊断信息，不会结束流。`code` 说明发生了什么，例如 `conversation_attributes_truncated` 表示本次会话的 `metadata` 没有完整送达模型，`data` 里的 `dropped_over_ceiling` / `dropped_unusable` / `dropped_inside_values` 是三类丢弃计数。
 - `end`：流结束。
 - `: heartbeat`：保持连接活跃的注释行（默认每 15 秒一次，服务端可配置为 5–60 秒）。
   客户端侧的空闲超时阈值应不低于心跳间隔的 2–3 倍（默认 15 秒对应 45–60 秒），否则会出现误判超时。

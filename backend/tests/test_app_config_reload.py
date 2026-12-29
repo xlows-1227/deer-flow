@@ -387,3 +387,44 @@ def test_get_app_config_does_not_mutate_singletons_when_reload_validation_fails(
         assert get_store() is initial_store
     finally:
         _reset_config_singletons()
+
+
+def test_reload_applies_a_changed_log_level(tmp_path: Path, monkeypatch):
+    """``log_level`` must not stay pinned to the value it had at startup."""
+    import logging
+
+    config_path = tmp_path / "config.yaml"
+    _write_config_with_log_level(config_path, log_level="info")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    monkeypatch.setattr(app_config_module, "_applied_log_level", None, raising=False)
+
+    deerflow_logger = logging.getLogger("deerflow")
+    previous_level = deerflow_logger.level
+    try:
+        get_app_config()
+        assert logging.getLevelName(deerflow_logger.level) == "INFO"
+
+        _write_config_with_log_level(config_path, log_level="debug")
+        future_mtime = config_path.stat().st_mtime + 5
+        os.utime(config_path, (future_mtime, future_mtime))
+
+        get_app_config()
+
+        assert logging.getLevelName(deerflow_logger.level) == "DEBUG"
+    finally:
+        deerflow_logger.setLevel(previous_level)
+        monkeypatch.setattr(app_config_module, "_applied_log_level", None, raising=False)
+        reset_app_config()
+
+
+def _write_config_with_log_level(path: Path, *, log_level: str) -> None:
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "log_level": log_level,
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "models": [],
+            }
+        ),
+        encoding="utf-8",
+    )

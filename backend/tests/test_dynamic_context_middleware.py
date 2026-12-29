@@ -1,7 +1,8 @@
 """Tests for DynamicContextMiddleware.
 
 Verifies that memory and current date are injected as a <system-reminder> into
-the first HumanMessage exactly once per session (frozen-snapshot pattern).
+the current turn's user message exactly once per session (frozen-snapshot
+pattern).
 """
 
 from types import SimpleNamespace
@@ -65,8 +66,8 @@ def test_injects_system_reminder_into_first_human_message():
     assert user_msg.content == "Hello"
 
 
-def test_preserves_hide_from_ui_on_split_user_copy():
-    """Scheduled-task prompts stay hidden after the reminder/user ID split."""
+def test_split_user_copy_does_not_inherit_hide_from_ui():
+    """The visible user copy stays visible; only the reminder is hidden."""
     mw = _make_middleware()
     state = {
         "messages": [
@@ -83,9 +84,12 @@ def test_preserves_hide_from_ui_on_split_user_copy():
         result = mw.before_agent(state, _fake_runtime())
 
     assert result is not None
-    user_msg = result["messages"][1]
+    reminder_msg, user_msg = result["messages"]
+    # The reminder replaces the hidden message and stays hidden itself.
+    assert reminder_msg.additional_kwargs.get("hide_from_ui") is True
+    # The visible copy must not inherit the flag, or the query disappears.
     assert user_msg.content == "角色设定\n你是Store禅道平台综合提醒机器人"
-    assert user_msg.additional_kwargs.get("hide_from_ui") is True
+    assert user_msg.additional_kwargs.get("hide_from_ui") is None
     assert user_msg.additional_kwargs.get("source") == "scheduled_task"
 
 
@@ -244,8 +248,8 @@ def test_injects_connector_clear_update_when_deselected():
     assert "No connector is selected" in reminder_content
 
 
-def test_injects_only_into_first_human_message_not_later_ones():
-    """Reminder targets the first HumanMessage; subsequent messages are not touched."""
+def test_injects_into_the_current_turn_user_message():
+    """Reminder targets the current turn's user message; earlier ones are untouched."""
     mw = _make_middleware()
     state = {
         "messages": [
@@ -261,15 +265,15 @@ def test_injects_only_into_first_human_message_not_later_ones():
 
     assert result is not None
     msgs = result["messages"]
-    # Only the two injected messages are returned (reminder + original first query)
+    # Only the two injected messages are returned (reminder + current query)
     assert len(msgs) == 2
-    assert msgs[0].id == "msg-1"  # reminder takes first message's ID
+    assert msgs[0].id == "msg-2"  # reminder takes the current turn's ID
     assert msgs[0].additional_kwargs.get(_DYNAMIC_CONTEXT_REMINDER_KEY) is True
     assert _SYSTEM_REMINDER_TAG in msgs[0].content
-    assert msgs[1].id == "msg-1__user"  # original content with derived ID
-    assert msgs[1].content == "First"
-    # "Second" (msg-2) is not in the returned update — it is left unchanged
-    assert all(m.id != "msg-2" for m in msgs)
+    assert msgs[1].id == "msg-2__user"  # original content with derived ID
+    assert msgs[1].content == "Second"
+    # "First" (msg-1) is not in the returned update — it is left unchanged
+    assert all(m.id != "msg-1" for m in msgs)
 
 
 def test_summary_human_message_is_not_used_as_injection_target():

@@ -681,13 +681,15 @@ async def _load_skills_share_aware(
     # run-time usable set and this listing can never disagree.
     if user_id:
         shared_grants = await load_shared_skill_grants(config=config, user_id=user_id, share_repo=share_repo)
-        base_skills.extend(
-            materialize_shared_skills(
-                shared_grants,
-                config=config,
-                existing_names={s.name for s in base_skills},
-            )
-        )
+        shared_skills = materialize_shared_skills(shared_grants, config=config)
+        if shared_skills:
+            # The shared copy replaces the same-name copy the caller already has
+            # (typically a built-in), so the list shows the copy the run will
+            # actually use.  Skipping such grants used to leave the built-in in
+            # the list while the External API showed the shared custom copy.
+            by_name = {skill.name: skill for skill in base_skills}
+            by_name.update({skill.name: skill for skill in shared_skills})
+            base_skills = list(by_name.values())
 
     # Merge enabled state the same way storage's native load_skills does.
     try:
@@ -891,8 +893,14 @@ async def create_custom_skill(request: Request, body: CustomSkillCreateRequest, 
     try:
         storage = get_or_new_skill_storage(app_config=config)
         skill_name = storage.validate_skill_name(body.name)
-        if storage.custom_skill_exists(skill_name) or storage.public_skill_exists(skill_name):
+        if storage.custom_skill_exists(skill_name):
             raise SkillAlreadyExistsError(f"Skill '{skill_name}' already exists")
+        # A custom skill may carry the name of a built-in skill: that is the
+        # supported way to customise a built-in.  The copy replaces the
+        # built-in only for its owner (and the users it is shared with), so it
+        # never hides the built-in skill from the rest of the deployment.
+        # This mirrors the archive installer, which likewise only rejects a
+        # name that is already taken by a custom skill.
 
         content = body.content or _build_default_skill_content(skill_name, body.description.strip(), body.allowed_tools)
         storage.validate_skill_markdown_content(skill_name, content)
@@ -1151,6 +1159,7 @@ async def list_custom_skill_files(
                 skill_name=skill_name,
                 user_id=user_id,
                 share_repo=share_repo,
+                config=config,
             )
             if not allowed:
                 raise
@@ -1484,11 +1493,39 @@ async def _write_custom_skill_support_file(
 
 
 @router.get("/skills/custom/{skill_name}/file", response_model=CustomSkillFileContentResponse, summary="Read Custom Skill File")
-async def read_custom_skill_file(skill_name: str, path: str, config: AppConfig = Depends(get_config)) -> CustomSkillFileContentResponse:
+async def read_custom_skill_file(
+    skill_name: str,
+    path: str,
+    request: Request,
+    config: AppConfig = Depends(get_config),
+    share_repo: SkillShareRepository | None = Depends(get_optional_skill_share_repo),
+) -> CustomSkillFileContentResponse:
+    """Read one file of a custom skill the caller may read.
+
+    Owners (and admins) may read their own skill; a sharee may read the
+    shared skill read-only.  Everything else answers 404 so the files of
+    another user's skill are never exposed.
+    """
     try:
         skill_name = skill_name.replace("\r\n", "").replace("\n", "")
         storage = get_or_new_skill_storage(app_config=config)
-        content = storage.read_custom_skill_file(skill_name, path)
+        try:
+            content = storage.read_custom_skill_file(skill_name, path)
+        except FileNotFoundError:
+            # The storage gate only admits the owner (or a deployment without
+            # caller scoping).  A sharee may still read *this* skill read-only,
+            # and admins may inspect any skill; both are proven server-side.
+            auth = await _resolve_auth(request)
+            user_id = None if auth.user is None else str(getattr(auth.user, "id", None))
+            allowed = _is_admin_auth(auth) or await is_shared_with_caller(
+                skill_name=skill_name,
+                user_id=user_id,
+                share_repo=share_repo,
+                config=config,
+            )
+            if not allowed:
+                raise
+            content = storage.read_custom_skill_file(skill_name, path, shared_read=True)
         normalized_path = path.replace("\\", "/").lstrip("/")
         return CustomSkillFileContentResponse(path=normalized_path, content=content)
     except FileNotFoundError as e:
@@ -2174,7 +2211,7 @@ async def update_skill(
         if skill is None:
             # A skill shared *to* the caller exists but is read-only; answer 403
             # (not the misleading 404 the owner-isolated storage would imply).
-            if await is_shared_with_caller(skill_name=skill_name, user_id=caller_id, share_repo=share_repo):
+            if await is_shared_with_caller(skill_name=skill_name, user_id=caller_id, share_repo=share_repo, config=config):
                 raise skill_not_owned_error(skill_name)
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
 

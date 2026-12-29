@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import {
+  collectInvalidServerBinaryPaths,
+  collectInvalidServerPaths,
+  collectServerSubSkillDirs,
   convertWorkspaceDraftToServerDraft,
   deleteLocalDraft,
+  findWorkspaceSkillMdPath,
   getLocallyEditedPaths,
+  hasSameDraftContent,
   isReadableSkillServerFile,
+  isValidServerSkillPath,
   loadLocalDraft,
   markLocalFileEdited,
   mergeServerEntriesIntoDraft,
+  publishLocalDraft,
   saveLocalDraft,
   workspaceDirectoryToServerPath,
   workspacePathToServerPath,
@@ -115,9 +122,154 @@ test("convertWorkspaceDraftToServerDraft skips invalid server directories", () =
   );
 
   expect(serverDraft.directories).toEqual([]);
-  expect(serverDraft.files).toEqual({
-    "custom/foo.md": "x",
-  });
+  // A file outside the allowed support directories would make the whole
+  // publish fail with an opaque 400, so it is dropped here and reported by
+  // collectInvalidServerPaths.
+  expect(serverDraft.files).toEqual({});
+});
+
+test("collectInvalidServerPaths reports files that cannot live in a skill", () => {
+  const invalid = collectInvalidServerPaths(
+    {
+      skillName: "demo",
+      directories: [],
+      files: {
+        "skills/SKILL.md": "body",
+        "skills/demo/scripts/tool.py": "print(1)",
+        "skills/demo/iteration-1/benchmark.json": "{}",
+        "skills/demo/docs/notes.md": "notes",
+      },
+    },
+    "demo",
+  );
+
+  expect(invalid).toEqual([
+    "iteration-1/benchmark.json",
+    "docs/notes.md",
+  ]);
+});
+
+test("collectInvalidServerPaths reports a nested SKILL.md", () => {
+  const invalid = collectInvalidServerPaths(
+    {
+      skillName: "demo",
+      directories: [],
+      files: {
+        "skills/demo/SKILL.md": "body",
+        "skills/demo/skills/run-eval/SKILL.md": "name: run-eval",
+      },
+    },
+    "demo",
+  );
+
+  // The gateway refuses a nested SKILL.md: it would be a copy of a body.
+  expect(invalid).toEqual(["skills/run-eval/SKILL.md"]);
+});
+
+test("findWorkspaceSkillMdPath picks the body of the named skill", () => {
+  // A sub-skill carries its own SKILL.md; the parent body must still win.
+  expect(
+    findWorkspaceSkillMdPath({
+      skillName: "demo",
+      directories: [],
+      files: {
+        "skills/demo/SKILL.md": "body",
+        "skills/demo/skills/run-eval/SKILL.md": "name: run-eval",
+      },
+    }),
+  ).toBe("skills/demo/SKILL.md");
+
+  expect(
+    findWorkspaceSkillMdPath({
+      skillName: "demo",
+      directories: [],
+      files: {
+        "skills/SKILL.md": "body",
+        "skills/demo/skills/run-eval/SKILL.md": "name: run-eval",
+      },
+    }),
+  ).toBe("skills/SKILL.md");
+});
+
+test("a sub-skill file stays writable once the sub-skill exists", () => {
+  const draft: SkillLocalDraft = {
+    skillName: "demo",
+    directories: [],
+    files: {
+      "skills/demo/SKILL.md": "body",
+      "skills/demo/run-eval/README.md": "# run eval",
+    },
+  };
+
+  // Without the server snapshot the folder is unknown, so the path is
+  // refused like any other top-level folder.
+  expect(collectInvalidServerPaths(draft, "demo")).toEqual([
+    "run-eval/README.md",
+  ]);
+
+  expect(
+    collectInvalidServerPaths(draft, "demo", { subSkillDirs: ["run-eval"] }),
+  ).toEqual([]);
+});
+
+test("collectServerSubSkillDirs reads the sub-skills from a server snapshot", () => {
+  expect(
+    collectServerSubSkillDirs(
+      {
+        skillName: "demo",
+        directories: [],
+        files: {
+          "skills/demo/SKILL.md": "body",
+          "skills/demo/scripts/run.py": "print(1)",
+          "skills/demo/run-eval/README.md": "# run eval",
+          "skills/demo/skills/other/SKILL.md": "name: other",
+        },
+      },
+      "demo",
+    ),
+  ).toEqual(["run-eval", "other"]);
+});
+
+test("publishLocalDraft writes only the root SKILL.md as the skill body", async () => {
+  const writeSkillMd = vi.fn(async () => undefined);
+  const writeFile = vi.fn(async () => undefined);
+
+  await publishLocalDraft(
+    "demo",
+    {
+      skillName: "demo",
+      directories: [],
+      files: {
+        "SKILL.md": "name: demo",
+        "skills/run-eval/SKILL.md": "name: run-eval",
+        "references/guide.md": "guide",
+      },
+    },
+    [],
+    {
+      writeFile,
+      writeSkillMd,
+      createDirectory: async () => undefined,
+      uploadFiles: async () => undefined,
+    },
+  );
+
+  // The nested SKILL.md must not overwrite the skill body.
+  expect(writeSkillMd).toHaveBeenCalledTimes(1);
+  expect(writeSkillMd).toHaveBeenCalledWith("name: demo");
+  expect(writeFile).toHaveBeenCalledWith("references/guide.md", "guide");
+});
+
+test("collectInvalidServerBinaryPaths reports binaries dropped from the publish", () => {
+  const invalid = collectInvalidServerBinaryPaths(
+    [
+      { path: "skills/demo/assets/logo.png", file: new File([], "logo.png") },
+      { path: "skills/demo/docs/diagram.png", file: new File([], "diagram.png") },
+    ],
+    "demo",
+  );
+
+  expect(invalid).toEqual(["docs/diagram.png"]);
 });
 
 test("isReadableSkillServerFile rejects binary skill archives", () => {
@@ -252,3 +404,93 @@ function createEmptyDraftForTest(): SkillLocalDraft {
     files: {},
   };
 }
+
+test('hasSameDraftContent compares the locally edited markers', () => {
+  const base: SkillLocalDraft = {
+    skillName: 'demo',
+    directories: ['skills'],
+    files: { 'skills/SKILL.md': 'body' },
+    editedPaths: ['skills/SKILL.md'],
+  };
+
+  expect(hasSameDraftContent(base, { ...base })).toBe(true);
+
+  // The edited markers protect local edits from the next thread import, so a
+  // change in them must not be swallowed by the "nothing changed" skip.
+  expect(
+    hasSameDraftContent(base, { ...base, editedPaths: ['skills/SKILL.md', 'skills/AGENTS.md'] }),
+  ).toBe(false);
+  expect(hasSameDraftContent(base, { ...base, editedPaths: [] })).toBe(false);
+});
+
+test('hasSameDraftContent compares the display metadata', () => {
+  const base: SkillLocalDraft = {
+    skillName: 'demo',
+    directories: [],
+    files: {},
+    displayName: 'Demo',
+    descriptionZh: 'zh',
+  };
+
+  expect(hasSameDraftContent(base, { ...base })).toBe(true);
+  expect(hasSameDraftContent(base, { ...base, displayName: 'Other' })).toBe(false);
+  expect(hasSameDraftContent(base, { ...base, descriptionZh: 'other' })).toBe(false);
+});
+
+test("collectServerSubSkillDirs ignores a stray top-level folder", () => {
+  // The gateway only accepts a sub-skill that carries its own body, so a
+  // leftover folder must not be treated as a writable sub-skill.
+  expect(
+    collectServerSubSkillDirs(
+      {
+        skillName: "demo",
+        directories: [],
+        files: {
+          "skills/demo/SKILL.md": "body",
+          "skills/demo/logs/run.log": "log line",
+          "skills/demo/output/result.json": "{}",
+        },
+      },
+      "demo",
+    ),
+  ).toEqual([]);
+});
+
+test("collectServerSubSkillDirs accepts a sub-skill with a body", () => {
+  expect(
+    collectServerSubSkillDirs(
+      {
+        skillName: "demo",
+        directories: [],
+        files: {
+          "skills/demo/SKILL.md": "body",
+          "skills/demo/run-eval/README.md": "# run eval",
+        },
+      },
+      "demo",
+    ),
+  ).toEqual(["run-eval"]);
+});
+
+test("isValidServerSkillPath allows the body of a registered sub-skill", () => {
+  // The sub-skill body is a legal file: the gateway accepts it for a
+  // registered sub-skill.
+  expect(
+    isValidServerSkillPath("skills/run-eval/SKILL.md", {
+      subSkillDirs: ["run-eval"],
+    }),
+  ).toBe(true);
+  expect(
+    isValidServerSkillPath("run-eval/SKILL.md", {
+      subSkillDirs: ["run-eval"],
+    }),
+  ).toBe(true);
+
+  // A nested copy of the parent skill is still refused.
+  expect(
+    isValidServerSkillPath("skills/run-eval/SKILL.md", { subSkillDirs: [] }),
+  ).toBe(false);
+  expect(
+    isValidServerSkillPath("nested/dir/SKILL.md", { subSkillDirs: ["nested"] }),
+  ).toBe(false);
+});

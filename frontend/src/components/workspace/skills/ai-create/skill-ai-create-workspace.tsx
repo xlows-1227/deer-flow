@@ -83,6 +83,8 @@ import {
   loadLocalDraft,
   markLocalFileEdited,
   mergeServerEntriesIntoDraft,
+  collectInvalidServerBinaryPaths,
+  collectInvalidServerPaths,
   publishLocalDraft,
   readLocalFileContent,
   remapPathUnderPrefix,
@@ -867,7 +869,9 @@ export function SkillAiCreateWorkspace({
       }
 
       if (customSkills.some((skill) => skill.name === skillName)) {
-        toast.error(`技能「${skillName}」已存在，请修改 name 后重试`);
+        toast.error(
+          `技能「${skillName}」已存在。若对话中已创建该技能，请到技能管理中打开它继续编辑；否则请修改 SKILL.md 里的 name 后重试。`,
+        );
         return;
       }
 
@@ -876,6 +880,19 @@ export function SkillAiCreateWorkspace({
         skillName,
       );
       setLocalDraft(draftForPublish);
+
+      const skippedPaths = [
+        ...collectInvalidServerPaths(draftForPublish, skillName),
+        ...collectInvalidServerBinaryPaths(binaryFiles, skillName),
+      ];
+      if (skippedPaths.length > 0) {
+        const folders = Array.from(
+          new Set(skippedPaths.map((path) => path.split("/")[0] ?? path)),
+        );
+        toast.warning(
+          `以下内容不属于技能目录规范，发布时已忽略：${folders.join("、")}。技能目录只支持 SKILL.md、README.md / AGENTS.md 以及 scripts/、references/、templates/、assets/、skills/ 子目录。`,
+        );
+      }
 
       const serverDraft = convertWorkspaceDraftToServerDraft(
         draftForPublish,
@@ -909,16 +926,27 @@ export function SkillAiCreateWorkspace({
         content: skillMdForServer,
       });
 
-      await publishLocalDraft(skillName, serverDraft, serverBinaries, {
-        writeFile: (path, content) =>
-          writeCustomSkillFile(skillName, path, content).then(() => undefined),
-        writeSkillMd: (content) =>
-          updateSkill({ skillName, content }).then(() => undefined),
-        createDirectory: (path) =>
-          createCustomSkillDirectory(skillName, path).then(() => undefined),
-        uploadFiles: (entries) =>
-          uploadCustomSkillFiles(skillName, entries).then(() => undefined),
-      });
+      try {
+        await publishLocalDraft(skillName, serverDraft, serverBinaries, {
+          writeFile: (path, content) =>
+            writeCustomSkillFile(skillName, path, content).then(() => undefined),
+          writeSkillMd: (content) =>
+            updateSkill({ skillName, content }).then(() => undefined),
+          createDirectory: (path) =>
+            createCustomSkillDirectory(skillName, path).then(() => undefined),
+          uploadFiles: (entries) =>
+            uploadCustomSkillFiles(skillName, entries).then(() => undefined),
+        });
+      } catch (error) {
+        // The skill record already exists at this point, so a bare 400 would
+        // let the user believe nothing was published and then hit “技能已存在”
+        // on retry. Say explicitly what state the skill is in.
+        throw new Error(
+          `技能「${skillName}」已创建，但部分文件未写入：${
+            error instanceof Error ? error.message : String(error)
+          }。请到技能管理中打开该技能补齐缺失文件，或删除后重新发布。`,
+        );
+      }
       await enableSkillMutation({
         skillName,
         enabled: true,

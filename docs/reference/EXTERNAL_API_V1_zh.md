@@ -168,7 +168,7 @@ Conversation 是对外稳定的会话资源。其内部 Thread ID 不会暴露�
 | `external_conversation_id` | string | 否 | `null` | 1～256 字符；外部系统自己的会话或业务 ID |
 | `agent` | string | 否 | `lead_agent` | 1～128 字符；仅字母、数字、下划线和连字符 |
 | `default_skill` | string | 否 | `null` | 当前 API Key 可用的 Skill；作为该 Conversation 的默认 Skill |
-| `metadata` | object | 否 | `{}` | 外部系统自定义 JSON 元数据，编码后不超过 32 KB |
+| `metadata` | object | 否 | `{}` | 外部系统自定义 JSON 元数据，编码后不超过 32 KB；这是**会话属性**的来源，会被注入模型上下文（键序即优先级，超限时按前缀裁剪，详见 `docs/reference/SKILL_CONVERSATION_ATTRIBUTES_zh.md`） |
 
 当提供 `external_conversation_id` 时，`用户 + source + external_conversation_id` 必须唯一。建议使用该组合建立外部业务对象与 DeerFlow Conversation 的稳定映射。
 
@@ -210,6 +210,21 @@ curl -X POST "${DEERFLOW_BASE_URL}/api/v1/external/conversations" \
 
 外部系统必须持久化 `conversation_id`，后续 Run 通过该 ID 继续会话。
 
+当 `metadata` 里的会话属性无法完整注入模型上下文时，响应会多出 `attributes_dropped`：
+
+```json
+{
+  "conversation_id": "conv_8a726cd00ec54a14ad9a8a065f31d82f",
+  "attributes_dropped": {
+    "over_ceiling": 8,
+    "unusable": 0,
+    "inside_values": 0
+  }
+}
+```
+
+三个计数分别是：`over_ceiling` 超出键数或长度上限而被整键丢弃的个数，`unusable` 键名过长或值类型不可用而完全无法携带的个数，`inside_values` 键本身保留、但值内部有条目被丢弃的个数。属性全部放得下时该字段不出现。
+
 ## 7. 查询 Conversation
 
 ### `GET /api/v1/external/conversations/{conversation_id}`
@@ -238,7 +253,7 @@ Run 表示一次异步 Agent 执行。同一 Conversation 的 Run 会复用已�
 | `message` | string | 是 | - | 1～200,000 字符，不能全为空白 |
 | `skill` | string | 否 | Conversation 的 `default_skill` | 只覆盖本次 Run，不修改 Conversation |
 | `mode` | string | 否 | `standard` | `standard`、`thinking`、`pro`、`ultra` 或 `flash` |
-| `metadata` | object | 否 | `{}` | 本次 Run 的外部自定义 JSON 元数据，编码后不超过 32 KB |
+| `metadata` | object | 否 | `{}` | 本次 Run 的外部自定义 JSON 元数据，编码后不超过 32 KB；只随 Run 留存，**不会**注入模型上下文 |
 
 Skill 选择优先级：
 

@@ -10,6 +10,8 @@ import {
   buildSkillDraftChanges,
   filterSkillEditSessions,
   normalizeDraftForSkillEditor,
+  planSkillChangeWrites,
+  type SkillDraftChange,
   type SkillEditSessionSummary,
 } from "@/components/workspace/skills/editor/skill-editor-utils";
 
@@ -43,6 +45,73 @@ describe("buildSkillDraftChanges", () => {
     ]);
     expect(changes[0]?.before).toBe("old skill");
     expect(changes[0]?.after).toBe("new skill");
+  });
+});
+
+describe("planSkillChangeWrites", () => {
+  const change = (
+    path: string,
+    type: SkillDraftChange["type"],
+  ): SkillDraftChange => ({
+    path,
+    type,
+    before: type === "added" ? null : "old",
+    after: type === "deleted" ? null : "new",
+  });
+
+  test("skips root-level scripts and unknown top-level directories", () => {
+    const plan = planSkillChangeWrites(
+      [
+        change("skills/SKILL.md", "modified"),
+        change("skills/scripts/run.py", "added"),
+        change("skills/README.md", "added"),
+        change("skills/probe_programs.py", "added"),
+        change("skills/docs/guide.md", "added"),
+      ],
+      "demo",
+    );
+
+    expect(plan.writable.map((item) => item.path)).toEqual([
+      "skills/SKILL.md",
+      "skills/scripts/run.py",
+      "skills/README.md",
+    ]);
+    expect(plan.skipped.map((item) => item.path)).toEqual([
+      "skills/probe_programs.py",
+      "skills/docs/guide.md",
+    ]);
+    expect(plan.skippedServerPaths).toEqual([
+      "probe_programs.py",
+      "docs/guide.md",
+    ]);
+  });
+
+  test("never filters deletions so they keep their previous behaviour", () => {
+    const plan = planSkillChangeWrites(
+      [change("skills/verify_fix.py", "deleted")],
+      "demo",
+    );
+
+    expect(plan.writable.map((item) => item.path)).toEqual([
+      "skills/verify_fix.py",
+    ]);
+    expect(plan.skipped).toEqual([]);
+    expect(plan.skippedServerPaths).toEqual([]);
+  });
+
+  test("skips paths of a named skill folder that fall outside the layout", () => {
+    const plan = planSkillChangeWrites(
+      [
+        change("skills/demo/references/notes.md", "added"),
+        change("skills/demo/mnt/skills/x.md", "added"),
+      ],
+      "demo",
+    );
+
+    expect(plan.writable.map((item) => item.path)).toEqual([
+      "skills/demo/references/notes.md",
+    ]);
+    expect(plan.skippedServerPaths).toEqual(["mnt/skills/x.md"]);
   });
 });
 
@@ -184,6 +253,7 @@ describe("convertWorkspaceDraftToServerDraft", () => {
         files: {
           "skills/github-repo-analyzer/SKILL.md": "name: github-repo-analyzer",
           "skills/github-repo-analyzer/test_root.html": "<root />",
+          "skills/github-repo-analyzer/README.md": "# readme",
           "skills/github-repo-analyzer/scripts/repo_analyzer.py": "print('x')",
           "skills/github-repo-analyzer/skills/evals/test.html": "<html />",
         },
@@ -194,17 +264,35 @@ describe("convertWorkspaceDraftToServerDraft", () => {
     expect(serverDraft.files).toEqual({
       "SKILL.md": "name: github-repo-analyzer",
       // Root-level files stay at the skill root: relocating them under
-      // "skills/" created nested copies. The gateway rejects unsupported
-      // root paths itself.
-      "test_root.html": "<root />",
+      // "skills/" created nested copies. Only the two root files the gateway
+      // accepts (README.md / AGENTS.md) survive; any other root file would
+      // make the publish fail with an opaque 400.
+      "README.md": "# readme",
       "scripts/repo_analyzer.py": "print('x')",
-      "skills/evals/test.html": "<html />",
     });
-    expect(serverDraft.directories).toEqual([
-      "scripts",
-      "skills",
-      "skills/evals",
-    ]);
+    // `skills/<sub>/` only accepts a sub-skill that already exists on the
+    // server, so an unknown folder is dropped together with its directory.
+    expect(serverDraft.directories).toEqual(["scripts", "skills"]);
+  });
+
+  test("keeps files of a sub-skill that exists on the server", () => {
+    const serverDraft = convertWorkspaceDraftToServerDraft(
+      {
+        skillName: "demo",
+        directories: ["skills", "skills/demo", "skills/demo/skills"],
+        files: {
+          "skills/demo/SKILL.md": "name: demo",
+          "skills/demo/skills/run-eval/README.md": "# run eval",
+        },
+      },
+      "demo",
+      { subSkillDirs: ["run-eval"] },
+    );
+
+    expect(serverDraft.files).toEqual({
+      "SKILL.md": "name: demo",
+      "skills/run-eval/README.md": "# run eval",
+    });
   });
 });
 

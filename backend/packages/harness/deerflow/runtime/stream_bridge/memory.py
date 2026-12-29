@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 _DEFAULT_OVERFLOW_WARNING_WINDOW_SECONDS = 60.0
+_DEFAULT_FINISHED_CAPACITY = 2000
+_DEFAULT_FINISHED_TTL_SECONDS = 3600.0
 
 
 def _resolve_heartbeat_interval(heartbeat_interval: float | None) -> float:
@@ -136,13 +139,49 @@ class MemoryStreamBridge(StreamBridge):
         *,
         queue_maxsize: int = 256,
         overflow_warning_window_seconds: float = _DEFAULT_OVERFLOW_WARNING_WINDOW_SECONDS,
+        finished_capacity: int = _DEFAULT_FINISHED_CAPACITY,
+        finished_ttl_seconds: float = _DEFAULT_FINISHED_TTL_SECONDS,
     ) -> None:
         self._maxsize = queue_maxsize
         self._streams: dict[str, _RunStream] = {}
         self._counters: dict[str, int] = {}
         self._overflow_limiter = _OverflowWarningLimiter(window_seconds=overflow_warning_window_seconds)
+        self._finished_capacity = max(1, int(finished_capacity))
+        self._finished_ttl_seconds = max(0.0, float(finished_ttl_seconds))
+        # Tombstones for runs whose buffer has been released.  A late joiner
+        # must be able to distinguish "already finished, nothing left to
+        # replay" (immediate END) from "never started on this worker, wait for
+        # a producer".  ``RunManager`` status cannot answer that: the worker
+        # writes the terminal status *before* ``publish_end`` and ``cleanup``,
+        # so status and event visibility are not atomic.
+        self._finished: OrderedDict[str, float] = OrderedDict()
 
     # -- helpers ---------------------------------------------------------------
+
+    def _mark_finished(self, run_id: str) -> None:
+        now = time.monotonic()
+        self._finished[run_id] = now
+        self._finished.move_to_end(run_id)
+        self._prune_finished(now)
+
+    def _prune_finished(self, now: float) -> None:
+        ttl = self._finished_ttl_seconds
+        while self._finished:
+            oldest_run_id, finished_at = next(iter(self._finished.items()))
+            if ttl <= 0 or now - finished_at <= ttl:
+                break
+            self._finished.popitem(last=False)
+        while len(self._finished) > self._finished_capacity:
+            self._finished.popitem(last=False)
+
+    def _is_finished(self, run_id: str) -> bool:
+        finished_at = self._finished.get(run_id)
+        if finished_at is None:
+            return False
+        if self._finished_ttl_seconds > 0 and time.monotonic() - finished_at > self._finished_ttl_seconds:
+            self._finished.pop(run_id, None)
+            return False
+        return True
 
     def _get_or_create_stream(self, run_id: str) -> _RunStream:
         if run_id not in self._streams:
@@ -198,7 +237,19 @@ class MemoryStreamBridge(StreamBridge):
         heartbeat_interval: float | None = None,
     ) -> AsyncIterator[StreamEvent]:
         interval = _resolve_heartbeat_interval(heartbeat_interval)
-        stream = self._get_or_create_stream(run_id)
+        # Both facts are sampled without an ``await`` in between; ``cleanup``
+        # likewise writes the tombstone before dropping the buffer, so a
+        # subscriber can never observe "neither live nor finished".
+        stream = self._streams.get(run_id)
+        if stream is None and self._is_finished(run_id):
+            # The run already ended and its buffer is gone: nothing can be
+            # replayed, so close the stream instead of waiting forever.
+            yield END_SENTINEL
+            return
+        if stream is None:
+            # Unknown run (producer not started yet, or created on another
+            # worker): keep waiting for events as before.
+            stream = self._get_or_create_stream(run_id)
         async with stream.condition:
             next_offset = self._resolve_start_offset(stream, last_event_id)
 
@@ -230,9 +281,13 @@ class MemoryStreamBridge(StreamBridge):
     async def cleanup(self, run_id: str, *, delay: float = 0) -> None:
         if delay > 0:
             await asyncio.sleep(delay)
+        # Tombstone first, then drop the buffer, with no await in between: the
+        # pair must be atomic with respect to ``subscribe``'s existence check.
+        self._mark_finished(run_id)
         self._streams.pop(run_id, None)
         self._counters.pop(run_id, None)
 
     async def close(self) -> None:
         self._streams.clear()
         self._counters.clear()
+        self._finished.clear()

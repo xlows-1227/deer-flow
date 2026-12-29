@@ -480,6 +480,10 @@ export const zhCN: Translations = {
       grantsHighRiskConfirmDescription: (capability, connector) =>
         `${connector} 的「${capability}」可触达系统目录、导出结果或执行通用动作。`,
       grantsHighRiskConfirmAction: "仍然授予",
+      grantsHighRiskRevokeTitle: "确认撤销高危能力？",
+      grantsHighRiskRevokeDescription: (count, connector) =>
+        `本次操作将从 ${connector} 撤销 ${count} 项已授予的高危能力。`,
+      grantsHighRiskRevokeAction: "仍然撤销",
       grantsMatrixPermissionColumn: "权限项",
       grantsMatrixSelectAll: (connector) => `全选 ${connector} 的全部能力`,
       grantsMatrixToggleRow: (capability) =>
@@ -868,6 +872,7 @@ export const zhCN: Translations = {
     skillInstallTooltip: "安装技能并使其可在 DeerFlow 中使用",
     toolCallOmitted: (count: number) => `执行了 ${count} 条工具调用`,
     toolCallOmittedDetail: "以下内容为模型内部工具调用摘要",
+    emptyReplyHint: "本次没有生成可显示的回复（模型可能尝试调用工具但未成功）。请重试或换一种问法。",
     expandToolCalls: "展开详情",
     collapseToolCalls: "收起",
   },
@@ -1033,6 +1038,7 @@ export const zhCN: Translations = {
       empty: "暂无自定义模型。添加后可在聊天中使用。",
       addModel: "添加模型",
       editModel: "编辑模型",
+      deleteModel: "删除模型",
       formDescription:
         "选择 OpenAI 或 Anthropic 协议。模型名称在您的账户内必须唯一。",
       name: "名称",

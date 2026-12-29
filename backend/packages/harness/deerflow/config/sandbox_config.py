@@ -1,4 +1,8 @@
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from deerflow.config.lenient_numeric import apply_numeric_fallback
 
 
 class VolumeMountConfig(BaseModel):
@@ -69,14 +73,19 @@ class SandboxConfig(BaseModel):
     )
     max_sandboxes_per_user: int | None = Field(
         default=None,
+        ge=1,
         description=(
             "Maximum sandboxes one user may occupy at the same time (default: 3). "
             "When reached, that user's oldest idle sandboxes are reclaimed first; "
-            "only that user's new sandbox is rejected. Other users are unaffected."
+            "only that user's new sandbox is rejected. Other users are unaffected. "
+            "The count covers the sandboxes of the current gateway process, so a "
+            "deployment with several worker processes allows the configured value "
+            "per process."
         ),
     )
     max_containers: int | None = Field(
         default=None,
+        ge=1,
         description=(
             "Global protection line for tracked sandbox containers "
             "(default: max(2 * replicas, 8)). Reaching it triggers forced reconciliation "
@@ -183,10 +192,29 @@ class SandboxConfig(BaseModel):
             "with a hint to use bash/python or to split the file. Set to 0 to disable the guard."
         ),
     )
+    write_file_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=0,
+        description=(
+            "Single files larger than this many bytes are rejected by the write_file tool before the write happens, "
+            "so a runaway generation cannot fill the sandbox disk. Set to 0 to disable the guard."
+        ),
+    )
     ls_output_max_chars: int = Field(
         default=20000,
         ge=0,
         description="Maximum characters to keep from ls tool output. Output exceeding this limit is head-truncated. Set to 0 to disable truncation.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fall_back_on_invalid_numbers(cls, data: Any) -> Any:
+        """Keep an invalid numeric value from stopping the process at startup.
+
+        A mistyped size or limit in ``config.yaml`` must not make the whole
+        gateway unbootable: the key falls back to its default and the problem
+        is logged, so the deployment stays up with a safe value.
+        """
+        return apply_numeric_fallback(cls, data, label="sandbox")
 
     model_config = ConfigDict(extra="allow")

@@ -7,6 +7,7 @@ import {
   createImportScheduler,
   createRequestGate,
   importThreadOutputsIntoDraft,
+  isExcludedImportPath,
   isImportableSandboxPath,
   MAX_IMPORT_TEXT_BYTES,
   MAX_IMPORT_TEXT_KEEP_BYTES,
@@ -185,6 +186,59 @@ describe("collectThreadOutputSandboxPaths", () => {
         "/mnt/user-data/workspace/project/_vendor/openpyxl/a.py",
       ),
     ).toBe(false);
+  });
+
+  test("excludes dot files and dot directories", () => {
+    const paths = collectThreadOutputSandboxPaths({
+      messages: [],
+      artifacts: [],
+      sandboxFiles: [
+        {
+          path: "/mnt/user-data/workspace/demo/.security-scan.json",
+          name: ".security-scan.json",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+        {
+          path: "/mnt/user-data/workspace/demo/probe/.pytest_cache/v.json",
+          name: "v.json",
+          size: 1,
+          modified_at: 1,
+          source: "workspace",
+        },
+        {
+          path: "/mnt/user-data/outputs/demo/probe_programs.py",
+          name: "probe_programs.py",
+          size: 1,
+          modified_at: 1,
+          source: "outputs",
+        },
+      ],
+    });
+
+    expect(paths).toEqual(["/mnt/user-data/outputs/demo/probe_programs.py"]);
+  });
+});
+
+describe("isExcludedImportPath", () => {
+  test("rejects dot segments anywhere in the path", () => {
+    expect(
+      isExcludedImportPath("/mnt/user-data/outputs/demo/.security-scan.json"),
+    ).toBe(true);
+    expect(isExcludedImportPath("outputs/demo/.venv/lib/site.py")).toBe(true);
+    expect(isExcludedImportPath("outputs\\demo\\.git\\config")).toBe(true);
+    expect(isExcludedImportPath("outputs/demo/probe/.cache/run.json")).toBe(
+      true,
+    );
+  });
+
+  test("keeps ordinary files and the scripts directory", () => {
+    expect(isExcludedImportPath("outputs/demo/SKILL.md")).toBe(false);
+    expect(isExcludedImportPath("outputs/demo/scripts/verify_fix.py")).toBe(
+      false,
+    );
+    expect(isExcludedImportPath("outputs/demo/probe_programs.py")).toBe(false);
   });
 });
 

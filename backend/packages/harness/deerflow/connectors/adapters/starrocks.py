@@ -16,6 +16,9 @@ class StarRocksConnectorAdapter(BaseMySQLProtocolDatabaseAdapter):
     # statement; rely on the SQL guard plus the account-level gate, which the
     # registry turns ON by default for ``account_privileges`` engines.
     read_only_enforcement = "account_privileges"
+    # StarRocks' sql_mode has no NO_BACKSLASH_ESCAPES / ANSI_QUOTES flags and
+    # rejects the MySQL session statement, so the mode pin does not apply.
+    pins_session_sql_mode = False
 
     def normalize_type(self, value: Any) -> str | None:
         if value is None:

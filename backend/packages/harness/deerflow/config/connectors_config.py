@@ -14,6 +14,10 @@ class ConnectorDatabaseDefaultPolicyConfig(BaseModel):
     max_rows: int = Field(default=10000, ge=1)
     statement_timeout_ms: int = Field(default=30000, ge=1)
     require_limit: bool = Field(default=True)
+    # Platform-wide account gate: when true, every database connector must use
+    # an account the server reports as read-only.  The switch merges sticky-OR,
+    # so a narrower connector/grant layer can only turn it on, never off.
+    require_read_only_account: bool = Field(default=False)
 
 
 class ConnectorDefaultPolicyConfig(BaseModel):

@@ -5,9 +5,12 @@ Two subcommands:
     check  Print what OCR backends are actually available. Never installs anything.
     run    Run the best available backend and print the extracted text.
 
-Backend priority (preinstalled first):
-    1. tesseract binary (CLI)          -- no Python dependency needed
-    2. rapidocr_onnxruntime            -- models ship inside the wheel (no runtime download)
+Backend priority:
+    1. rapidocr_onnxruntime            -- the only backend preinstalled in the image;
+                                          models ship inside the wheel (no runtime download)
+    2. tesseract binary (CLI)          -- NOT preinstalled; only usable when the binary
+                                          already exists, and only via an explicit
+                                          `--backend tesseract`
     3. pytesseract importable but no tesseract binary -> reported as unusable
 
 The enhanced sandbox image (`deer-flow-sandbox:enhanced`, built from
@@ -46,13 +49,27 @@ def _install_allowed(args: argparse.Namespace) -> bool:
     return os.environ.get(INSTALL_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _rapidocr_hint() -> str:
-    """Actionable message for the not-preinstalled case (no install attempted)."""
-    return (
+def _rapidocr_hint(include_install: bool = False) -> str:
+    """Conclusion-only message for the not-preinstalled case (no install attempted).
+
+    Default output deliberately names no install command and no image tag: an
+    actionable "run this next" line gets copied by the model as if it were the
+    task. The install path is only shown when runtime install was explicitly
+    opted into (or the caller asked for verbose diagnostics).
+    """
+    summary = (
         "rapidocr_onnxruntime is not preinstalled in this sandbox image. "
-        "Use the enhanced image (deer-flow-sandbox:enhanced, built via `make build-sandbox`). "
-        f"Runtime download is off by default; enable it with --allow-install or {INSTALL_ENV}=1 "
-        f"(needs network, may take minutes and time out): python -m pip install {RAPIDOCR_PIN}"
+        "Do not install packages, switch backends, or convert the image to ASCII/character art to "
+        "guess at the text; take the no-OCR path instead (vision-capable model, clearer image, or "
+        "the pasted text)."
+    )
+    if not include_install:
+        return summary
+    return (
+        summary
+        + f" (diagnostics: runtime install is opt-in only, --allow-install or {INSTALL_ENV}=1, "
+        f"which runs `python -m pip install {RAPIDOCR_PIN}`; it needs network and may take minutes. "
+        "The supported fix is the enhanced image deer-flow-sandbox:enhanced, which preinstalls the wheel.)"
     )
 
 
@@ -112,32 +129,36 @@ def detect() -> dict[str, object]:
 
 
 def _recommended(found: dict[str, object]) -> str:
-    if found.get("tesseract_binary"):
-        return "tesseract"
+    # rapidocr first: it is the only backend the image ships. tesseract only
+    # counts when the binary is already there (never the case in the image).
     if found.get("rapidocr_onnxruntime"):
         return "rapidocr"
+    if found.get("tesseract_binary"):
+        return "tesseract"
     return "none"
 
 
-def cmd_check(_args: argparse.Namespace) -> int:
+def cmd_check(args: argparse.Namespace) -> int:
     found = detect()
-    print(f"tesseract_binary={found['tesseract_binary'] or 'none'}")
-    if found["tesseract_binary"]:
-        print(f"tesseract_version={found['tesseract_version']}")
-        print(f"tesseract_langs={','.join(found['tesseract_langs']) or 'none'}")
-    for module in ("pytesseract", "rapidocr_onnxruntime", "paddleocr", "easyocr", "PIL"):
-        print(f"module_{module}={'yes' if found[module] else 'no'}")
-    if found["pytesseract"] and not found["tesseract_binary"]:
-        print("note=pytesseract module present but unusable (tesseract binary missing)")
-    # Proves whether the preinstalled path applies; no install happens either way.
+    # The first line is what the model copies, so it must be the verdict.
+    print(f"recommended_backend={_recommended(found)}")
     if found["rapidocr_onnxruntime"]:
         print(f"rapidocr_source=preinstalled path={found['rapidocr_path']}")
     elif found["rapidocr_error"]:
         print(f"rapidocr_source=broken error={found['rapidocr_error']}")
     else:
-        print(f"rapidocr_source=missing hint={_rapidocr_hint()}")
-    print(f"install_allowed={'yes' if _install_allowed(_args) else 'no'} (env {INSTALL_ENV}=1 or --allow-install)")
-    print(f"recommended_backend={_recommended(found)}")
+        print(f"rapidocr_source=missing next={_rapidocr_hint()}")
+    print(f"install_allowed={'yes' if _install_allowed(args) else 'no'} (env {INSTALL_ENV}=1 or --allow-install)")
+    if _install_allowed(args) or getattr(args, "verbose", False):
+        print(f"install_hint={_rapidocr_hint(include_install=True)}")
+    for module in ("pytesseract", "rapidocr_onnxruntime", "paddleocr", "easyocr", "PIL"):
+        print(f"module_{module}={'yes' if found[module] else 'no'}")
+    print(f"tesseract_binary={found['tesseract_binary'] or 'none'}")
+    if found["tesseract_binary"]:
+        print(f"tesseract_version={found['tesseract_version']}")
+        print(f"tesseract_langs={','.join(found['tesseract_langs']) or 'none'}")
+    if found["pytesseract"] and not found["tesseract_binary"]:
+        print("note=pytesseract module present but unusable (tesseract binary missing)")
     return 0
 
 
@@ -160,7 +181,10 @@ def _install_rapidocr() -> None:
 def _run_tesseract(image: Path, lang: str | None) -> str:
     exe = shutil.which("tesseract")
     if not exe:
-        raise RuntimeError("tesseract binary disappeared")
+        raise RuntimeError(
+            "tesseract binary is not present in this image and tesseract is never preinstalled here; "
+            "do not apt-get install it. Use the rapidocr backend or the no-OCR path."
+        )
     available = _tesseract_langs(exe)
     chosen = ""
     if lang:
@@ -259,6 +283,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-install",
         action="store_true",
         help=f"report the install switch as enabled (same as {INSTALL_ENV}=1); never installs here",
+    )
+    check.add_argument(
+        "--verbose",
+        action="store_true",
+        help="also print the opt-in runtime install command (hidden from the default report)",
     )
     check.set_defaults(func=cmd_check)
 

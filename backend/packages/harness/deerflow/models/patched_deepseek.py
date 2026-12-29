@@ -29,6 +29,12 @@ class PatchedChatDeepSeek(ChatDeepSeek):
     request payload.
     """
 
+    # Multiplier applied to the heuristic token estimate used when the
+    # provider exposes no usable tokenizer.  Mirrors
+    # ``app_config.token_usage.heuristic_scale`` so quota preflight and the
+    # reported usage agree.
+    heuristic_scale: float = 1.0
+
     @classmethod
     def is_lc_serializable(cls) -> bool:
         return True
@@ -73,7 +79,7 @@ class PatchedChatDeepSeek(ChatDeepSeek):
                 separators=(",", ":"),
             )
             envelope_tokens = (4 * len(messages)) + (8 * len(tools or ())) + 3
-            return estimate_text_tokens(canonical) + envelope_tokens
+            return estimate_text_tokens(canonical, scale=self.heuristic_scale) + envelope_tokens
 
     def _get_request_payload(
         self,

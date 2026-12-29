@@ -35,7 +35,19 @@ async function readErrorDetail(
   fallback: string,
 ): Promise<string> {
   const error = await response.json().catch(() => ({ detail: fallback }));
-  return error.detail ?? fallback;
+  const detail = error?.detail;
+  if (typeof detail === "string") {
+    return detail;
+  }
+  // 结构化错误（如上传 413 的 image_too_large）把面向用户的文案放在 message 中，
+  // 直接返回对象会让 toast 显示 [object Object]。
+  if (detail && typeof detail === "object") {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === "string") {
+      return message;
+    }
+  }
+  return fallback;
 }
 
 /**

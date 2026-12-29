@@ -7,7 +7,7 @@ stable identifier yet.  A unique constraint on ``(skill_name, owner_user_id,
 shared_with_user_id)`` prevents duplicate share grants and powers
 idempotent PUT writes.
 
-See ``docs/design/2026-06-15-skill-sharing-permissions-design-v2.md``
+See ``docs/design/2026-06-15-skill-sharing-permissions-design.md``（修订版 v2 一节）
 §权限矩阵 for the permission semantics that build on top of this table.
 """
 

@@ -735,7 +735,19 @@ export function MessageList_({
               (m) => isAiMessage(m) && getToolCalls(m).length > 0,
             );
             const visibleCount = hasAnyConcreteToolCalls ? 0 : count;
-            return { count: visibleCount, toolNames, cleaned, hasAnyContent: combinedRawContent.trim().length > 0 };
+            const cleanedEmpty = cleaned.trim().length === 0;
+            return {
+              count: visibleCount,
+              toolNames,
+              cleaned,
+              hasAnyContent: combinedRawContent.trim().length > 0,
+              // 内容全是 [工具调用: xxx] 占位标记、且没有真实工具卡片可展示：
+              // strip 之后是空气泡，改为一句可理解的状态提示，避免"空白回复"。
+              showEmptyHint:
+                combinedRawContent.trim().length > 0 &&
+                cleanedEmpty &&
+                !hasAnyConcreteToolCalls,
+            };
           })();
           return (
             <div key={`group-${groupKey}`} className="w-full max-w-[52rem]">
@@ -757,6 +769,12 @@ export function MessageList_({
                   className="mb-4"
                 />
               )}
+              {processingContent.showEmptyHint &&
+                !(thread.isLoading && isLastGroup) && (
+                  <div className="mb-4 rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-sm text-muted-foreground">
+                    {t.toolCalls.emptyReplyHint}
+                  </div>
+                )}
               {isLastGroup && thread.isLoading && (
                 <StreamingIndicator className="mb-1 mt-1" />
               )}

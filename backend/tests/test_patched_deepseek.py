@@ -200,3 +200,57 @@ def test_positional_fallback_when_count_differs():
 
     assistant_msg = next(m for m in payload["messages"] if m["role"] == "assistant")
     assert assistant_msg["reasoning_content"] == "My reasoning"
+
+# ---------------------------------------------------------------------------
+# heuristic_scale plumbing (D-9)
+# ---------------------------------------------------------------------------
+
+
+def test_heuristic_scale_changes_the_fallback_token_estimate():
+    """The quota-preflight estimate honours the configured heuristic scale."""
+    messages = [
+        SystemMessage(content="You are concise."),
+        HumanMessage(content="Hello"),
+    ]
+
+    unscaled = _make_model(model="kimi-for-coding")
+    scaled = _make_model(model="kimi-for-coding", heuristic_scale=2.0)
+
+    base_count = unscaled.get_num_tokens_from_messages(messages)
+    scaled_count = scaled.get_num_tokens_from_messages(messages)
+
+    assert scaled_count > base_count
+
+
+def test_factory_propagates_configured_heuristic_scale():
+    """create_chat_model applies app_config.token_usage.heuristic_scale."""
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.token_usage_config import TokenUsageConfig
+    from deerflow.models import factory as factory_module
+
+    cfg = AppConfig(
+        models=[
+            ModelConfig(
+                name="ds",
+                display_name="ds",
+                description=None,
+                use="langchain_deepseek:ChatDeepSeek",
+                model="deepseek-reasoner",
+                supports_thinking=False,
+                supports_reasoning_effort=False,
+                supported_reasoning_efforts=None,
+                when_thinking_enabled=None,
+                when_thinking_disabled=None,
+                thinking=None,
+                supports_vision=False,
+            )
+        ],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        token_usage=TokenUsageConfig(enabled=True, heuristic_scale=1.5),
+    )
+
+    instance = factory_module.create_chat_model(name="ds", app_config=cfg, attach_tracing=False)
+
+    assert instance.heuristic_scale == 1.5

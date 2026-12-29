@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import re
 import threading
 import time
 from collections import Counter
@@ -11,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, override
+from uuid import uuid4
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -22,6 +25,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.errors import GraphBubbleUp
 
+from deerflow.agents.middlewares.display_markers import strip_display_tool_markers
 from deerflow.agents.middlewares.empty_assistant_guard import (
     EmptyAssistantMessageError,
     EmptyAssistantOutputTruncatedError,
@@ -131,6 +135,254 @@ _STREAM_EVENT_CONTENT_BLOCK_TYPES = frozenset(
         "ping",
     }
 )
+
+# 展示层占位标记，例如 ``[工具调用: query_database]`` / ``[工具调用已省略]``。
+# 它们只是给前端/出站通道看的，绝不能出现在发往模型的历史里——模型会模仿这些
+# 标记，把它们当成"答案"再吐回来，从而形成"空回复/假工具调用"的死循环。
+# 标记的正则与剥离逻辑集中在 ``display_markers`` 模块里共享。
+_DISPLAY_TOOL_NAMES_RE = re.compile(r"\[工具调用:\s*([^\]]+)\]")
+
+
+def _coerce_tool_args(raw: Any) -> dict[str, Any] | None:
+    """Return ``raw`` as a JSON object, or ``None`` if it is not one."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _restored_tool_call_id(message: Any, index: Any, position: int) -> str:
+    """Return an id for a reconstructed tool call.
+
+    The id must be unique across the whole conversation, not only inside one
+    message: a provider rejects a request that carries the same ``tool_use``
+    id twice, and an id that only encodes the position inside the message
+    repeats in the next turn (the first turn of a conversation restores
+    ``toolu_restored_0_0`` again and again).  The turn is therefore salted
+    with the message id when the provider supplied one, and with a random
+    suffix otherwise.
+    """
+    message_id = getattr(message, "id", None)
+    if isinstance(message_id, str) and message_id:
+        salt = re.sub(r"[^A-Za-z0-9_-]", "", message_id)[:32]
+    else:
+        salt = uuid4().hex[:12]
+    index_part = "" if index is None else f"{index}_"
+    return f"toolu_restored_{salt}_{index_part}{position}"
+
+
+def _restore_tool_calls_from_markers(
+    message: Any,
+    content: list[Any],
+    delta_by_index: dict[Any, list[str]],
+    existing: list[dict[str, Any]],
+) -> Any:
+    """网关未发 ``tool_use`` 起始块时的兜底重建。
+
+    只处理"确实有 ``input_json_delta`` 且能解析成 JSON 对象"的情况——否则宁可
+    不动，避免把模型正文里出现的标记误判成工具调用。工具名取自
+    ``[工具调用: name]`` 文本块，参数取自 ``input_json_delta`` 块。
+
+    名字与参数按**出现位置**配对，而不是各自排序后按下标硬凑：网关可能乱序
+    发事件，模型也可能把多个调用名一次性列在正文里。按位置配对时，
+    ``delta`` 之前最早的未使用标记才是它对应的工具；``delta`` 之前没有标记
+    时，才回退到紧随其后的第一个标记。名字与参数对不上时宁可少重建一个，
+    也不能把参数安到错的工具上。
+    """
+    if existing:
+        return message
+
+    # 标记文本按出现顺序收集；同名标记不去重——模型可能对同一个工具调用多次。
+    markers: list[tuple[int, str]] = []
+    for position, block in enumerate(content):
+        if isinstance(block, dict) and block.get("type") == "text":
+            for match in _DISPLAY_TOOL_NAMES_RE.finditer(block.get("text") or ""):
+                for raw_name in match.group(1).split(","):
+                    name = raw_name.strip()
+                    if name:
+                        markers.append((position, name))
+    if not markers:
+        return message
+
+    # 每个 index 的首次出现位置 = 该次工具调用在流中的起点。
+    first_position_by_index: dict[Any, int] = {}
+    for position, block in enumerate(content):
+        if isinstance(block, dict) and block.get("type") == "input_json_delta":
+            first_position_by_index.setdefault(block.get("index"), position)
+
+    # 参数组按流中出现顺序排列（``delta_by_index`` 的插入顺序即首次出现顺序）。
+    arg_groups: list[tuple[Any, dict[str, Any]]] = []
+    for index, pieces in delta_by_index.items():
+        args = _coerce_tool_args("".join(pieces))
+        if args is None:
+            # The arguments did not arrive as a JSON object, so the call cannot
+            # be rebuilt.  Log it: otherwise the tool call disappears from the
+            # turn without a trace.
+            logger.warning(
+                "Skipped a reconstructed tool call: the arguments of index %r are not a JSON object",
+                index,
+            )
+            continue
+        arg_groups.append((index, args))
+    if not arg_groups:
+        return message
+
+    used_markers: set[int] = set()
+    restored: list[dict[str, Any]] = []
+    for position, (index, args) in enumerate(arg_groups):
+        delta_position = first_position_by_index.get(index, position)
+        marker_index, name = _pick_marker_for_delta(markers, used_markers, delta_position)
+        if marker_index < 0:
+            # 没有任何标记可对应：宁可不重建，也不把参数安到错的工具上。
+            logger.warning(
+                "Skipped a reconstructed tool call: no display marker names the arguments of index %r",
+                index,
+            )
+            continue
+        used_markers.add(marker_index)
+        restored.append(
+            {
+                "name": name,
+                "args": args,
+                "id": _restored_tool_call_id(message, index, position),
+                "type": "tool_call",
+            }
+        )
+
+    if not restored:
+        return message
+
+    logger.warning(
+        "Reconstructed %d streamed tool call(s) from input_json_delta + display "
+        "marker names (gateway omitted the tool_use start block)",
+        len(restored),
+    )
+    try:
+        message.tool_calls = restored
+        return message
+    except Exception:  # pydantic model may reject in-place assignment
+        return message.model_copy(update={"tool_calls": restored})
+
+
+def _pick_marker_for_delta(
+    markers: list[tuple[int, str]],
+    used: set[int],
+    delta_position: int,
+) -> tuple[int | None, str]:
+    """Pick the display marker that belongs to the tool call at *delta_position*.
+
+    The marker that belongs to a tool call is the one the model wrote for it:
+    the earliest marker that is still unused and appears before the call, or —
+    when the model wrote the markers after the calls — the first marker that
+    follows the call.  ``(-1, "")`` means no marker is available.
+    """
+    before = [
+        (index, position, name)
+        for index, (position, name) in enumerate(markers)
+        if index not in used and position <= delta_position
+    ]
+    if before:
+        index, _position, name = min(before, key=lambda item: item[1])
+        return index, name
+    after = [
+        (index, position, name)
+        for index, (position, name) in enumerate(markers)
+        if index not in used
+    ]
+    if after:
+        index, _position, name = min(after, key=lambda item: item[1])
+        return index, name
+    return -1, ""
+
+
+def restore_streamed_tool_calls(message: Any) -> Any:
+    """重建流式聚合过程中丢失的 ``tool_calls``。
+
+    ``langchain_anthropic`` 只有在仍记得对应的 ``content_block_start(tool_use)``
+    事件时，才会把 ``input_json_delta`` 转成 ``tool_call_chunk``。Anthropic 兼容
+    网关（例如 Qwen 的 ``/apps/anthropic``）有时会漏发/乱序该 start 事件：
+    partial_json 仍被拼进 ``content``（独立的 ``input_json_delta`` 块，或合并进
+    ``tool_use`` 块的 ``partial_json`` 字段），但 ``tool_calls`` 始终为空——工具
+    一次都没执行，且没有任何报错。
+
+    本函数从内容块里把参数重新拼出来并回填 ``tool_calls``。它只做补全：已存在
+    的调用（按 id 判断）不会被重复添加。
+    """
+    if not isinstance(message, AIMessage):
+        return message
+    content = getattr(message, "content", None)
+    if not isinstance(content, list):
+        return message
+
+    existing = [tc for tc in (getattr(message, "tool_calls", None) or []) if isinstance(tc, dict)]
+    existing_ids = {tc.get("id") for tc in existing if tc.get("id")}
+
+    delta_by_index: dict[Any, list[str]] = {}
+    tool_use_blocks: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type == "input_json_delta":
+            partial = block.get("partial_json")
+            if isinstance(partial, str):
+                delta_by_index.setdefault(block.get("index"), []).append(partial)
+        elif block_type == "tool_use":
+            tool_use_blocks.append(block)
+
+    if not tool_use_blocks:
+        # 网关连 tool_use 起始块都没发：参数仍在 input_json_delta 里，工具名只能
+        # 从模型模仿输出的 ``[工具调用: name]`` 文本块里取。已有真实调用时不动。
+        return _restore_tool_calls_from_markers(
+            message, content, delta_by_index, existing
+        )
+
+    restored = list(existing)
+    for position, block in enumerate(tool_use_blocks):
+        name = block.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        tool_id = block.get("id")
+        if isinstance(tool_id, str) and tool_id in existing_ids:
+            continue
+
+        # 优先取合并后的 partial_json，其次取独立的 input_json_delta 块。
+        raw_args: Any = block.get("partial_json")
+        if not isinstance(raw_args, str) or not raw_args.strip():
+            pieces = delta_by_index.get(block.get("index"))
+            raw_args = "".join(pieces) if pieces else None
+        args = _coerce_tool_args(raw_args)
+        if args is None:
+            args = _coerce_tool_args(block.get("input"))
+        if args is None:
+            continue
+
+        call_id = tool_id if isinstance(tool_id, str) and tool_id else _restored_tool_call_id(message, None, position)
+        if call_id in existing_ids:
+            continue
+        restored.append({"name": name, "args": args, "id": call_id, "type": "tool_call"})
+        existing_ids.add(call_id)
+
+    if len(restored) == len(existing):
+        return message
+    logger.warning(
+        "Reconstructed %d streamed tool call(s) whose arguments arrived as "
+        "input_json_delta but were not assembled into tool_calls",
+        len(restored) - len(existing),
+    )
+    try:
+        message.tool_calls = restored
+        return message
+    except Exception:  # pydantic model may reject in-place assignment
+        return message.model_copy(update={"tool_calls": restored})
 
 
 # 面向用户的失败文案。抛出 LLMCallFailedError 时，worker 会把 run 置为
@@ -400,7 +652,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         *,
         anthropic: bool,
         current_turn_index: int | None = None,
-    ) -> tuple[list[Any], Counter[str], list[int], Counter[str]]:
+    ) -> tuple[list[Any], Counter[str], list[int], Counter[str], Counter[str]]:
         """Drop content blocks that must never be replayed in a request.
 
         Streaming events (``input_json_delta`` and friends) are always invalid.
@@ -408,14 +660,24 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         dropped as well.  Messages are copied, so the caller's list — and the
         checkpoint it came from — is never mutated.
 
-        Returns the cleaned messages plus three diagnostics: per-type drop
-        counts, the affected message indices, and — separately — the image
-        blocks dropped from the *current turn*, which callers must treat as a
-        hard failure instead of a silent downgrade.
+        Returns the cleaned messages plus four diagnostics: per-type drop
+        counts, the affected message indices, the image blocks dropped from the
+        *current turn* (callers must treat those as a hard failure instead of a
+        silent downgrade), and the historical image references that were
+        replaced with a ``view_image`` pointer.
+
+        A ``file_path`` part is a sandbox-local reference no provider can
+        resolve: Anthropic rejects it via the whitelist, OpenAI-compatible
+        endpoints answer 400 ``invalid part type: file_path``.  For the latter,
+        historical turns are replaced with a readable text pointer, while the
+        current turn keeps its existing fate (with vision the image was already
+        materialised upstream; otherwise failing loudly).  The Anthropic
+        whitelist behaviour is left untouched.
         """
         dropped: Counter[str] = Counter()
         dropped_indices: list[int] = []
         dropped_current_turn_images: Counter[str] = Counter()
+        replaced_historical_images: Counter[str] = Counter()
         cleaned: list[Any] = []
         for index, message in enumerate(messages):
             content = getattr(message, "content", None)
@@ -423,6 +685,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 cleaned.append(message)
                 continue
             kept: list[Any] = []
+            replaced_any = False
             for block in content:
                 block_type = block.get("type") if isinstance(block, dict) else None
                 unrequestable = isinstance(block_type, str) and (
@@ -431,8 +694,28 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         anthropic
                         and block_type not in _ALLOWED_ANTHROPIC_CONTENT_BLOCK_TYPES
                     )
+                    or (
+                        not anthropic
+                        and block_type == "file_path"
+                        and _is_image_block(block, block_type)
+                    )
                 )
                 if unrequestable:
+                    if (
+                        not anthropic
+                        and index != current_turn_index
+                        and block_type == "file_path"
+                    ):
+                        from deerflow.agents.middlewares.file_path_image_middleware import (
+                            historical_image_reference,
+                        )
+
+                        reference = historical_image_reference(str(block.get("path") or ""))
+                        if reference is not None:
+                            kept.append(reference)
+                            replaced_historical_images[block_type] += 1
+                            replaced_any = True
+                            continue
                     dropped[block_type] += 1
                     if index == current_turn_index and _is_image_block(block, block_type):
                         dropped_current_turn_images[block_type] += 1
@@ -440,12 +723,27 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         dropped_indices.append(index)
                     continue
                 kept.append(block)
-            if len(kept) == len(content):
+            if not replaced_any and len(kept) == len(content):
                 cleaned.append(message)
                 continue
             copy = getattr(message, "model_copy", None)
             cleaned.append(copy(update={"content": kept}) if callable(copy) else message)
-        return cleaned, dropped, dropped_indices, dropped_current_turn_images
+        return cleaned, dropped, dropped_indices, dropped_current_turn_images, replaced_historical_images
+
+    @staticmethod
+    def _strip_display_tool_markers(message: Any) -> Any:
+        """从发往模型的消息里移除 ``[工具调用: …]`` 展示标记。
+
+        标记是展示层产物，却被写进了历史消息内容里；模型看到后会把它们当成
+        输出格式模仿，导致下一轮只回 ``[工具调用: xxx]`` 而不真正调用工具。
+        这里只在**请求副本**上剥离，绝不修改 checkpoint，因此不影响已存数据。
+
+        剥离对所有消息类型生效：工具结果里回显的标记、以及以 HumanMessage
+        形式落盘的压缩摘要同样会把标记重新喂回模型。只有 assistant 消息允许
+        被剥成空内容（非 assistant 消息剥空后会变成一个空轮次，比留着标记
+        更糟）。
+        """
+        return strip_display_tool_markers(message, allow_empty=isinstance(message, AIMessage))
 
     @staticmethod
     def _filter_request_messages(request: ModelRequest) -> ModelRequest:
@@ -455,7 +753,9 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
 
         1. content blocks that cannot appear in a request body are removed
            (streaming events such as ``input_json_delta``; for Anthropic, any
-           type outside its request whitelist);
+           type outside its request whitelist; for OpenAI-compatible endpoints,
+           historical image ``file_path`` references, which become a text
+           pointer because the provider answers 400 to the raw part);
         2. empty assistant turns are skipped.
 
         The stored history keeps everything, which is what lets an already
@@ -479,13 +779,26 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             thread_id = context.get("thread_id")
         anthropic = LLMErrorHandlingMiddleware._request_targets_anthropic(request)
         current_turn_index = LLMErrorHandlingMiddleware._current_turn_index(messages)
-        cleaned, dropped, dropped_indices, dropped_turn_images = (
+        cleaned, dropped, dropped_indices, dropped_turn_images, replaced_historical = (
             LLMErrorHandlingMiddleware._drop_unrequestable_content_blocks(
                 messages,
                 anthropic=anthropic,
                 current_turn_index=current_turn_index,
             )
         )
+        if replaced_historical:
+            # A historical image reference cannot be replayed on any
+            # OpenAI-compatible endpoint (400 ``invalid part type: file_path``).
+            # It is swapped for a text pointer instead of the whole run failing.
+            logger.warning(
+                "Replaced %d historical image reference(s) with view_image pointer(s) "
+                "in outgoing LLM request (request-only, checkpoint unchanged): types=%s "
+                "total_messages=%d anthropic=%s",
+                sum(replaced_historical.values()),
+                dict(sorted(replaced_historical.items())),
+                len(messages),
+                anthropic,
+            )
         if dropped:
             # Never log block bodies: they may contain user data.
             logger.warning(
@@ -527,6 +840,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 raise LLMCallFailedError(
                     LLM_IMAGE_BLOCK_DROPPED_TEXT, reason="image_block_dropped"
                 )
+        # 展示标记（[工具调用: …]）会被模型模仿并回吐，必须在请求副本里剥掉；
+        # 剥离后仅剩标记的 assistant 轮次会在下面按"空轮次"处理。
+        cleaned = [
+            LLMErrorHandlingMiddleware._strip_display_tool_markers(message)
+            for message in cleaned
+        ]
         filtered = drop_unactionable_assistant_messages(
             cleaned,
             thread_id=str(thread_id) if thread_id else None,
@@ -543,7 +862,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         return request.override(messages=filtered)
 
     @staticmethod
-    def _ensure_response_has_payload(response: ModelCallResult) -> None:
+    def _ensure_response_has_payload(response: ModelCallResult) -> ModelCallResult:
         """Refuse to hand an empty assistant message back to the graph.
 
         ``AIMessage`` responses and the messages inside ``ModelResponse`` all
@@ -551,17 +870,50 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         nor tool calls makes every later request fail with a provider 400
         ("role 'assistant' must not be empty"), so the run must fail before
         that write happens.
+
+        同时把模型"模仿"出来的 ``[工具调用: …]`` 展示标记从响应里剥掉：这类
+        标记本来只该由展示层注入，模型自己吐出来说明它照着历史/上下文模仿了，
+        一旦原样落盘就会在下一轮继续被模仿（死循环）。标记只是重复信息，
+        去掉后徽标仍由 tool_calls 渲染；只剩标记的轮次会被判定为空回复并重试。
         """
         if isinstance(response, AIMessage):
             messages: list[Any] = [response]
+            container: list[Any] | None = None
         else:
             result = getattr(response, "result", None)
             messages = result if isinstance(result, list) else []
-        for message in messages:
-            if isinstance(message, AIMessage) and not ai_message_has_payload(message):
+            container = messages
+        for index, message in enumerate(messages):
+            if not isinstance(message, AIMessage):
+                continue
+            # 修复流式工具调用：Anthropic 兼容网关可能把参数以
+            # input_json_delta 送达却没有并进 tool_calls（见
+            # ``restore_streamed_tool_calls``）。在判定"空回复"之前先补全，
+            # 否则本轮会静默丢失工具调用。补全可能返回一条新的消息
+            # （原消息不允许就地改写），必须把它写回响应里。
+            restored_message = restore_streamed_tool_calls(message)
+            if restored_message is not message:
+                message = restored_message
+                if container is not None:
+                    container[index] = message
+                else:
+                    response = message
+            effective = message
+            # 展示标记不是回答：模型只吐出标记而没有 tool_calls，说明它模仿了
+            # 格式而没有真正调用工具。这种轮次是空的——既不能落盘（标记一旦
+            # 落盘，下一轮会被继续模仿），也必须触发一次重试。
+            stripped = LLMErrorHandlingMiddleware._strip_display_tool_markers(message)
+            if stripped is not message:
+                effective = stripped
+                if container is not None:
+                    container[index] = stripped
+                else:
+                    response = stripped
+            if not ai_message_has_payload(effective):
                 raise EmptyAssistantMessageError(
                     "empty assistant response (no text and no tool calls)"
                 )
+        return response
 
     @staticmethod
     def _response_finish_reason(response: ModelCallResult) -> str | None:
@@ -708,7 +1060,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 ) from exc
             self._record_success()
             try:
-                self._ensure_response_has_payload(response)
+                response = self._ensure_response_has_payload(response)
             except EmptyAssistantMessageError:
                 empty_retry_count += 1
                 self._log_empty_response_diagnostics(response, empty_retry_count)
@@ -805,7 +1157,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 ) from exc
             self._record_success()
             try:
-                self._ensure_response_has_payload(response)
+                response = self._ensure_response_has_payload(response)
             except EmptyAssistantMessageError:
                 empty_retry_count += 1
                 self._log_empty_response_diagnostics(response, empty_retry_count)

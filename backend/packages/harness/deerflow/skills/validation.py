@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from deerflow.skills.parser import (
+    SKILL_FRONTMATTER_RE,
     check_connector_requirement_text,
     parse_allowed_tools,
     parse_connector_requirements,
@@ -48,8 +49,9 @@ def _validate_skill_frontmatter(skill_dir: Path) -> tuple[bool, str, str | None]
     if not content.startswith("---"):
         return False, "No YAML frontmatter found", None
 
-    # Extract frontmatter
-    match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+    # Extract frontmatter.  The same pattern as the parser is used so that a
+    # skill the catalog accepts is also accepted by the storage validation.
+    match = SKILL_FRONTMATTER_RE.match(content)
     if not match:
         return False, "Invalid frontmatter format", None
 

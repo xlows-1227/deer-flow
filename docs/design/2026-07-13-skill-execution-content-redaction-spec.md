@@ -5,9 +5,9 @@
 - 状态：Implemented（代码 Review V2 Passed）
 - 日期：2026-07-13
 - 优先级：P0
-- 关联设计：[`2026-06-15-skill-sharing-permissions-design-v2.md`](./2026-06-15-skill-sharing-permissions-design-v2.md)
+- 关联设计：[`2026-06-15-skill-sharing-permissions-design-v2.md`](2026-06-15-skill-sharing-permissions-design.md#skill-v2)
 - 实施记录：[`../execution/2026-07-13-skill-execution-content-redaction-implementation.md`](../execution/2026-07-13-skill-execution-content-redaction-implementation.md)
-- 代码审查：[`2026-07-13-skill-execution-content-redaction-code-review-v2.md`](./2026-07-13-skill-execution-content-redaction-code-review-v2.md)（初审：[`2026-07-13-skill-execution-content-redaction-code-review.md`](./2026-07-13-skill-execution-content-redaction-code-review.md)）
+- 代码审查：[`2026-07-13-skill-execution-content-redaction-code-review-v2.md`](2026-07-13-skill-execution-content-redaction-code-review.md#red-v2)（初审：[`2026-07-13-skill-execution-content-redaction-code-review.md`](2026-07-13-skill-execution-content-redaction-code-review.md#red-v1)）
 - 影响范围：Agent runtime、RunJournal、StreamBridge、RunEventStore、Gateway 用户可见 API、前端工具执行记录、日志与 tracing
 
 ## 摘要
@@ -576,4 +576,4 @@ Skill 原文是模型执行输入，但不应成为普通用户的工具执行�
 4. 历史 RunEventStore 原文是在读时长期遮蔽，还是后续执行一次性物理清理？
 5. owner 的执行记录是否也始终隐藏 Skill 原文，仅允许通过 Skill 编辑器/内容接口显式查看？
 
-上述五项的初审结论见 [`code-review`](./2026-07-13-skill-execution-content-redaction-code-review.md)；修复后复审结论与合并 checklist 见 [`code-review-v2`](./2026-07-13-skill-execution-content-redaction-code-review-v2.md)。
+上述五项的初审结论见 [`code-review`](2026-07-13-skill-execution-content-redaction-code-review.md#red-v1)；修复后复审结论与合并 checklist 见 [`code-review-v2`](2026-07-13-skill-execution-content-redaction-code-review.md#red-v2)。

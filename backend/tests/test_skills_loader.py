@@ -91,3 +91,133 @@ def test_load_skills_prefers_custom_over_public_with_same_name(tmp_path: Path):
 
     assert shared.category == "custom"
     assert shared.description == "Custom version"
+
+
+def test_load_skills_prefers_canonical_directory_over_nested_copy(tmp_path: Path, caplog):
+    """A nested copy must not silently replace the skill in the canonical folder."""
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "custom" / "llm-eval", "llm-eval", "Canonical skill")
+    _write_skill(skills_root / "custom" / "llm-eval (1)" / "llm-eval" / "9", "llm-eval", "Snapshot copy")
+
+    with caplog.at_level("WARNING"):
+        skills = get_or_new_skill_storage(skills_path=skills_root).load_skills(enabled_only=False)
+
+    evaluated = next(skill for skill in skills if skill.name == "llm-eval")
+    assert evaluated.description == "Canonical skill"
+    assert evaluated.skill_path == "llm-eval"
+    assert "Duplicate skill name" in caplog.text
+
+
+def test_load_skills_prefers_directory_matching_frontmatter_name(tmp_path: Path):
+    """A renamed copy loses against the directory whose name matches the skill."""
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "custom" / "srb-sync-v6", "srb-sync-t", "Renamed copy")
+    _write_skill(skills_root / "custom" / "srb-sync-t", "srb-sync-t", "Canonical copy")
+
+    skills = get_or_new_skill_storage(skills_path=skills_root).load_skills(enabled_only=False)
+    evaluated = next(skill for skill in skills if skill.name == "srb-sync-t")
+
+    assert evaluated.description == "Canonical copy"
+    assert evaluated.skill_path == "srb-sync-t"
+
+
+def test_load_skills_for_caller_keeps_builtin_visible_to_other_callers(tmp_path: Path):
+    """A custom copy of a built-in must only shadow it for the callers that own it."""
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "public" / "shared-skill", "shared-skill", "Public version")
+    _write_skill(skills_root / "custom" / "shared-skill", "shared-skill", "Custom version")
+
+    storage = get_or_new_skill_storage(skills_path=skills_root)
+
+    # The owner reaches the custom copy, which wins over the built-in one.
+    for_owner = storage.load_skills_for_caller(is_visible=lambda skill: True, enabled_only=False)
+    assert [(s.name, s.description) for s in for_owner] == [("shared-skill", "Custom version")]
+
+    # A caller that cannot reach the custom copy keeps seeing the built-in one.
+    for_other = storage.load_skills_for_caller(
+        is_visible=lambda skill: skill.category == "public",
+        enabled_only=False,
+    )
+    assert [(s.name, s.description) for s in for_other] == [("shared-skill", "Public version")]
+
+
+def test_load_skills_for_caller_hides_a_name_nobody_can_see(tmp_path: Path):
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "custom" / "private-skill", "private-skill", "Private version")
+
+    storage = get_or_new_skill_storage(skills_path=skills_root)
+
+    skills = storage.load_skills_for_caller(is_visible=lambda skill: False, enabled_only=False)
+
+    assert skills == []
+
+
+def test_load_skills_reports_a_builtin_override_as_information(tmp_path: Path, caplog):
+    """Customising a built-in is deliberate, so it must not warn on every scan."""
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "public" / "shared-skill", "shared-skill", "Public version")
+    _write_skill(skills_root / "custom" / "shared-skill", "shared-skill", "Custom version")
+
+    with caplog.at_level("WARNING"):
+        get_or_new_skill_storage(skills_path=skills_root).load_skills(enabled_only=False)
+
+    assert not [record for record in caplog.records if "Duplicate skill name" in record.getMessage()]
+
+
+def test_load_skills_logs_directory_name_mismatch_at_info_level(tmp_path: Path, caplog):
+    """A renamed directory is common in existing trees, so it must not warn on
+    every load; only a real name collision raises a warning."""
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "custom" / "renamed-dir", "declared-name", "Body")
+
+    with caplog.at_level("INFO"):
+        skills = get_or_new_skill_storage(skills_path=skills_root).load_skills(enabled_only=False)
+
+    assert {skill.name for skill in skills} == {"declared-name"}
+    assert "stored in directory" in caplog.text
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelname == "WARNING" and "stored in directory" in record.getMessage()
+    ]
+
+
+def test_load_skills_warns_when_frontmatter_is_invalid(tmp_path: Path, caplog):
+    skills_root = tmp_path / "skills"
+    broken = skills_root / "custom" / "broken"
+    broken.mkdir(parents=True)
+    (broken / "SKILL.md").write_text("no frontmatter here\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        skills = get_or_new_skill_storage(skills_path=skills_root).load_skills(enabled_only=False)
+
+    assert skills == []
+    assert "invalid frontmatter" in caplog.text
+
+
+def test_load_skills_reports_a_duplicate_name_once_per_state(tmp_path: Path, caplog):
+    """One scan may run several times per user action; report the collision once.
+
+    The report is kept per process, so a changed tree is reported again.
+    """
+    from deerflow.skills.storage import skill_storage as skill_storage_module
+
+    skill_storage_module._REPORTED_DUPLICATE_SKILLS.clear()
+    skills_root = tmp_path / "skills"
+    _write_skill(skills_root / "custom" / "llm-eval", "llm-eval", "Canonical skill")
+    _write_skill(skills_root / "custom" / "llm-eval (1)" / "llm-eval" / "9", "llm-eval", "Snapshot copy")
+    storage = get_or_new_skill_storage(skills_path=skills_root)
+
+    with caplog.at_level("WARNING"):
+        storage.load_skills(enabled_only=False)
+        storage.load_skills(enabled_only=False)
+
+    assert len([record for record in caplog.records if "Duplicate skill name" in record.getMessage()]) == 1
+
+    # A new copy changes the state, so the collision is reported again.
+    _write_skill(skills_root / "custom" / "llm-eval (1)" / "llm-eval" / "10", "llm-eval", "Another snapshot")
+    with caplog.at_level("WARNING"):
+        storage.load_skills(enabled_only=False)
+
+    assert len([record for record in caplog.records if "Duplicate skill name" in record.getMessage()]) == 2
+    skill_storage_module._REPORTED_DUPLICATE_SKILLS.clear()

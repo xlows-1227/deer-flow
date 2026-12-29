@@ -1200,6 +1200,13 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
     final_kwargs = {**model_settings_from_config, **kwargs}
     model_instance = model_class(**final_kwargs)
 
+    # Models that fall back to the heuristic token estimate must use the same
+    # scale as the token-usage middleware, otherwise quota preflight and the
+    # reported usage disagree.
+    if "heuristic_scale" in getattr(model_class, "model_fields", {}):
+        token_usage = getattr(config, "token_usage", None)
+        model_instance.heuristic_scale = getattr(token_usage, "heuristic_scale", 1.0)
+
     if apply_effort_autolearn:
         _apply_reasoning_effort_autolearn(model_instance, name)
 

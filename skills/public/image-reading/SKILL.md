@@ -62,7 +62,7 @@ python /mnt/skills/public/image-reading/scripts/imgprep.py crop \
 
 ## 分支 B 模型不支持视觉
 
-不要读图，改为把图片转成文字。先检测，再按预装优先选一条路。
+不要读图，改为把图片转成文字。镜像里唯一预装的 OCR 后端是 `rapidocr_onnxruntime`；`tesseract` 不在镜像里，不要尝试安装，也不要在没有二进制时用它。
 
 1. 检测（只读，不安装）：
 
@@ -70,11 +70,15 @@ python /mnt/skills/public/image-reading/scripts/imgprep.py crop \
 python /mnt/skills/public/image-reading/scripts/ocr.py check
 ```
 
-输出里 `recommended_backend` 就是该走的后端。`tesseract` 表示镜像自带命令行 OCR；`rapidocr` 表示已装离线 OCR 包；`none` 表示都没有。
+输出第一行就是 `recommended_backend=`，只信这一行：
 
-同一次 `check` 还会打两行：`rapidocr_source=` 与 `install_allowed=`。`rapidocr_source=preinstalled` 说明命中了增强镜像里预装好的 OCR（正常情况，第 2 步直接跑，不要装任何东西）；`missing` 说明这个镜像是原版、没预装。`install_allowed=no` 是默认值，表示脚本不会尝试任何联网安装。
+- `rapidocr`：正常情况，第 2 步直接跑，不要装任何东西，不要再检测第二遍；
+- `tesseract`：只有 `tesseract_binary=` 是真实路径时才会出现，说明这个镜像是自定义的、自带命令行 OCR。正常镜像不会出现这个值；
+- `none`：没有可用 OCR，直接进分支 C，不要安装、不要换后端再试。
 
-只信 `recommended_backend`：`module_pytesseract=yes` 而 `tesseract_binary=none` 时 pytesseract 其实不可用，脚本会额外打一行 `note=` 提示，此时 `recommended_backend` 仍然是 `none`，不要试图直接 import pytesseract。
+同一份输出里还有：`rapidocr_source=preinstalled`（命中预装，正常情况）或 `rapidocr_source=missing next=...`（原版镜像没预装，`next=` 已经给出结论和该走的路）；`install_allowed=no` 是默认值。`install_hint=` 只在 `--allow-install` 或 `--verbose` 下出现，那是给镜像运维方看的信息，**不是给你的下一步操作**。
+
+`module_pytesseract=yes` 而 `tesseract_binary=none` 时 pytesseract 仍然不可用，脚本会额外打一行 `note=`；此时 `recommended_backend` 不会是 `tesseract`，也不要试图直接 import pytesseract。
 
 2. 按推荐值执行，命令写死，不要自己换参数试：
 
@@ -83,27 +87,23 @@ python /mnt/skills/public/image-reading/scripts/ocr.py run /mnt/user-data/upload
   --lang chi_sim+eng --out /mnt/user-data/workspace/<stem>.txt
 ```
 
-`--lang` 只影响 tesseract；脚本会自动剔除镜像里没有加载的语言包，不会因此失败。
+`--lang` 只影响 `--backend tesseract`；rapidocr 不需要语言参数，脚本会自动剔除镜像里没有加载的语言包，不会因此失败。
 
-3. OCR 已内置，默认不装、不联网。`rapidocr-onnxruntime==1.4.4` 已经烤进 `deer-flow-sandbox:enhanced` 镜像，`run` 直接 import 预装包，不进入任何安装分支。
+3. 统一口径：OCR 已内置，**默认不装、不联网、不换后端**。`rapidocr-onnxruntime==1.4.4` 已经烤进 `deer-flow-sandbox:enhanced` 镜像，`run` 直接 import 预装包，永远不进入安装分支。
 
-只有 `rapidocr_source=missing` 且确实需要现场补齐时，才允许开一次性开关（默认关闭）：给 `run` 加 `--allow-install`，或设 `DEERFLOW_OCR_ALLOW_INSTALL=1`。两者等价于下面这条命令，全流程最多执行一次：
-
-```bash
-python -m pip install rapidocr-onnxruntime==1.4.4
-```
-
-代价必须提前知道：沙箱里跑这条命令是纯联网下载，实测 1.4.4 及其依赖要装约 10 分钟量级，网络受限时会直接超时失败——这正是预装要解决的问题。所以**默认不要开这个开关**，更不要自己绕过它去 `pip install`。装完重跑第 1 步确认 `module_rapidocr_onnxruntime=yes`，再执行第 2 步。
-
-`missing` 且没开开关时，`run` 会在秒级返回 `OCR unavailable: ...` 并给出可操作建议（换 enhanced 镜像），不会再挂到超时。看到这条就按提示换镜像或进分支 C。
+- `recommended_backend=rapidocr`：跑第 2 步，结束。不查版本、不 pip、不 apt-get。
+- `recommended_backend=none` 或 `rapidocr_source=missing`：不安装、不换后端重试，直接进分支 C 给结论。
+- `--allow-install` / `DEERFLOW_OCR_ALLOW_INSTALL=1` 是镜像运维方的开关，不用于读图任务；读图时不加，也不要在它失败后再补第二个候选。它等价于 `python -m pip install rapidocr-onnxruntime==1.4.4`（纯联网下载，实测 10 分钟量级，网络受限直接超时），这正是预装要解决的问题，所以默认口径就是"不装"。
+- 缺依赖时 `run` 会秒级返回 `OCR unavailable: ...`；这是结论，不是"再试一次"的信号。
 
 4. 硬性禁止（出现任一即视为失败操作）：
 
-- 不要在 `rapidocr_source=missing` 时自行 `pip install`，唯一入口是上面那个开关；
-- 不要在 `tesseract / pytesseract / paddleocr / easyocr / rapidocr` 之间循环试装；
-- 不要下载模型权重、不要 `apt-get install`、不要克隆仓库、不要联网临时试库；
+- **禁止把图片转成 ASCII / 字符画 / 逐像素点阵去"猜"文字**。PIL 渲染像素、按亮度拼字符、肉眼对齐猜字都不是 OCR 结果，属于编造内容；OCR 不可用时直接走分支 C；
+- 不要在 `rapidocr_source=missing` 时自行 `pip install`；
+- 不要在 `rapidocr / tesseract / pytesseract / paddleocr / easyocr` 之间循环试装；
+- 不要 `apt-get install`、不要下载模型权重、不要克隆仓库、不要联网临时试库；
 - 不要修改沙箱镜像、不要改后端代码、不要写自定义推理服务；
-- 安装失败不要再换第二个候选，直接进分支 C。
+- 安装或推理失败不要再换第二个候选，直接进分支 C。
 
 5. 回答用户时必须说明：文字由 OCR 提取（可能有个别字符错误），不是模型直接看图；关键数字（金额、编号、日期）建议标注"请核对原图"。
 
@@ -114,7 +114,7 @@ python -m pip install rapidocr-onnxruntime==1.4.4
 - 结论：当前模型（`supports_vision=false`）不能直接看图，运行环境也缺少可用的离线 OCR 工具。
 - 下一步（挑最合适的一条给用户）：切换支持视觉的模型后重发图片；或请用户用文字描述图片关键内容；或请用户把图片里的文字直接粘贴出来。
 
-不要继续装包、不要反复调用 `view_image`、不要拿"路径是否正确"当新假设无限重试。
+不要继续装包、不要反复调用 `view_image`、不要拿"路径是否正确"当新假设无限重试，也不要退化成把图片转成 ASCII / 字符画 / 像素点阵来逐格猜字——猜出来的不是图里的文字，等于编造内容。
 
 ## 什么时候不要读图
 
@@ -133,7 +133,8 @@ python -m pip install rapidocr-onnxruntime==1.4.4
 | `Image file is too large` | 超过 20MB | 先 `resize` 到长边 1280/1600 再读 |
 | `File contents do not match a supported image format` | 文件不是真图片（可能是 HTML 错误页或下载失败的残文件） | 重新获取原图，或改用 `info` 确认类型 |
 | `Image contents are image/jpeg, but file extension indicates image/png` | 扩展名与真实格式不一致 | 用 `resize` 重新编码成正确扩展名后再读 |
-| `recommended_backend=none` | 环境无 OCR | 只允许那一条固定安装命令，失败即分支 C |
+| `recommended_backend=none` | 环境无 OCR（原版镜像没预装 rapidocr） | 直接分支 C 给结论，不安装、不转 ASCII 猜字 |
+| `OCR unavailable: ...` / `OCR failed via tesseract: ...` | 缺依赖或该后端不存在 | 直接分支 C，不要换后端或装包重试 |
 
 ## 平台限制速查（来自后端实现，不要在对话里重新探索）
 
@@ -147,9 +148,9 @@ python -m pip install rapidocr-onnxruntime==1.4.4
 
 - `python` 3.10 + Pillow 12.2 已预装，`imgprep.py` 开箱可用。
 - `convert`（ImageMagick）与 `ffmpeg` 存在，但本案脚本不依赖它们，不需要用它们另造一套缩放流程。
-- `tesseract` 二进制不存在；`pytesseract` 模块即使存在也无法工作，判定以 `recommended_backend` 为准。
-- 增强镜像 `deer-flow-sandbox:enhanced`（由 `docker/sandbox` 构建）已预装 `rapidocr_onnxruntime==1.4.4`，模型随 wheel 一起在镜像层里，跑 OCR 不需要联网；`check` 会显示 `rapidocr_source=preinstalled`。
-- 未加增强层的原版 `all-in-one-sandbox` 镜像没有 `rapidocr_onnxruntime`（`rapidocr_source=missing`），`paddleocr`、`easyocr` 两个镜像都没有（`cv2`、`numpy` 已装）。
-- 沙箱容器可能没有外网；即使有外网，装 `rapidocr-onnxruntime` 也要走 pip 下载（实测 10 分钟量级），所以优先用预装镜像。`rapidocr_source=missing` 且未开 `--allow-install` 时脚本秒级退出并提示换镜像，不会挂到超时。
+- **OCR 后端只有 rapidocr**：增强镜像 `deer-flow-sandbox:enhanced`（由 `docker/sandbox` 构建）已预装 `rapidocr_onnxruntime==1.4.4`，模型随 wheel 一起在镜像层里，跑 OCR 不需要联网；`check` 显示 `rapidocr_source=preinstalled`、`recommended_backend=rapidocr`。
+- `tesseract` 二进制不存在，且镜像从不预装；`pytesseract` 模块即使存在也无法工作。`--backend tesseract` 只留给"镜像里确实装了 tesseract 二进制"的自定义场景，不是默认路径，更不需要为它安装任何东西。
+- 未加增强层的原版 `all-in-one-sandbox` 镜像没有 `rapidocr_onnxruntime`（`rapidocr_source=missing`、`recommended_backend=none`），`paddleocr`、`easyocr` 两个镜像都没有（`cv2`、`numpy` 已装）。这种情况脚本秒级退出并给结论，不会挂到超时，也不该现场装包。
+- 沙箱容器可能没有外网；即使有外网，装 `rapidocr-onnxruntime` 也要走 pip 下载（实测 10 分钟量级），所以口径固定为用预装镜像、不现场安装。
 
 脚本说明见 `scripts/imgprep.py`（info / latest / resize / crop）与 `scripts/ocr.py`（check / run）。前者只依赖标准库与 Pillow；后者在 check 阶段同样只依赖标准库，仅在执行 OCR 时才需要后端。

@@ -39,6 +39,7 @@ import {
   withMessageTimestamp,
   type LoadedRunMessage,
 } from "./query";
+import { threadRunsQueryKey } from "./query/keys";
 import {
   findRunToRejoin,
   isRunFinishedConflictError,
@@ -478,6 +479,12 @@ export function useThreadStream({
           .filter((id): id is string => Boolean(id)),
       );
       void queryClient.invalidateQueries({ queryKey: ["threads", "search"] });
+      // Reconcile with the server once the stream closes: the final checkpoint
+      // is authoritative and may differ from what was streamed (e.g. a run that
+      // ended without any values event).
+      void queryClient.invalidateQueries({
+        queryKey: threadRunsQueryKey(eventThreadId),
+      });
       if (eventThreadId && !isMock) {
         void queryClient.invalidateQueries({
           queryKey: sandboxFilesQueryKey(eventThreadId),
@@ -511,7 +518,7 @@ export function useThreadStream({
         // Nothing left to stop.
       }
       void queryClient.invalidateQueries({
-        queryKey: ["threads", targetThreadId, "history"],
+        queryKey: threadRunsQueryKey(targetThreadId),
       });
       void queryClient.invalidateQueries({
         queryKey: sandboxFilesQueryKey(targetThreadId),
@@ -527,19 +534,32 @@ export function useThreadStream({
   // rejoin (still running) or stop the local stream (run finished).
   const STALE_STREAM_TIMEOUT_MS = 90_000;
   const WATCHDOG_INTERVAL_MS = 30_000;
+  // Consecutive watchdog ticks that observed a stale stream. A single tick can
+  // race a run that is about to be enqueued, so stopping the local stream
+  // requires two consecutive stale observations.
+  const staleTickCountRef = useRef(0);
   useEffect(() => {
     if (!thread.isLoading || isMock) return;
+    staleTickCountRef.current = 0;
     const interval = window.setInterval(() => {
       const lastEvent = lastStreamEventAtRef.current;
       const now = Date.now();
-      if (lastEvent > 0 && now - lastEvent < STALE_STREAM_TIMEOUT_MS) return;
-      const eventThreadId = activeRunThreadIdRef.current;
+      if (lastEvent > 0 && now - lastEvent < STALE_STREAM_TIMEOUT_MS) {
+        staleTickCountRef.current = 0;
+        return;
+      }
+      // After a reload only the stream-creation path (handleStreamStart) writes
+      // activeRunThreadIdRef; without the fallback the watchdog would bail out
+      // on every tick and the spinner would hang forever.
+      const eventThreadId = activeRunThreadIdRef.current ?? onStreamThreadId;
       if (!eventThreadId) return;
       // Each watchdog tick is already spaced 30s apart; the shared attempt
       // budget additionally caps how many rejoin attempts an incident gets.
       if (rejoinAttemptsRef.current >= MAX_REJOIN_ATTEMPTS) {
         return;
       }
+      staleTickCountRef.current += 1;
+      const staleTicks = staleTickCountRef.current;
       void (async () => {
         let joinedRunId: string | undefined;
         try {
@@ -553,12 +573,25 @@ export function useThreadStream({
             joinedRunId = activeRun.run_id;
             rejoinAttemptsRef.current += 1;
             lastStreamEventAtRef.current = Date.now();
+            staleTickCountRef.current = 0;
             await threadRef.current.joinStream(activeRun.run_id);
-          } else {
-            // Run already finished on the backend but our stream hung.
-            // Stop the local stream so isLoading resets to false.
-            await threadRef.current?.stop();
+            return;
           }
+          // Nothing listed as running. Stop only after two consecutive stale
+          // ticks *and* a checkpoint with no queued nodes: runs.list misses
+          // runs the scheduler has not materialised yet, while `next` still
+          // reports pending work.
+          if (staleTicks < 2) return;
+          const state = await apiClient.threads.getState(eventThreadId);
+          if (Array.isArray(state?.next) && state.next.length > 0) {
+            return;
+          }
+          // Run already finished on the backend but our stream hung.
+          // Stop the local stream so isLoading resets to false.
+          await threadRef.current?.stop();
+          void queryClient.invalidateQueries({
+            queryKey: threadRunsQueryKey(eventThreadId),
+          });
         } catch (error) {
           if (isRunFinishedConflictError(error)) {
             await markRunTerminalRef.current(eventThreadId, joinedRunId);
@@ -568,7 +601,7 @@ export function useThreadStream({
       })();
     }, WATCHDOG_INTERVAL_MS);
     return () => window.clearInterval(interval);
-  }, [thread.isLoading, isMock]);
+  }, [thread.isLoading, isMock, onStreamThreadId, queryClient]);
 
   // Re-attach to a still-running backend task when the SSE stream drops
   // (common during long tool calls such as image generation). The SDK only
@@ -613,7 +646,7 @@ export function useThreadStream({
           } else {
             // Run already finished on the backend; refresh the history once.
             void queryClient.invalidateQueries({
-              queryKey: ["threads", streamThreadId, "history"],
+              queryKey: threadRunsQueryKey(streamThreadId),
             });
           }
         } catch (error) {

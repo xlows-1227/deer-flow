@@ -7,7 +7,7 @@ never re-derive sharing authority from the filesystem — it only materialises
 the granted ``SKILL.md`` definitions from their canonical owner directory so
 prompts and per-skill tool policies can see them.
 
-Semantics (see ``docs/design/2026-06-15-skill-sharing-permissions-design-v2.md``):
+Semantics (see ``docs/design/2026-06-15-skill-sharing-permissions-design.md``, 修订版 v2 一节):
 
 * A grant only adds *visibility + authorization* for the recipient.  The
   skill's global ``enabled`` toggle still applies to the owner **and** every
@@ -116,8 +116,25 @@ def resolve_granted_skills(grants: Any, *, app_config: Any | None = None) -> lis
         if not skill_md.exists():
             logger.info("Ignoring skill grant for missing SKILL.md: %s", grant.skill_name)
             continue
+        if not grant.owner_user_id:
+            # Without an owner id the grant cannot be checked against the on-disk
+            # ownership metadata, so it proves nothing: the directory may belong
+            # to a different user (or be a legacy unowned one). The Gateway drops
+            # such rows before handing grants to a run; this is the backstop.
+            logger.warning("Ignoring skill grant without an owner id: %s", grant.skill_name)
+            continue
         on_disk_owner = read_custom_skill_owner(skill_dir)
-        if grant.owner_user_id and on_disk_owner and on_disk_owner.lower() != grant.owner_user_id.lower():
+        # A missing or unreadable owner file means the directory is not provably
+        # owned by the grant owner, so the grant grants nothing. The
+        # owner-isolated storage treats the same directory as inaccessible, and
+        # the grant path must not be more permissive.
+        if not on_disk_owner:
+            logger.warning(
+                "Ignoring skill grant for %s: no readable on-disk owner metadata",
+                grant.skill_name,
+            )
+            continue
+        if on_disk_owner.lower() != grant.owner_user_id.lower():
             logger.warning(
                 "Ignoring skill grant for %s: on-disk owner %s no longer matches grant owner %s",
                 grant.skill_name,
@@ -128,7 +145,7 @@ def resolve_granted_skills(grants: Any, *, app_config: Any | None = None) -> lis
         skill = parse_skill_file(
             skill_md,
             SkillCategory.CUSTOM,
-            owner_user_id=grant.owner_user_id or on_disk_owner or None,
+            owner_user_id=grant.owner_user_id,
         )
         if skill is None:
             logger.warning("Ignoring skill grant for unparsable skill: %s", grant.skill_name)

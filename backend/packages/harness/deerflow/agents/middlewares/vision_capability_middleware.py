@@ -30,6 +30,11 @@ from deerflow.config.paths import VIEWABLE_IMAGE_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
+# Shared error code: the public API rejects the request with this code, the
+# in-band notice carries it as well, so both surfaces report the same
+# condition under the same identifier.
+VISION_UNSUPPORTED_CODE = "vision_not_supported"
+
 
 def _is_image_part(part: Any) -> bool:
     if not isinstance(part, dict):
@@ -45,7 +50,7 @@ def vision_unsupported_notice(model_name: str | None, image_parts: int) -> str:
     """Readable, actionable notice for a non-vision model."""
     label = model_name or "当前模型"
     return (
-        f"[vision_not_supported] 当前模型「{label}」不支持图片识别（supports_vision=false），"
+        f"[{VISION_UNSUPPORTED_CODE}] 当前模型「{label}」不支持图片识别（supports_vision=false），"
         f"本轮附加的 {image_parts} 张图片没有发送给模型。"
         "可选做法：切换到支持视觉的模型后重试；或先用工具/脚本把图片内容转成文字描述再提问；"
         "或请提问人直接描述图片内容。"
@@ -128,4 +133,4 @@ class VisionCapabilityMiddleware(AgentMiddleware[AgentState]):
         return await handler(self._guard(request))
 
 
-__all__ = ["VisionCapabilityMiddleware", "vision_unsupported_notice"]
+__all__ = ["VISION_UNSUPPORTED_CODE", "VisionCapabilityMiddleware", "vision_unsupported_notice"]
