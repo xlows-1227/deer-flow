@@ -290,16 +290,19 @@ def serialize_agent_capabilities(
     )
 
 
-def serialize_agent_conversation(row: dict[str, Any]) -> dict[str, Any]:
+def serialize_agent_conversation(row: dict[str, Any], *, attributes_dropped: dict[str, int] | None = None) -> dict[str, Any]:
     """Serialize the public state of a credential-scoped conversation."""
-    return _finish(
-        {
-            "conversation_id": str(row["conversation_id"]),
-            "status": str(row["status"]),
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-    )
+    payload = {
+        "conversation_id": str(row["conversation_id"]),
+        "status": str(row["status"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+    if attributes_dropped and any(attributes_dropped.values()):
+        # The conversation-level metadata is bounded key by key before it
+        # reaches the model; the caller learns the counts right away.
+        payload["attributes_dropped"] = attributes_dropped
+    return _finish(payload)
 
 
 def _status(value: Any) -> str:
@@ -412,6 +415,17 @@ def sanitize_stream_payload(value: Any, *, event: str | None = None) -> Any:
         "messages",
         "delta",
     }
+    if event == "warning":
+        # A warning carries diagnostics, not content: its code and counters
+        # are safe to expose and are the whole point of the event.  Without
+        # them the public stream would carry an empty warning.
+        allowed |= {
+            "code",
+            "message",
+            "dropped_over_ceiling",
+            "dropped_unusable",
+            "dropped_inside_values",
+        }
     sanitized = {}
     for key, item in value.items():
         if str(key) not in allowed:

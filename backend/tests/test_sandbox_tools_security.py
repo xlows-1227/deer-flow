@@ -1772,3 +1772,99 @@ def test_write_file_tool_rejects_skill_writes_when_skill_evolution_disabled(monk
     assert result.startswith("Error: ")
     assert "skill_evolution.enabled=false" in result
     assert not (skills_root / "custom" / "demo-custom" / "references" / "notes.md").exists()
+
+
+# ---------- write_file size guard (D-3) ----------
+
+
+def test_write_file_tool_rejects_a_file_over_the_size_guard(monkeypatch) -> None:
+    """A runaway write must be refused before it reaches the sandbox."""
+    written: list[tuple[str, str]] = []
+
+    class RecordingSandbox:
+        id = "sandbox-write-size-guard"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            written.append((path, content))
+
+        def get_file_size(self, path: str) -> int | None:
+            return 0
+
+    runtime = SimpleNamespace(state={}, context={"thread_id": "thread-1"}, config={})
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: RecordingSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools._write_file_max_bytes", lambda: 64)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="write a large file",
+        path="/mnt/user-data/workspace/output.txt",
+        content="x" * 200,
+    )
+
+    assert "too large to write" in result
+    assert written == []
+
+
+def test_write_file_tool_allows_a_file_within_the_size_guard(monkeypatch) -> None:
+    written: list[tuple[str, str]] = []
+
+    class RecordingSandbox:
+        id = "sandbox-write-size-ok"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            written.append((path, content))
+
+        def get_file_size(self, path: str) -> int | None:
+            return 0
+
+    runtime = SimpleNamespace(state={}, context={"thread_id": "thread-1"}, config={})
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: RecordingSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools._write_file_max_bytes", lambda: 1024)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="write a small file",
+        path="/mnt/user-data/workspace/output.txt",
+        content="x" * 200,
+    )
+
+    assert result == "OK"
+    assert len(written) == 1
+
+
+def test_write_file_tool_counts_the_existing_size_when_appending(monkeypatch) -> None:
+    """Appending must not grow the file past the guard."""
+    written: list[tuple[str, str]] = []
+
+    class RecordingSandbox:
+        id = "sandbox-write-append-size"
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            written.append((path, content))
+
+        def get_file_size(self, path: str) -> int | None:
+            return 100
+
+    runtime = SimpleNamespace(state={}, context={"thread_id": "thread-1"}, config={})
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: RecordingSandbox())
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    monkeypatch.setattr("deerflow.sandbox.tools.is_local_sandbox", lambda runtime: False)
+    monkeypatch.setattr("deerflow.sandbox.tools._write_file_max_bytes", lambda: 128)
+
+    result = write_file_tool.func(
+        runtime=runtime,
+        description="append to a large file",
+        path="/mnt/user-data/workspace/output.txt",
+        content="x" * 100,
+        append=True,
+    )
+
+    assert "too large to write" in result
+    assert written == []

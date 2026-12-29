@@ -126,8 +126,18 @@ event: messages
 data: {"content": "Hello! I'd be happy to help.", "role": "assistant"}
 
 event: end
-data: {}
+data: {"run_id": "run_...", "thread_id": "thread_...", "status": "completed"}
 ```
+
+**Warning Events:**
+
+A run may carry `warning` events next to the regular ones. They never end the
+run; they tell the client that something was dropped on the way in.
+
+| `code` | Meaning |
+| --- | --- |
+| `unsupported_stream_mode` | A requested stream mode was ignored (see above). |
+| `conversation_attributes_truncated` | The conversation's `client_metadata` did not reach the model complete. `data` carries `dropped_over_ceiling` (keys lost to the key-count / size budget), `dropped_unusable` (keys with an unusable name or value) and `dropped_inside_values` (parts dropped inside a kept value). |
 
 #### Get Run History
 
@@ -402,6 +412,8 @@ Content-Type: multipart/form-data
 
 **Request Body:**
 - `files`: One or more files to upload
+
+A single upload request accepts at most 10 files. When one turn references more than 8 images, only the first 8 reach the model; the remaining ones are listed by name in a notice the model receives. Send fewer images per turn, or split them across turns.
 
 **Response:**
 ```json

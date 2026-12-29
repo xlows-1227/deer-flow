@@ -1,6 +1,7 @@
 """Tests for the in-memory StreamBridge implementation."""
 
 import asyncio
+import json
 import logging
 import re
 
@@ -500,3 +501,332 @@ async def test_overflow_warning_reenabled_after_window(caplog):
     assert len(summaries) == 2
     assert "1 overflow(s)" in summaries[-1]
     assert "latest offset 3" in summaries[-1]
+
+
+# ---------------------------------------------------------------------------
+# Finished-run tombstones
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_cleanup_writes_tombstone_before_dropping_stream(bridge: MemoryStreamBridge):
+    """cleanup() must record the tombstone and release the buffer."""
+    run_id = "run-tombstone-written"
+    await bridge.publish(run_id, "values", {"step": 1})
+
+    await bridge.cleanup(run_id)
+
+    assert run_id not in bridge._streams
+    assert run_id not in bridge._counters
+    assert bridge._is_finished(run_id) is True
+
+
+@pytest.mark.anyio
+async def test_subscribe_after_cleanup_yields_end_immediately(bridge: MemoryStreamBridge):
+    """A joiner arriving after cleanup gets one END frame instead of hanging."""
+    run_id = "run-ended-and-released"
+    await bridge.publish(run_id, "values", {"step": 1})
+    await bridge.publish_end(run_id)
+    await bridge.cleanup(run_id)
+
+    received = []
+
+    async def consume() -> None:
+        async for entry in bridge.subscribe(run_id, heartbeat_interval=30.0):
+            received.append(entry)
+
+    await asyncio.wait_for(consume(), timeout=1.0)
+
+    assert received == [END_SENTINEL]
+
+
+@pytest.mark.anyio
+async def test_subscribe_unknown_run_still_waits_for_producer(bridge: MemoryStreamBridge):
+    """A run that never existed on this worker must keep waiting, not END."""
+    run_id = "run-never-seen"
+    received = []
+
+    async def consume() -> None:
+        async for entry in bridge.subscribe(run_id, heartbeat_interval=0.05):
+            received.append(entry)
+            if entry is END_SENTINEL:
+                return
+
+    task = asyncio.create_task(consume())
+    await asyncio.sleep(0.12)
+    assert task.done() is False, "unknown run must wait for a producer"
+    assert all(entry is HEARTBEAT_SENTINEL for entry in received)
+
+    await bridge.publish(run_id, "values", {"step": 1})
+    await bridge.publish_end(run_id)
+    await asyncio.wait_for(task, timeout=2.0)
+
+    assert received[-1] is END_SENTINEL
+    assert [entry.event for entry in received[:-1] if entry is not HEARTBEAT_SENTINEL] == ["values"]
+
+
+@pytest.mark.anyio
+async def test_retained_stream_replays_before_end_then_tombstone_ends(bridge: MemoryStreamBridge):
+    """The 60s retention window still replays; only cleanup switches to END."""
+    run_id = "run-retained-then-tombstoned"
+    await bridge.publish(run_id, "metadata", {"run_id": run_id})
+    await bridge.publish(run_id, "values", {"step": 1})
+    await bridge.publish_end(run_id)
+
+    retained = []
+    async for entry in bridge.subscribe(run_id, heartbeat_interval=1.0):
+        retained.append(entry)
+    assert [entry.event for entry in retained[:-1]] == ["metadata", "values"]
+    assert retained[-1] is END_SENTINEL
+
+    await bridge.cleanup(run_id)
+
+    assert [entry async for entry in bridge.subscribe(run_id, heartbeat_interval=30.0)] == [END_SENTINEL]
+
+
+@pytest.mark.anyio
+async def test_cleanup_without_publish_end_still_writes_tombstone(bridge: MemoryStreamBridge):
+    """cleanup() alone (worker died mid-run) must still terminate late joiners."""
+    run_id = "run-cleanup-without-end"
+    await bridge.publish(run_id, "values", {"step": 1})
+
+    await bridge.cleanup(run_id)
+
+    assert [entry async for entry in bridge.subscribe(run_id, heartbeat_interval=30.0)] == [END_SENTINEL]
+
+
+@pytest.mark.anyio
+async def test_tombstone_capacity_is_fifo_bounded():
+    """At most ``finished_capacity`` tombstones are retained, oldest first out."""
+    bridge = MemoryStreamBridge(finished_capacity=2)
+
+    for run_id in ("run-1", "run-2", "run-3"):
+        await bridge.cleanup(run_id)
+
+    assert len(bridge._finished) == 2
+    assert bridge._is_finished("run-1") is False
+    assert bridge._is_finished("run-2") is True
+    assert bridge._is_finished("run-3") is True
+
+
+@pytest.mark.anyio
+async def test_tombstone_expires_after_ttl():
+    """A tombstone older than the TTL no longer short-circuits subscribe()."""
+    bridge = MemoryStreamBridge(finished_ttl_seconds=0.05)
+    run_id = "run-tombstone-ttl"
+
+    await bridge.cleanup(run_id)
+    assert bridge._is_finished(run_id) is True
+
+    await asyncio.sleep(0.1)
+
+    assert bridge._is_finished(run_id) is False
+    assert run_id not in bridge._finished
+
+    async def consume() -> None:
+        async for entry in bridge.subscribe(run_id, heartbeat_interval=0.05):
+            if entry is END_SENTINEL:
+                return
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(consume(), timeout=0.3)
+
+
+# ---------------------------------------------------------------------------
+# SSE frames produced by the gateway for a finished run
+# ---------------------------------------------------------------------------
+
+_END_FRAME_KEYS = {"run_id", "thread_id", "status"}
+
+
+class _FakeRequest:
+    """Minimal ``Request`` stand-in for ``sse_consumer``."""
+
+    def __init__(self, headers: dict[str, str] | None = None) -> None:
+        self.headers = dict(headers or {})
+
+    async def is_disconnected(self) -> bool:
+        return False
+
+
+def _parse_frame(frame: str) -> tuple[str | None, object, str | None]:
+    event = data = event_id = None
+    for line in frame.splitlines():
+        if line.startswith("event: "):
+            event = line[len("event: ") :]
+        elif line.startswith("data: "):
+            data = json.loads(line[len("data: ") :])
+        elif line.startswith("id: "):
+            event_id = line[len("id: ") :]
+    return event, data, event_id
+
+
+async def _collect_frames(consumer) -> list[str]:
+    return [frame async for frame in consumer]
+
+
+async def _released_run(bridge, run_manager, *, thread_id: str = "thread-sse-end"):
+    """Create a run that already ended and whose bridge buffer was released."""
+    from deerflow.runtime import RunStatus
+
+    record = await run_manager.create(thread_id)
+    await run_manager.set_status(record.run_id, RunStatus.success)
+    await bridge.publish(record.run_id, "values", {"step": 1})
+    await bridge.publish_end(record.run_id)
+    await bridge.cleanup(record.run_id)
+    return record
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_emits_single_end_frame_for_released_run():
+    """Joining a cleaned-up run closes the stream with exactly one end frame."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import MemoryStreamBridge, RunManager
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await _released_run(bridge, run_manager)
+
+    frames = await asyncio.wait_for(
+        _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+        timeout=2.0,
+    )
+
+    assert len(frames) == 1
+    assert frames[0].startswith("event: end")
+    assert "heartbeat" not in frames[0]
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_end_frame_carries_diagnostics():
+    """The end payload is diagnostic metadata, not a routing signal."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import MemoryStreamBridge, RunManager
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await _released_run(bridge, run_manager, thread_id="thread-diag")
+
+    frames = await asyncio.wait_for(
+        _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+        timeout=2.0,
+    )
+
+    event, data, _event_id = _parse_frame(frames[0])
+    assert event == "end"
+    assert set(data) == _END_FRAME_KEYS
+    assert data["run_id"] == record.run_id
+    assert data["thread_id"] == "thread-diag"
+    assert data["status"] == "success"
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_replays_frames_and_resumes_from_last_event_id():
+    """Retained buffers replay fully; Last-Event-ID resumes without gaps or dupes."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import MemoryStreamBridge, RunManager, RunStatus
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await run_manager.create("thread-replay")
+    await run_manager.set_status(record.run_id, RunStatus.success)
+    await bridge.publish(record.run_id, "metadata", {"run_id": record.run_id})
+    await bridge.publish(record.run_id, "values", {"step": 1})
+    await bridge.publish(record.run_id, "updates", {"step": 2})
+    await bridge.publish_end(record.run_id)
+
+    frames = await asyncio.wait_for(
+        _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+        timeout=2.0,
+    )
+    parsed = [_parse_frame(frame) for frame in frames]
+
+    assert [event for event, _data, _id in parsed] == ["metadata", "values", "updates", "end"]
+    assert all(event_id for _event, _data, event_id in parsed[:3])
+    assert parsed[3][2] is None
+
+    resumed = await asyncio.wait_for(
+        _collect_frames(sse_consumer(bridge, record, _FakeRequest({"Last-Event-ID": parsed[1][2]}), run_manager)),
+        timeout=2.0,
+    )
+    resumed_parsed = [_parse_frame(frame) for frame in resumed]
+
+    assert [event for event, _data, _id in resumed_parsed] == ["updates", "end"]
+    assert resumed_parsed[0][2] == parsed[2][2]
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_two_subscribers_receive_identical_frames():
+    """Two joiners on the same finished run must observe the same frames."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import MemoryStreamBridge, RunManager, RunStatus
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await run_manager.create("thread-concurrent")
+    await run_manager.set_status(record.run_id, RunStatus.success)
+    await bridge.publish(record.run_id, "metadata", {"run_id": record.run_id})
+    await bridge.publish(record.run_id, "values", {"step": 1})
+    await bridge.publish_end(record.run_id)
+
+    first, second = await asyncio.wait_for(
+        asyncio.gather(
+            _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+            _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+        ),
+        timeout=2.0,
+    )
+
+    assert len(first) == 3
+    assert first == second
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_never_ends_stream_based_on_record_status():
+    """A terminal status alone must not close the stream while the run is live."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import MemoryStreamBridge, RunManager, RunStatus
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await run_manager.create("thread-status-only")
+    await run_manager.set_status(record.run_id, RunStatus.success)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+            timeout=0.3,
+        )
+
+    assert record.abort_event.is_set() is False
+
+
+@pytest.mark.anyio
+async def test_sse_consumer_does_not_cancel_run_that_already_finished():
+    """on_disconnect=cancel must not abort a run whose status is already terminal."""
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime import DisconnectMode, MemoryStreamBridge, RunManager, RunStatus
+
+    bridge = MemoryStreamBridge()
+    run_manager = RunManager()
+    record = await run_manager.create("thread-no-cancel", on_disconnect=DisconnectMode.cancel)
+    await run_manager.set_status(record.run_id, RunStatus.success)
+    record.task = asyncio.create_task(asyncio.Event().wait())
+    await bridge.publish(record.run_id, "values", {"step": 1})
+    await bridge.publish_end(record.run_id)
+    await bridge.cleanup(record.run_id)
+
+    try:
+        frames = await asyncio.wait_for(
+            _collect_frames(sse_consumer(bridge, record, _FakeRequest(), run_manager)),
+            timeout=2.0,
+        )
+
+        assert len(frames) == 1
+        assert record.abort_event.is_set() is False
+        assert record.task.cancelled() is False
+    finally:
+        if not record.task.done():
+            record.task.cancel()
+
+

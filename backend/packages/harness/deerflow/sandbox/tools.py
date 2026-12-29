@@ -1647,6 +1647,23 @@ def _read_file_max_bytes() -> int:
         return 5 * 1024 * 1024
 
 
+def _write_file_max_bytes() -> int:
+    """Return the per-file size guard for write_file (0 disables it)."""
+    try:
+        sandbox_cfg = get_app_config().sandbox
+        return sandbox_cfg.write_file_max_bytes if sandbox_cfg else 10 * 1024 * 1024
+    except Exception:
+        return 10 * 1024 * 1024
+
+
+def _write_file_too_large_message(path: str, size: int, limit: int) -> str:
+    return (
+        f"Error: File is too large to write: {path} would be {size:,} bytes "
+        f"(limit {limit:,} bytes). Write the content in smaller chunks "
+        "(for example with `bash`/`python`), or split it into several files."
+    )
+
+
 def _too_large_file_message(path: str, size: int, limit: int) -> str:
     return (
         f"Error: File is too large to load into memory: {path} is {size:,} bytes "
@@ -2126,6 +2143,19 @@ def write_file_tool(
             return "OK"
         sandbox = ensure_sandbox_initialized(runtime)
         ensure_thread_directories_exist(runtime)
+        size_limit = _write_file_max_bytes()
+        if size_limit:
+            content_bytes = len(content.encode("utf-8"))
+            total_bytes = content_bytes
+            if append:
+                try:
+                    existing = _call_sandbox(runtime, lambda sb: sb.get_file_size(path), sandbox)
+                except Exception:  # noqa: BLE001 - the size guard must not break the write
+                    existing = None
+                if isinstance(existing, int) and existing > 0:
+                    total_bytes = existing + content_bytes
+            if total_bytes > size_limit:
+                return _write_file_too_large_message(path, total_bytes, size_limit)
         if is_local_sandbox(runtime):
             thread_data = get_thread_data(runtime)
             validate_local_tool_path(path, thread_data)

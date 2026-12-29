@@ -732,3 +732,84 @@ def test_upload_files_uses_configured_file_count_limit(tmp_path):
             asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=cfg))
 
     assert exc_info.value.status_code == 413
+
+
+# ---------------------------------------------------------------------------
+# Upload-time image size gate (mirrors the 20MB inline image ceiling)
+# ---------------------------------------------------------------------------
+
+MB = 1024 * 1024
+
+
+def _blob_upload(filename: str, size: int, *, declared_size: bool = False) -> UploadFile:
+    data = b"\0" * size
+    return UploadFile(filename=filename, file=BytesIO(data), size=size if declared_size else None)
+
+
+def _run_upload(tmp_path, files):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    with (
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+    ):
+        try:
+            result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=files, config=SimpleNamespace()))
+        except HTTPException as exc:
+            return exc, thread_uploads_dir
+    return result, thread_uploads_dir
+
+
+def test_upload_files_rejects_oversized_png_with_image_too_large(tmp_path):
+    exc, thread_uploads_dir = _run_upload(tmp_path, [_blob_upload("huge.png", 21 * MB)])
+
+    assert isinstance(exc, HTTPException)
+    assert exc.status_code == 413
+    assert exc.detail["code"] == "image_too_large"
+    assert "单图最大支持20MB，请重新上传" in exc.detail["message"]
+    assert exc.detail["filename"] == "huge.png"
+    assert exc.detail["size"] == 21 * MB
+    assert exc.detail["max_size"] == 20 * MB
+    assert list(thread_uploads_dir.iterdir()) == []
+
+
+def test_upload_files_accepts_png_at_and_below_image_ceiling(tmp_path):
+    result, thread_uploads_dir = _run_upload(
+        tmp_path,
+        [_blob_upload("exact.png", 20 * MB, declared_size=True), _blob_upload("small.jpg", 19 * MB)],
+    )
+
+    assert result.success is True
+    assert [info["filename"] for info in result.files] == ["exact.png", "small.jpg"]
+    assert (thread_uploads_dir / "exact.png").stat().st_size == 20 * MB
+    assert (thread_uploads_dir / "small.jpg").stat().st_size == 19 * MB
+
+
+def test_upload_files_keeps_large_spreadsheet_accepted(tmp_path):
+    result, thread_uploads_dir = _run_upload(tmp_path, [_blob_upload("report.xlsx", 50 * MB, declared_size=True)])
+
+    assert result.success is True
+    assert result.files[0]["filename"] == "report.xlsx"
+    assert (thread_uploads_dir / "report.xlsx").stat().st_size == 50 * MB
+
+
+def test_upload_files_image_gate_is_case_insensitive(tmp_path):
+    exc, thread_uploads_dir = _run_upload(tmp_path, [_blob_upload("PHOTO.PNG", 21 * MB, declared_size=True)])
+
+    assert isinstance(exc, HTTPException)
+    assert exc.status_code == 413
+    assert exc.detail["code"] == "image_too_large"
+    assert list(thread_uploads_dir.iterdir()) == []
+
+
+def test_upload_files_rejects_whole_batch_when_one_image_is_oversized(tmp_path):
+    files = [_blob_upload(f"doc_{index}.txt", 8) for index in range(9)]
+    files.insert(4, _blob_upload("huge.png", 21 * MB))
+
+    exc, thread_uploads_dir = _run_upload(tmp_path, files)
+
+    assert isinstance(exc, HTTPException)
+    assert exc.status_code == 413
+    assert exc.detail["code"] == "image_too_large"
+    # No partial success: the nine already-written documents are cleaned up.
+    assert list(thread_uploads_dir.iterdir()) == []

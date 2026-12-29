@@ -1056,6 +1056,13 @@ class AioSandboxProvider(SandboxProvider):
             return local
 
     def _count_user_sandboxes(self, user_id: str) -> int:
+        """Count the sandboxes of *user_id* that this process knows about.
+
+        The ownership map lives in the provider instance, so the quota is
+        counted per gateway process: with several worker processes the
+        effective allowance is the configured value per process.  This is
+        documented on ``max_sandboxes_per_user``.
+        """
         with self._lock:
             return sum(1 for sandbox_id, owner in self._sandbox_owners.items() if owner == user_id)
 

@@ -13,10 +13,12 @@ DATABASE_SCHEMA_INSPECT = "database.schema.inspect"
 DATABASE_EXPORT_RESULT = "database.export.result"
 DATABASE_CONNECT_TEST = "database.connect.test"
 
-# Legacy capability, kept only so old grants and published Release snapshots
-# that still name it keep working. It is no longer in ``CAPABILITY_CATALOG``:
-# ``sample_database_table`` is just ``SELECT * FROM schema.table LIMIT n``, so
-# it is authorized as ``database.query`` (see ``LEGACY_CAPABILITY_ALIASES``).
+# The narrow sampling capability.  Sampling a table is a
+# ``SELECT * FROM schema.table LIMIT n`` with identifier checks, so it adds no
+# restriction over ``database.query`` — but a grant that names *only* this
+# capability must not authorize arbitrary business-data SELECTs.  It therefore
+# stays a capability of its own: ``database.query`` covers it, it covers
+# nothing else.
 DATABASE_TABLE_SAMPLE = "database.table.sample"
 
 ONEDATA_LIST_APIS = "onedata.list_apis"
@@ -25,11 +27,21 @@ ONEDATA_CALL_API = "onedata.call_api"
 
 CONNECTOR_ACTION_GENERIC = "connector.action.generic"
 
-# Retired capability name -> the capability that now covers it. Backward
+# Retired capability name -> the capability that now covers it.  Backward
 # compatibility layer: grants, drafts, and Release snapshots written before
 # the retirement are resolved through this map instead of being rejected.
-LEGACY_CAPABILITY_ALIASES: dict[str, str] = {
-    DATABASE_TABLE_SAMPLE: DATABASE_QUERY,
+#
+# ``database.table.sample`` is deliberately *not* in this map: aliasing it to
+# ``database.query`` would turn a narrow sampling grant into an arbitrary
+# SELECT grant.  The narrow capability is kept instead and the broad one covers
+# it (see ``CAPABILITY_COVERAGE``).
+LEGACY_CAPABILITY_ALIASES: dict[str, str] = {}
+
+# A granted capability covers the requested capabilities listed here.  The
+# relation is one-directional: granting the broad capability covers the narrow
+# one, never the other way round.
+CAPABILITY_COVERAGE: dict[str, frozenset[str]] = {
+    DATABASE_QUERY: frozenset({DATABASE_TABLE_SAMPLE}),
 }
 
 
@@ -38,14 +50,29 @@ def canonical_capability(name: str) -> str:
     return LEGACY_CAPABILITY_ALIASES.get(name, name)
 
 
+def capability_covers(granted: str, requested: str) -> bool:
+    """Whether a granted capability covers a requested one.
+
+    A capability covers itself, and the broad ``database.query`` covers the
+    narrow ``database.table.sample``.  A narrow grant never covers the broad
+    capability.
+    """
+    granted_canonical = canonical_capability(granted)
+    requested_canonical = canonical_capability(requested)
+    if granted_canonical == requested_canonical:
+        return True
+    return requested_canonical in CAPABILITY_COVERAGE.get(granted_canonical, frozenset())
+
+
 def capability_matches(capability: str, candidates: Iterable[str]) -> bool:
     """Return True when ``capability`` is covered by any of ``candidates``.
 
-    Both sides are canonicalized, so a legacy grant naming
-    ``database.table.sample`` authorizes ``database.query`` and vice versa.
+    ``capability`` is the requested capability and ``candidates`` are the
+    granted ones.  Both sides are canonicalized, so a legacy grant naming a
+    retired capability still authorizes its replacement, and the broad
+    ``database.query`` grant covers the narrow sampling capability.
     """
-    target = canonical_capability(capability)
-    return any(canonical_capability(candidate) == target for candidate in candidates)
+    return any(capability_covers(candidate, capability) for candidate in candidates)
 
 
 class ConnectorCapabilityDefinition(BaseModel):
@@ -112,7 +139,6 @@ class DatabasePolicy(BaseModel):
     blocked_tables: list[str] = Field(default_factory=list)
     max_rows: int = Field(default=10000, ge=1)
     statement_timeout_ms: int = Field(default=30000, ge=1)
-    allow_multi_statement: bool = False
     # Row bound. Sticky-OR during merge (a narrower layer cannot disable it), and
     # an explicit oversized LIMIT is shrunk to ``max_rows`` by the SQL guard.
     require_limit: bool = True
@@ -221,6 +247,10 @@ class SqlAnalysis(BaseModel):
     tables: list[str] = Field(default_factory=list)
     business_tables: list[str] = Field(default_factory=list)
     system_catalog_tables: list[str] = Field(default_factory=list)
+    # Tables in whole-server metadata schemas (``mysql``, ``performance_schema``,
+    # ``sys``). They describe the server rather than the connected database, so
+    # they are gated separately from the per-database catalog.
+    server_metadata_tables: list[str] = Field(default_factory=list)
     has_limit: bool = False
     # ``(start, end, rows)`` source span of every numeric LIMIT literal, so an
     # explicit huge LIMIT (``LIMIT 18446744073709551615``) can be shrunk to
@@ -233,6 +263,8 @@ class SqlSafetyResult(BaseModel):
     tables: list[str] = Field(default_factory=list)
     business_tables: list[str] = Field(default_factory=list)
     system_catalog_tables: list[str] = Field(default_factory=list)
+    server_metadata_tables: list[str] = Field(default_factory=list)
     requires_system_catalog: bool = False
+    requires_server_metadata: bool = False
     sql_hash: str
     normalized_preview: str

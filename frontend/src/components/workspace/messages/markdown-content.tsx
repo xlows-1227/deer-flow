@@ -12,6 +12,7 @@ import { untrustedMarkdownPlugins } from "@/core/streamdown";
 import { cn } from "@/lib/utils";
 
 import { CitationLink } from "../citations/citation-link";
+import { applyRenderableLengthCap } from "./markdown-length-cap";
 
 function isExternalUrl(href: string | undefined): boolean {
   return !!href && /^https?:\/\//.test(href);
@@ -26,12 +27,6 @@ export type MarkdownContentProps = {
   components?: MessageResponseProps["components"];
 };
 
-/**
- * 单条消息内容长度上限。LLM 退化时可能生成数万字的重复文本，
- * 完整渲染会导致主线程阻塞。超过此长度时截断并提示用户。
- */
-const MAX_RENDERABLE_CONTENT_LENGTH = 20000;
-
 /** Renders markdown content. */
 export function MarkdownContent({
   content,
@@ -45,11 +40,12 @@ export function MarkdownContent({
     // 流式期间下面会直接渲染原始文本，预处理结果会被丢弃。全文正则
     // （collapseRepeatedPatterns 等）随 content 增长是 O(len)，每个 chunk
     // 跑一遍纯属浪费，故在 loading 时直接跳过。
-    if (isLoading) return content;
-    const text = preprocessMarkdown(content);
-    if (text.length <= MAX_RENDERABLE_CONTENT_LENGTH) return text;
-    const truncated = text.slice(0, MAX_RENDERABLE_CONTENT_LENGTH);
-    return `${truncated}\n\n> ⚠️ 内容过长（${text.length} 字符），已截断显示。`;
+    if (isLoading) {
+      // 长度上限依然生效：模型退化时可能生成数万字的重复文本，
+      // 流式阶段正是最需要止损的时候。截断不需要正则，只做切片。
+      return applyRenderableLengthCap(content);
+    }
+    return applyRenderableLengthCap(preprocessMarkdown(content));
   }, [content, isLoading]);
 
   const components = useMemo(() => {
@@ -90,11 +86,14 @@ export function MarkdownContent({
     return (
       <div
         className={cn(
-          "whitespace-pre-wrap break-words",
+          // 流式分支没有 markdown 分支的 `size-full`，必须显式占满宽度：
+          // 父级气泡默认是 `w-fit`（message.tsx），一旦 w-full 覆盖失效，
+          // `whitespace-pre-wrap` 会按最长行收缩成一条窄列。
+          "w-full min-w-0 whitespace-pre-wrap break-words",
           className,
         )}
       >
-        {content}
+        {processedContent}
       </div>
     );
   }

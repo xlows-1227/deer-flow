@@ -1065,14 +1065,35 @@ publishing:
 # counted on the model-bound representation: text is UTF-8 bytes, an image is
 # its materialised base64 payload (inline data URI or uploaded file_path part),
 # video is reference metadata only.
-# Sized for "up to 8 images per turn at ~10 MiB each": 8 x base64(10 MiB)
-# ≈ 111,848,128 bytes, so image_bytes leaves a little headroom and total_bytes
-# covers images plus text/envelope. The run route body limit in
-# app/gateway/external/audit.py follows total_bytes automatically.
+#
+# Two independent bounds apply to images:
+#   * a single image may be up to 20 MB: the upload gate in
+#     app/gateway/routers/uploads.py and MAX_INLINE_IMAGE_BYTES (20 MB) in
+#     app/gateway/external/attachments.py both use that ceiling (raw bytes at
+#     upload time, raw bytes at inline time);
+#   * image_bytes bounds the cumulative *base64* image bytes of one message:
+#     112,000,000 is about four 20 MB images or eight 10 MB images, because
+#     base64 inflates a payload by ~4/3 (a 20 MB file costs ~27.9 MB here).
+#
+# The effective per-request ceiling is the tightest of these limits:
+#   * inline parts are additionally bounded by the run-route request body limit
+#     in app/gateway/external/audit.py, which is total_bytes + 64 KB — the body
+#     ceiling follows this budget on purpose, because a legal message with
+#     several large images is that large;
+#   * image_bytes / total_bytes are the cumulative budgets, and they count
+#     uploaded file_path images as well — that is where the large allowance
+#     is actually used;
+#   * total_bytes (120,000,000) is the whole-message ceiling and is charged the
+#     base64-inflated bytes of every part (images plus text), so it is the final
+#     gate a message has to pass.
+#
+# The body ceiling is large by design: lower it here (and, if a smaller
+# single-image bound is needed, MAX_INLINE_IMAGE_BYTES in attachments.py) if
+# the deployment cannot afford a request body of this size in memory.
 public_api:
   text_bytes: 512000 # Cumulative UTF-8 text bytes per message
-  image_bytes: 112000000 # Cumulative base64 image bytes per message (8 x ~10 MiB)
-  total_bytes: 120000000 # Cumulative bytes across every part type per message
+  image_bytes: 112000000 # Cumulative base64 image bytes per message (≈4 x 20 MB or 8 x 10 MB)
+  total_bytes: 120000000 # Whole-message ceiling: base64 bytes of every part (images + text)
 
 # ============================================================================
 # Custom Agent Management API

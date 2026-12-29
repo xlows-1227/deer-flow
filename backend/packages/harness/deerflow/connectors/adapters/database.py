@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -44,6 +45,26 @@ logger = logging.getLogger(__name__)
 # autobegun transaction afterwards and the actual SELECT starts read-only.
 _READ_ONLY_SESSION_STATEMENTS: tuple[str, ...] = ("SET SESSION TRANSACTION READ ONLY",)
 
+# ``sql_mode`` values that change what the executed text means, so the statement
+# the server runs would differ from the statement the SQL guard validated.
+#
+# ``NO_BACKSLASH_ESCAPES``: the guard (and sqlglot) assume the MySQL default
+# where ``\'`` is an escaped quote. With this mode a backslash does not escape,
+# so ``SELECT 'a\' UNION SELECT authentication_string FROM mysql.user -- '``
+# parses as one string literal for the guard (no table, allowed) but runs as a
+# credential-table UNION on the server.
+#
+# ``ANSI_QUOTES`` is deliberately *not* stripped: it makes the server read
+# ``"x"`` as an identifier while the guard reads a string literal, so results can
+# diverge, but the guard already classifies ``"mysql"."user"`` as a table and
+# rejects it — there is no guard bypass. Stripping it would silently change the
+# meaning of existing double-quoted queries, so that call is left to the
+# deployment.
+_FORBIDDEN_SQL_MODES = frozenset({"NO_BACKSLASH_ESCAPES"})
+# ``sql_mode`` is a comma separated list of flag names; a value that is not
+# made of such tokens cannot be rebuilt safely, so it is treated as a failure.
+_SQL_MODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
 
 class BaseMySQLProtocolDatabaseAdapter:
     type = "database"
@@ -59,6 +80,10 @@ class BaseMySQLProtocolDatabaseAdapter:
     # (see ``_require_read_only_account``), because otherwise the connector would
     # ship without any database-level read-only guarantee.
     read_only_enforcement = "session_transaction"
+    # MySQL engines: pin ``SESSION.sql_mode`` before every query so the escape
+    # semantics the SQL guard assumed are the ones the server applies. Set to
+    # False by engines whose sql_mode has no such flags (StarRocks).
+    pins_session_sql_mode = True
 
     def __init__(self, *, engine_factory: EngineFactory | None = None) -> None:
         self._engine_factory = engine_factory or self._default_engine_factory
@@ -233,7 +258,7 @@ class BaseMySQLProtocolDatabaseAdapter:
         engine = self._engine_factory(self.build_url(instance, self._secret_payload(secrets)))
         try:
             async with engine.connect() as conn:
-                rows = await conn.execute(text(self.introspection_sql(instance)))
+                rows = await conn.execute(text(self.introspection_sql(instance)), self.introspection_params(instance))
                 tables: list[dict[str, Any]] = []
                 schemas: dict[str, dict[str, Any]] = {}
                 for row in rows.mappings():
@@ -259,8 +284,21 @@ class BaseMySQLProtocolDatabaseAdapter:
             await engine.dispose()
 
     def introspection_sql(self, instance: ConnectorInstance) -> str:
-        database = str(instance.config.get("database") or "").replace("'", "''")
-        return f"SELECT table_schema, table_name, column_name, data_type, is_nullable, column_comment FROM information_schema.columns WHERE table_schema = '{database}' ORDER BY table_schema, table_name, ordinal_position"
+        """SQL of the schema introspection query.
+
+        The schema name is a bind parameter instead of an interpolated literal:
+        a crafted ``database`` value would otherwise be able to change the
+        statement.  Use :meth:`introspection_params` for the values.
+        """
+        return (
+            "SELECT table_schema, table_name, column_name, data_type, is_nullable, column_comment "
+            "FROM information_schema.columns WHERE table_schema = :database "
+            "ORDER BY table_schema, table_name, ordinal_position"
+        )
+
+    def introspection_params(self, instance: ConnectorInstance) -> dict[str, Any]:
+        """Bind values of the introspection query."""
+        return {"database": str(instance.config.get("database") or "")}
 
     def normalize_type(self, value: Any) -> str | None:
         return str(value).lower() if value is not None else None
@@ -338,6 +376,8 @@ class BaseMySQLProtocolDatabaseAdapter:
           registry policy; checked on every query with no cache, so a DBA
           revocation takes effect on the next query.
         """
+        if self.pins_session_sql_mode:
+            await self.pin_session_sql_mode(conn)
         if self.read_only_enforcement == "session_transaction":
             for statement in self.read_only_session_statements():
                 try:
@@ -356,6 +396,56 @@ class BaseMySQLProtocolDatabaseAdapter:
 
         if policy.require_read_only_account:
             await self.assert_read_only_account(conn)
+
+    async def pin_session_sql_mode(self, conn: Any) -> None:
+        """Force a ``sql_mode`` whose string-escape semantics the guard assumed.
+
+        The guard rejects credential tables, ``INTO OUTFILE`` and write nodes
+        based on the *parsed* text, but the server executes the raw text. A
+        session running with ``NO_BACKSLASH_ESCAPES`` (or ``ANSI_QUOTES``) would
+        read the statement differently, so those checks would be bypassed. The
+        mode is rewritten without the forbidden flags and read back: an
+        unreadable or ineffective value is a hard failure, never ignored.
+        """
+        try:
+            current = await self._read_session_sql_mode(conn)
+        except Exception as exc:  # noqa: BLE001 - unreadable mode proves nothing
+            raise ConnectorSqlReadOnlySessionError(
+                "无法读取会话 sql_mode，已拒绝执行该 SQL：不能确认转义语义与守卫一致。"
+                f"详情：{redact_secret_text(str(exc))[:200]}",
+                recoverable=True,
+            ) from exc
+        kept = [token for token in current if token not in _FORBIDDEN_SQL_MODES]
+        statement = f"SET SESSION sql_mode = '{','.join(kept)}'"
+        try:
+            await conn.execute(text(statement))
+            applied = await self._read_session_sql_mode(conn)
+        except Exception as exc:  # noqa: BLE001 - hard requirement, fail closed
+            raise ConnectorSqlReadOnlySessionError(
+                f"无法加固会话 sql_mode（`{statement}` 执行失败），已拒绝执行该 SQL。"
+                "请确认数据库账号可以设置会话 sql_mode。"
+                f"详情：{redact_secret_text(str(exc))[:200]}",
+                recoverable=True,
+            ) from exc
+        residual = sorted(_FORBIDDEN_SQL_MODES.intersection(applied))
+        if residual:
+            raise ConnectorSqlReadOnlySessionError(
+                "会话 sql_mode 仍包含 " + ", ".join(residual) + "，已拒绝执行该 SQL："
+                "该模式下转义语义与 SQL 守卫不一致，凭据表 / 写入语句检查可能被绕过。",
+                recoverable=True,
+            )
+
+    async def _read_session_sql_mode(self, conn: Any) -> list[str]:
+        """Return the current session ``sql_mode`` flags, upper-cased."""
+        result = await conn.execute(text("SELECT @@SESSION.sql_mode"))
+        first = getattr(result, "first", None)
+        row = first() if callable(first) else None
+        value = "" if row is None or row[0] is None else str(row[0])
+        tokens = [token.strip().upper() for token in value.split(",") if token.strip()]
+        for token in tokens:
+            if not _SQL_MODE_TOKEN_RE.match(token):
+                raise ConnectorValidationError(f"会话 sql_mode 含无法安全回写的值：{token[:40]}")
+        return tokens
 
     def read_only_session_statements(self) -> tuple[str, ...]:
         """Session statements that must succeed before any SELECT runs."""

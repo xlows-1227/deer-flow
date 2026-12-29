@@ -198,6 +198,22 @@ export function matchPreset(
   return "custom";
 }
 
+/**
+ * 高危能力被批量操作（预设、全选）撤销时需要二次确认：
+ * 返回已授予、且不在下一份授权清单里的高危能力。
+ */
+export function highRiskRevocations(
+  items: CapabilityView[],
+  granted: string[],
+  next: string[],
+): string[] {
+  const highRisk = new Set(
+    items.filter((item) => item.highRisk).map((item) => item.id),
+  );
+  const nextIds = new Set(next);
+  return granted.filter((id) => highRisk.has(id) && !nextIds.has(id));
+}
+
 function GrantCheckbox({ checked }: { checked: boolean }) {
   return (
     <span
@@ -226,10 +242,16 @@ export function ConnectorGrants({
   const { releases } = useAgentReleases(agentId);
   const [view, setView] = useState<"connector" | "capability">("connector");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [pendingHighRisk, setPendingHighRisk] = useState<{
-    connectorId: string;
-    capabilityId: string;
-  } | null>(null);
+  const [pendingAction, setPendingAction] = useState<
+    | { kind: "grant"; connectorId: string; capabilityId: string }
+    | {
+        kind: "revoke";
+        connectorId: string;
+        capabilityIds: string[];
+        nextCapabilityIds: string[];
+      }
+    | null
+  >(null);
 
   const capabilityMap = useMemo(() => {
     const map = new Map<string, CapabilityView[]>();
@@ -333,7 +355,11 @@ export function ConnectorGrants({
     nextGranted: boolean,
   ) {
     if (nextGranted && capability.highRisk) {
-      setPendingHighRisk({ connectorId, capabilityId: capability.id });
+      setPendingAction({
+        kind: "grant",
+        connectorId,
+        capabilityId: capability.id,
+      });
       return;
     }
     setCapability(connectorId, capability.id, nextGranted);
@@ -355,15 +381,38 @@ export function ConnectorGrants({
     applyConnector(connector.id, [...current]);
   }
 
+  /**
+   * 批量改写某个 Connector 的授权清单。若这一步会撤销已授予的高危能力，
+   * 先要求二次确认，避免预设/全选在无感知的情况下收回高危授权。
+   */
+  function requestGrantList(
+    connectorId: string,
+    items: CapabilityView[],
+    nextCapabilityIds: string[],
+  ) {
+    const revoked = highRiskRevocations(items, grantedOf(connectorId), nextCapabilityIds);
+    if (revoked.length > 0) {
+      setPendingAction({
+        kind: "revoke",
+        connectorId,
+        capabilityIds: revoked,
+        nextCapabilityIds,
+      });
+      return;
+    }
+    applyConnector(connectorId, nextCapabilityIds);
+  }
+
   function applyPreset(connector: ConnectorInstance, preset: GrantPreset) {
     const items = capabilityMap.get(connector.id) ?? [];
-    applyConnector(connector.id, presetIds(items, preset));
+    requestGrantList(connector.id, items, presetIds(items, preset));
   }
 
   function selectAllForConnector(connectorId: string) {
     const items = capabilityMap.get(connectorId) ?? [];
-    applyConnector(
+    requestGrantList(
       connectorId,
+      items,
       items.filter((item) => !item.highRisk).map((item) => item.id),
     );
   }
@@ -476,16 +525,22 @@ export function ConnectorGrants({
     );
   }
 
-  const pendingCapability = pendingHighRisk
-    ? (capabilityMap
-        .get(pendingHighRisk.connectorId)
-        ?.find((item) => item.id === pendingHighRisk.capabilityId) ?? null)
-    : null;
-  const pendingConnector = pendingHighRisk
+  const pendingCapability =
+    pendingAction?.kind === "grant"
+      ? (capabilityMap
+          .get(pendingAction.connectorId)
+          ?.find((item) => item.id === pendingAction.capabilityId) ?? null)
+      : null;
+  const pendingConnector = pendingAction
     ? connectors.find(
-        (connector) => connector.id === pendingHighRisk.connectorId,
+        (connector) => connector.id === pendingAction.connectorId,
       )
     : null;
+  const pendingConnectorLabel =
+    pendingConnector?.display_name ??
+    pendingConnector?.name ??
+    pendingAction?.connectorId ??
+    "";
 
   function renderCapabilityRow(
     connector: ConnectorInstance,
@@ -977,47 +1032,63 @@ export function ConnectorGrants({
       )}
 
       <Dialog
-        open={Boolean(pendingHighRisk)}
+        open={Boolean(pendingAction)}
         onOpenChange={(open) => {
           if (!open) {
-            setPendingHighRisk(null);
+            setPendingAction(null);
           }
         }}
       >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>
-              {t.publishedAgents.studio.grantsHighRiskConfirmTitle}
+              {pendingAction?.kind === "revoke"
+                ? t.publishedAgents.studio.grantsHighRiskRevokeTitle
+                : t.publishedAgents.studio.grantsHighRiskConfirmTitle}
             </DialogTitle>
             <DialogDescription>
-              {pendingHighRisk
-                ? t.publishedAgents.studio.grantsHighRiskConfirmDescription(
-                    pendingCapability?.label ?? pendingHighRisk.capabilityId,
-                    pendingConnector?.display_name ??
-                      pendingConnector?.name ??
-                      pendingHighRisk.connectorId,
+              {pendingAction?.kind === "revoke"
+                ? t.publishedAgents.studio.grantsHighRiskRevokeDescription(
+                    pendingAction.capabilityIds.length,
+                    pendingConnectorLabel,
                   )
-                : null}
+                : pendingAction
+                  ? t.publishedAgents.studio.grantsHighRiskConfirmDescription(
+                      pendingCapability?.label ?? pendingAction.capabilityId,
+                      pendingConnectorLabel,
+                    )
+                  : null}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setPendingHighRisk(null)}>
+            <Button variant="outline" onClick={() => setPendingAction(null)}>
               {t.common.cancel}
             </Button>
             <Button
-              data-testid="confirm-high-risk-grant"
+              data-testid={
+                pendingAction?.kind === "revoke"
+                  ? "confirm-high-risk-revoke"
+                  : "confirm-high-risk-grant"
+              }
               onClick={() => {
-                if (pendingHighRisk) {
+                if (pendingAction?.kind === "grant") {
                   setCapability(
-                    pendingHighRisk.connectorId,
-                    pendingHighRisk.capabilityId,
+                    pendingAction.connectorId,
+                    pendingAction.capabilityId,
                     true,
                   );
+                } else if (pendingAction?.kind === "revoke") {
+                  applyConnector(
+                    pendingAction.connectorId,
+                    pendingAction.nextCapabilityIds,
+                  );
                 }
-                setPendingHighRisk(null);
+                setPendingAction(null);
               }}
             >
-              {t.publishedAgents.studio.grantsHighRiskConfirmAction}
+              {pendingAction?.kind === "revoke"
+                ? t.publishedAgents.studio.grantsHighRiskRevokeAction
+                : t.publishedAgents.studio.grantsHighRiskConfirmAction}
             </Button>
           </DialogFooter>
         </DialogContent>

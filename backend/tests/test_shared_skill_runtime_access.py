@@ -498,6 +498,41 @@ async def test_run_api_returns_422_after_share_revoked(env, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_shared_check_ignores_a_stale_share_row(env):
+    """A share row alone must not keep granting access after a transfer.
+
+    ``is_shared_with_caller`` decides whether a recipient may read a skill and
+    whether a write answers 403 instead of 404. When the on-disk owner no
+    longer matches the recorded grant owner, the row is stale and must not
+    confirm anything.
+    """
+    from app.gateway.skill_access import is_shared_with_caller
+
+    async with _share_repo(env.tmp_path) as repo, _as_user(RECIPIENT):
+        await _grant(repo, SHARED, OWNER, RECIPIENT)
+        assert await is_shared_with_caller(skill_name=SHARED, user_id=RECIPIENT, share_repo=repo, config=env.config) is True
+
+        # Ownership transfer: the directory now belongs to somebody else, so
+        # the old grant no longer describes who owns the skill.
+        owners = env.root / "custom" / ".owners"
+        (owners / f"{SHARED}.json").write_text(json.dumps({"owner_id": RECIPIENT}), encoding="utf-8")
+
+        assert await is_shared_with_caller(skill_name=SHARED, user_id=RECIPIENT, share_repo=repo, config=env.config) is False
+
+
+@pytest.mark.asyncio
+async def test_shared_check_ignores_a_share_row_for_a_deleted_skill(env):
+    """The skill was deleted from disk while the share row survived."""
+    from app.gateway.skill_access import is_shared_with_caller
+
+    async with _share_repo(env.tmp_path) as repo, _as_user(RECIPIENT):
+        await _grant(repo, SHARED, OWNER, RECIPIENT)
+        (env.root / "custom" / SHARED / "SKILL.md").unlink()
+
+        assert await is_shared_with_caller(skill_name=SHARED, user_id=RECIPIENT, share_repo=repo, config=env.config) is False
+
+
+@pytest.mark.asyncio
 async def test_update_shared_skill_returns_403(env):
     from uuid import uuid4
 
@@ -524,3 +559,36 @@ async def test_update_shared_skill_returns_403(env):
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "skill_not_owned"
     assert response.json()["detail"]["skill_name"] == SHARED
+
+
+@pytest.mark.asyncio
+async def test_sharee_can_read_the_shared_skill_files(env):
+    """Listing and reading a shared skill must offer the same access."""
+    from uuid import uuid4
+
+    from _router_auth_helpers import make_authed_test_app
+    from fastapi.testclient import TestClient
+
+    from app.gateway.auth.models import User
+    from app.gateway.deps import get_config
+    from app.gateway.routers import skills as skills_router
+
+    recipient = User(email="b@example.com", password_hash="x", system_role="user", id=uuid4())
+
+    async with _share_repo(env.tmp_path) as repo:
+        await _grant(repo, SHARED, OWNER, str(recipient.id))
+
+        app = make_authed_test_app(user_factory=lambda: recipient)
+        app.state.skill_share_repo = repo
+        app.dependency_overrides[get_config] = lambda: env.config
+        app.include_router(skills_router.router)
+
+        with TestClient(app) as client:
+            listed = client.get(f"/api/skills/custom/{SHARED}/files")
+            read = client.get(f"/api/skills/custom/{SHARED}/file", params={"path": "SKILL.md"})
+            private = client.get(f"/api/skills/custom/{PRIVATE}/file", params={"path": "SKILL.md"})
+
+    assert listed.status_code == 200, listed.text
+    assert read.status_code == 200, read.text
+    assert SHARED in read.json()["content"]
+    assert private.status_code == 404, private.text

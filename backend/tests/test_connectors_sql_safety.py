@@ -90,3 +90,32 @@ def test_literal_internal_whitespace_is_not_normalized_away():
     result = validate_read_only_sql("SELECT 'a  b'", policy=DatabasePolicy(require_limit=False), dialect="mysql")
 
     assert result.sql == "SELECT 'a  b'"
+
+
+# ── audit preview redaction (A-14) ───────────────────────────────────────────
+
+
+def test_redacted_sql_preview_masks_string_literals():
+    from deerflow.connectors.sql_safety import redacted_sql_preview
+
+    preview = redacted_sql_preview("SELECT * FROM users WHERE email = 'alice@example.com'")
+
+    assert "alice@example.com" not in preview
+    assert "SELECT" in preview
+    assert "users" in preview
+
+
+def test_audit_preview_does_not_keep_caller_values():
+    """The audit trail must not keep SQL literals verbatim (A-14)."""
+    from deerflow.connectors.sql_safety import analyze_read_only_sql, finalize_read_only_sql
+    from deerflow.connectors.schemas import DatabasePolicy
+
+    analysis = analyze_read_only_sql(
+        "SELECT id FROM users WHERE email = 'alice@example.com' LIMIT 10",
+        dialect="postgresql",
+    )
+    policy = DatabasePolicy(max_rows=100, require_limit=False)
+    safety = finalize_read_only_sql(analysis, policy=policy)
+
+    assert "alice@example.com" not in safety.normalized_preview
+    assert "alice@example.com" in safety.sql

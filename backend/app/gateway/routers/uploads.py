@@ -41,6 +41,13 @@ UPLOAD_CHUNK_SIZE = 8192
 DEFAULT_MAX_FILES = 10
 DEFAULT_MAX_FILE_SIZE = 100 * 1024 * 1024
 DEFAULT_MAX_TOTAL_SIZE = 300 * 1024 * 1024
+# Image extensions that can be inlined for a vision model at run time.
+IMAGE_UPLOAD_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+# Same value as ``app.gateway.external.attachments.MAX_INLINE_IMAGE_BYTES``
+# (the run-time inline ceiling). A bigger image could never reach the model, so
+# it is rejected at the upload boundary instead of failing later on the run.
+MAX_IMAGE_UPLOAD_BYTES = 20 * 1024 * 1024
+IMAGE_TOO_LARGE_MESSAGE = "单图最大支持20MB，请重新上传"
 
 
 class UploadResponse(BaseModel):
@@ -143,6 +150,55 @@ def _cleanup_uploaded_paths(paths: list[os.PathLike[str] | str]) -> None:
             logger.warning("Failed to clean up upload path after rejected request: %s", path, exc_info=True)
 
 
+async def _upload_size(file: UploadFile) -> int | None:
+    """Return the byte size of an incoming part without buffering its content."""
+    size = getattr(file, "size", None)
+    if isinstance(size, int) and size >= 0:
+        return size
+    # Starlette only accepts a single argument in ``UploadFile.seek``, so the
+    # underlying spooled file is queried directly and reset afterwards.
+    stream = getattr(file, "file", None)
+    if stream is None:
+        return None
+    try:
+        stream.seek(0, os.SEEK_END)
+        size = stream.tell()
+    except Exception:
+        logger.debug("Could not determine the size of an uploaded part", exc_info=True)
+        return None
+    try:
+        stream.seek(0)
+    except Exception:
+        logger.warning("Failed to rewind an uploaded part after sizing it", exc_info=True)
+    return int(size)
+
+
+async def _reject_oversized_image(file: UploadFile, display_filename: str) -> None:
+    """Reject an image above the inline ceiling before anything is written.
+
+    Only the four inlinable image extensions are gated; documents keep the
+    configured ``uploads.max_file_size`` ceiling (a 50MB xlsx stays accepted).
+    """
+    if Path(display_filename).suffix.lower() not in IMAGE_UPLOAD_EXTENSIONS:
+        return
+    size = await _upload_size(file)
+    if size is None or size <= MAX_IMAGE_UPLOAD_BYTES:
+        return
+    raise HTTPException(
+        status_code=413,
+        detail={
+            "code": "image_too_large",
+            "message": (
+                f"{IMAGE_TOO_LARGE_MESSAGE}：{display_filename} 实际 {size} 字节，"
+                f"单图上限 {MAX_IMAGE_UPLOAD_BYTES} 字节"
+            ),
+            "filename": display_filename,
+            "size": size,
+            "max_size": MAX_IMAGE_UPLOAD_BYTES,
+        },
+    )
+
+
 async def _write_upload_file_with_limits(
     file: UploadFile,
     *,
@@ -152,6 +208,7 @@ async def _write_upload_file_with_limits(
     max_total_size: int,
     total_size: int,
 ) -> tuple[os.PathLike[str] | str, int, int]:
+    await _reject_oversized_image(file, display_filename)
     file_size = 0
     file_path, fh = open_upload_file_no_symlink(uploads_dir, display_filename)
     try:
@@ -423,7 +480,11 @@ async def perform_upload_for_thread(
     if len(files) > limits.max_files:
         raise HTTPException(status_code=413, detail=f"Too many files: maximum is {limits.max_files}")
     try:
-        uploads_dir = ensure_uploads_dir(ctx.thread_id)
+        # The owner scope must be the one the caller resolved: the ambient
+        # user context can name a different owner (published / cross-owner
+        # ingress), and the upload would then be written into a bucket the
+        # sandbox sync below does not read.
+        uploads_dir = ensure_uploads_dir(ctx.thread_id, user_id=ctx.effective_user_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     sandbox_uploads = get_paths().sandbox_uploads_dir(ctx.thread_id, user_id=ctx.effective_user_id)

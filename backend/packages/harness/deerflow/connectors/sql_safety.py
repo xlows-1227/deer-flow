@@ -29,6 +29,7 @@ from sqlglot.tokens import TokenType
 
 from deerflow.connectors.errors import (
     ConnectorError,
+    ConnectorSqlCredentialTableError,
     ConnectorSqlDdlDisabledError,
     ConnectorSqlExecutableCommentError,
     ConnectorSqlFunctionNotAllowedError,
@@ -42,14 +43,39 @@ from deerflow.connectors.errors import (
 )
 from deerflow.connectors.schemas import DatabasePolicy, SqlAnalysis, SqlSafetyResult
 
-# Schemas that expose database/catalog metadata rather than business data.
+# Schemas that describe the *connected database*: table names, column lists and
+# similar per-database metadata.
 SYSTEM_CATALOG_SCHEMAS = frozenset(
     {
         "information_schema",
+        "pg_catalog",
+    }
+)
+
+# Schemas that describe the *whole server*, not just the connected database:
+# MySQL keeps the account and grant tables in ``mysql``, and exposes server
+# wide instrumentation through ``performance_schema`` / ``sys``. A statement
+# against them needs the business-query capability on top of the catalog
+# capability, because they can carry rows of data that are not metadata of the
+# connected database.
+SERVER_METADATA_SCHEMAS = frozenset(
+    {
         "mysql",
         "performance_schema",
-        "pg_catalog",
         "sys",
+    }
+)
+
+# Tables that store credentials, password hashes or authentication material.
+# Reading them through an agent connector is never legitimate, so they are
+# rejected outright instead of being gated by a capability.
+CREDENTIAL_TABLES = frozenset(
+    {
+        "mysql.user",
+        "mysql.global_priv",
+        "mysql.password_history",
+        "pg_catalog.pg_authid",
+        "pg_catalog.pg_shadow",
     }
 )
 
@@ -305,7 +331,12 @@ _ALLOWED_FUNCTIONS = frozenset(
 # Statement / expression node names that can never appear inside a read-only
 # SELECT. Names are compared on ``type(node).__name__`` so subclasses of
 # ``exp.Create`` etc. are covered as well.
-_WRITE_NODE_NAMES = frozenset({"Insert", "Update", "Delete", "Merge", "Replace"})
+# ``Into`` covers ``SELECT ... INTO <table>`` (PostgreSQL / T-SQL table
+# creation and MySQL's ``INTO @var`` assignment). sqlglot renders the
+# PostgreSQL form as ``CREATE TABLE ... AS SELECT``, but the AST keeps a
+# ``Select`` root with an ``Into`` child, so the write has to be caught by the
+# node name as well.
+_WRITE_NODE_NAMES = frozenset({"Insert", "Update", "Delete", "Merge", "Replace", "Into"})
 _DDL_NODE_NAMES = frozenset({"Create", "Drop", "Alter", "TruncateTable", "RenameTable"})
 _WRITE_KEYWORDS = frozenset({"INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"})
 _DDL_KEYWORDS = frozenset({"CREATE", "DROP", "ALTER", "TRUNCATE", "RENAME"})
@@ -529,6 +560,17 @@ def _mask_string_literals(sql: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def redacted_sql_preview(sql: str, *, limit: int = 500) -> str:
+    """Return a preview of *sql* whose string literals are masked.
+
+    The audit trail must not keep caller data verbatim: the execution error
+    path already redacts the statement, so a preview with the literals intact
+    would put the sensitive part of the query into the audit log.  The
+    structure of the statement stays readable, the values do not.
+    """
+    return _mask_string_literals(sql)[:limit]
 
 
 def _normalize_sql(sql: str) -> str:
@@ -791,11 +833,12 @@ def _classify_tables(
     tree: exp.Expression,
     *,
     default_schema: str | None,
-) -> tuple[list[str], list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str], list[str]]:
     cte_names = {str(cte.alias_or_name).lower() for cte in tree.find_all(exp.CTE) if cte.alias_or_name}
     tables: list[str] = []
     business_tables: list[str] = []
     system_catalog_tables: list[str] = []
+    server_metadata_tables: list[str] = []
     for table in tree.find_all(exp.Table):
         name = (table.name or "").strip()
         if not name:
@@ -808,18 +851,32 @@ def _classify_tables(
         parts = [part for part in (catalog, db, name) if part]
         full = ".".join(parts)
         schema = (db or catalog).lower()
+        resolved = full if (db or catalog or not default_schema) else f"{default_schema}.{name}"
+        qualified = f"{schema}.{name.lower()}" if schema else name.lower()
+        resolved_qualified = resolved.lower()
+        if qualified in CREDENTIAL_TABLES or resolved_qualified in CREDENTIAL_TABLES:
+            raise ConnectorSqlCredentialTableError(
+                f"禁止读取保存账号凭据的系统表：{resolved}。该表包含口令散列或认证信息，"
+                "连接器不会执行针对它的查询。",
+                recoverable=True,
+            )
         if schema in SYSTEM_CATALOG_SCHEMAS:
             if full not in system_catalog_tables:
                 system_catalog_tables.append(full)
             if full not in tables:
                 tables.append(full)
             continue
-        resolved = full if (db or catalog or not default_schema) else f"{default_schema}.{name}"
+        if schema in SERVER_METADATA_SCHEMAS:
+            if full not in server_metadata_tables:
+                server_metadata_tables.append(full)
+            if full not in tables:
+                tables.append(full)
+            continue
         if resolved not in business_tables:
             business_tables.append(resolved)
         if resolved not in tables:
             tables.append(resolved)
-    return tables, business_tables, system_catalog_tables
+    return tables, business_tables, system_catalog_tables, server_metadata_tables
 
 
 def analyze_read_only_sql(
@@ -878,37 +935,53 @@ def analyze_read_only_sql(
     _assert_single_select(tree, raw_sql=normalized, allow_write=allow_write, allow_ddl=allow_ddl)
     _assert_no_locking(tree, masked)
     _check_functions(tree, dialect=read_dialect, sql=normalized)
-    tables, business_tables, system_catalog_tables = _classify_tables(tree, default_schema=default_schema)
+    tables, business_tables, system_catalog_tables, server_metadata_tables = _classify_tables(tree, default_schema=default_schema)
 
     return SqlAnalysis(
         sql=normalized,
         tables=tables,
         business_tables=business_tables,
         system_catalog_tables=system_catalog_tables,
+        server_metadata_tables=server_metadata_tables,
         has_limit=tree.args.get("limit") is not None,
         limit_spans=_collect_limit_spans(tree),
     )
 
 
-def _check_table_policy(tables: list[str], policy: DatabasePolicy) -> None:
+def _check_table_policy(tables: list[str], policy: DatabasePolicy, *, system_catalog_tables: list[str] | None = None) -> None:
     blocked = {item.lower() for item in policy.blocked_tables}
-    allowed_schemas = {item.lower() for item in policy.allowed_schemas or []}
-    allowed_tables = {item.lower() for item in policy.allowed_tables or []}
+    # ``None`` means "the policy does not constrain this dimension".  An empty
+    # list means "the allowlist was configured and is empty", which is a
+    # deny-all posture: an empty intersection of two allowlists must never
+    # degrade into "no restriction".
+    allowed_schemas = None if policy.allowed_schemas is None else {item.lower() for item in policy.allowed_schemas}
+    allowed_tables = None if policy.allowed_tables is None else {item.lower() for item in policy.allowed_tables}
+    # The system catalog lives in its own schemas (``information_schema``,
+    # ``pg_catalog``) and is gated by the ``database.query.system_catalog``
+    # capability.  An allowlist that names the business schemas/tables must not
+    # make the catalog unreachable, otherwise the capability is granted but no
+    # query can use it.
+    catalog_tables = {table.lower() for table in (system_catalog_tables or [])}
     for table in tables:
         lower = table.lower()
         short = lower.split(".")[-1]
         schema = lower.split(".")[0] if "." in lower else None
         if lower in blocked or short in blocked:
             raise ConnectorSqlSafetyError(f"Table is blocked by connector policy: {table}", recoverable=True)
-        if allowed_schemas and schema not in allowed_schemas:
+        if allowed_schemas is not None and schema not in allowed_schemas and lower not in catalog_tables:
             raise ConnectorSqlSafetyError(f"Schema is not allowed by connector policy: {schema or '(unknown)'}", recoverable=True)
-        if allowed_tables and lower not in allowed_tables and short not in allowed_tables:
+        if (
+            allowed_tables is not None
+            and lower not in allowed_tables
+            and short not in allowed_tables
+            and lower not in catalog_tables
+        ):
             raise ConnectorSqlSafetyError(f"Table is not allowed by connector policy: {table}", recoverable=True)
 
 
 def finalize_read_only_sql(analysis: SqlAnalysis, *, policy: DatabasePolicy) -> SqlSafetyResult:
     """Apply table allowlists and the row limit to an already analyzed query."""
-    _check_table_policy(analysis.tables, policy)
+    _check_table_policy(analysis.tables, policy, system_catalog_tables=analysis.system_catalog_tables)
     safe_sql = _cap_explicit_limits(analysis, max_rows=policy.max_rows)
     if not analysis.has_limit and policy.require_limit:
         safe_sql = f"{safe_sql} LIMIT {policy.max_rows}"
@@ -917,8 +990,12 @@ def finalize_read_only_sql(analysis: SqlAnalysis, *, policy: DatabasePolicy) -> 
         tables=analysis.tables,
         business_tables=analysis.business_tables,
         system_catalog_tables=analysis.system_catalog_tables,
-        requires_system_catalog=bool(analysis.system_catalog_tables),
-        normalized_preview=safe_sql[:500],
+        server_metadata_tables=analysis.server_metadata_tables,
+        # Both tiers need the ``database.query.system_catalog`` capability, so
+        # the flag reports the capability requirement, not the tier.
+        requires_system_catalog=bool(analysis.system_catalog_tables or analysis.server_metadata_tables),
+        requires_server_metadata=bool(analysis.server_metadata_tables),
+        normalized_preview=redacted_sql_preview(safe_sql),
         sql_hash="sha256:" + hashlib.sha256(safe_sql.encode("utf-8")).hexdigest(),
     )
 

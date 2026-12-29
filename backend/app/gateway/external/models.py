@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _SOURCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -87,6 +87,20 @@ class ExternalRunCreateRequest(ExternalModel):
         return _validate_metadata(value)
 
 
+class ExternalAttributeDropSummary(ExternalModel):
+    """How many conversation attributes will not reach the model.
+
+    The conversation-level ``metadata`` is injected as conversation
+    attributes and bounded key by key, so a caller that over-supplies it
+    learns the counts in the create response instead of wondering later why
+    a field is missing.
+    """
+
+    over_ceiling: int = 0
+    unusable: int = 0
+    inside_values: int = 0
+
+
 class ExternalConversationResponse(ExternalModel):
     request_id: str | None = None
     conversation_id: str
@@ -97,6 +111,16 @@ class ExternalConversationResponse(ExternalModel):
     external_conversation_id: str | None = None
     created_at: datetime
     updated_at: datetime
+    # Present when the request carried conversation attributes that the
+    # server could not inject in full.
+    attributes_dropped: ExternalAttributeDropSummary | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_drop_summary(self, handler):
+        payload = handler(self)
+        if payload.get("attributes_dropped") is None:
+            payload.pop("attributes_dropped", None)
+        return payload
 
 
 class ExternalRunResponse(ExternalModel):

@@ -747,7 +747,20 @@ async def sse_consumer(
                 continue
 
             if entry is END_SENTINEL:
-                yield format_sse("end", None, event_id=entry.id or None)
+                # The payload is diagnostic only (devtools / client logs).  The
+                # close decision was already made by the bridge tombstone, never
+                # by ``record.status``: the worker writes the terminal status
+                # before ``publish_end``/``cleanup``, so status and event
+                # visibility are not atomic.
+                yield format_sse(
+                    "end",
+                    {
+                        "run_id": record.run_id,
+                        "thread_id": record.thread_id,
+                        "status": record.status.value,
+                    },
+                    event_id=entry.id or None,
+                )
                 return
 
             yield format_sse(entry.event, entry.data, event_id=entry.id or None)

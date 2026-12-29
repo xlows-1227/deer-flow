@@ -63,3 +63,9 @@ Current regression coverage includes:
 
 Tests:
 - `backend/tests/test_memory_prompt_injection.py`
+
+## Implementation Pointers
+
+- Implementation: `packages/harness/deerflow/agents/memory/prompt.py`
+- Prompt assembly: `packages/harness/deerflow/agents/lead_agent/prompt.py`
+- Regression tests: `backend/tests/test_memory_prompt_injection.py`

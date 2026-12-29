@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from deerflow.connectors.errors import ConnectorAuthorizationError
+from deerflow.connectors.errors import ConnectorAuthorizationError, ConnectorValidationError
 from deerflow.connectors.schemas import (
     AuthorizationDecision,
     ConnectorGrant,
@@ -14,6 +14,14 @@ from deerflow.connectors.schemas import (
 
 
 def _intersect_optional(left: list[str] | None, right: list[str] | None) -> list[str] | None:
+    """Intersect two optional allowlists.
+
+    ``None`` means "this layer does not constrain the dimension" and is
+    therefore ignored. Two configured allowlists are intersected; an empty
+    intersection yields an *empty list*, which is a deny-all posture. It must
+    never collapse into ``None``, because ``None`` means "unrestricted" and
+    would silently widen the effective policy.
+    """
     if left is None:
         return list(right) if right is not None else None
     if right is None:
@@ -23,6 +31,30 @@ def _intersect_optional(left: list[str] | None, right: list[str] | None) -> list
 
 def _union(left: list[str] | None, right: list[str] | None) -> list[str]:
     return sorted(set(left or []) | set(right or []))
+
+
+_BOOL_POLICY_KEYS = frozenset({"require_read_only_account", "require_limit"})
+
+
+def _assert_policy_value_type(key: str, value: Any) -> None:
+    """Reject a policy value whose JSON type would defeat the merge rules.
+
+    ``merge_connector_policies`` only applies the intersection / sticky-OR rules
+    when the value already has the expected type. A string such as ``"false"``
+    or ``"999999999"`` (form-generated payload, hand-edited config, or a grant
+    override) used to fall through to the last-wins branch and was then coerced
+    by ``DatabasePolicy`` — silently re-opening the row bound or the read-only
+    account gate. A wrong type is a configuration error, not a narrowing hint.
+    """
+    if key.startswith("allowed_") or key.startswith("blocked_"):
+        if not isinstance(value, list):
+            raise ConnectorValidationError(f"策略字段 {key} 必须是数组")
+    elif key.startswith("max_") or key.endswith("_timeout_ms"):
+        if type(value) is not int:
+            raise ConnectorValidationError(f"策略字段 {key} 必须是整数")
+    elif key.startswith("allow_") or key.endswith("_enabled") or key in _BOOL_POLICY_KEYS:
+        if type(value) is not bool:
+            raise ConnectorValidationError(f"策略字段 {key} 必须是布尔值")
 
 
 def merge_connector_policies(*policies: dict[str, Any] | None) -> dict[str, Any]:
@@ -38,6 +70,7 @@ def merge_connector_policies(*policies: dict[str, Any] | None) -> dict[str, Any]
         for key, value in policy.items():
             if value is None:
                 continue
+            _assert_policy_value_type(key, value)
             current = effective.get(key)
             if key.startswith("allowed_") and isinstance(value, list):
                 effective[key] = _intersect_optional(current if isinstance(current, list) else None, value)
@@ -70,8 +103,16 @@ def merge_connector_policies(*policies: dict[str, Any] | None) -> dict[str, Any]
 
 
 def merge_database_policies(*policies: dict[str, Any] | DatabasePolicy | None) -> DatabasePolicy:
+    """Merge the database policy layers into one effective policy.
+
+    The layers are merged from broad to narrow (platform, connector type,
+    connector instance, grant override, runtime).  The model defaults are
+    *not* used as a merging layer: a default is a fallback, not a ceiling, so
+    seeding the merge with ``DatabasePolicy()`` would cap a larger explicit
+    ``max_rows``/``statement_timeout_ms`` back to the default value.
+    """
     raw_policies = [raw.model_dump() if isinstance(raw, DatabasePolicy) else raw for raw in policies]
-    merged = merge_connector_policies(DatabasePolicy().model_dump(), *raw_policies)
+    merged = merge_connector_policies(*raw_policies)
     merged["mode"] = "read_only"
     merged["allow_write"] = False
     merged["allow_ddl"] = False

@@ -7,7 +7,11 @@ materialised base64 payload, videos are reference metadata only (this release
 never inlines video frames).
 """
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, Field, model_validator
+
+from deerflow.config.lenient_numeric import apply_numeric_fallback
 
 
 class PublicApiConfig(BaseModel):
@@ -39,3 +43,13 @@ class PublicApiConfig(BaseModel):
         ge=1,
         description="Maximum cumulative bytes across every part type in one message.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fall_back_on_invalid_numbers(cls, data: Any) -> Any:
+        """Keep an invalid budget from stopping the process at startup.
+
+        A mistyped budget in ``config.yaml`` falls back to the class default
+        and is logged, instead of making the gateway unbootable.
+        """
+        return apply_numeric_fallback(cls, data, label="public_api")

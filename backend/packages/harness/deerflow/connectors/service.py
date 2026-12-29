@@ -207,8 +207,31 @@ class ConnectorService:
 
     def _merged_default_policy_for(self, definition, instance_policy: dict[str, Any]) -> dict[str, Any]:
         if definition.category == "database":
-            return merge_database_policies(definition.default_policy, instance_policy).model_dump()
+            # Only the explicitly configured values are stored.  Materializing
+            # the model defaults here would bake the default row ceiling into
+            # the instance and make a larger platform-level ``max_rows``
+            # unreachable, because the merge keeps the narrowest value.
+            merged = merge_connector_policies(definition.default_policy, instance_policy)
+            merged["mode"] = "read_only"
+            merged["allow_write"] = False
+            merged["allow_ddl"] = False
+            return merged
         return merge_connector_policies(definition.default_policy, instance_policy)
+
+    def _overlaid_policy(self, existing_policy: dict[str, Any] | None, submitted_policy: dict[str, Any] | None) -> dict[str, Any]:
+        """Overlay a submitted policy on top of the instance's stored policy.
+
+        The stored policy already carries the connector type's floor, so a
+        partial update must keep the fields the caller did not mention instead
+        of dropping them back to the type default. Explicitly submitted values
+        replace the stored ones; ``None`` means "not specified" and is ignored.
+        """
+        overlay = dict(existing_policy or {})
+        for key, value in (submitted_policy or {}).items():
+            if value is None:
+                continue
+            overlay[key] = value
+        return overlay
 
     def _policy_summary_for(self, category: str, policy: dict[str, Any]) -> dict[str, Any]:
         if category == "database":
@@ -267,7 +290,10 @@ class ConnectorService:
             values["config"] = self.registry.validate_config(instance.type, dict(values.get("config") or {}))
         if "default_policy" in values:
             definition = self.registry.get(instance.type)
-            values["default_policy"] = self._merged_default_policy_for(definition, values.get("default_policy") or {})
+            # A partial update keeps the fields the caller did not mention:
+            # the stored policy is the base, the submitted values override it.
+            merged_input = self._overlaid_policy(instance.default_policy, values.get("default_policy") or {})
+            values["default_policy"] = self._merged_default_policy_for(definition, merged_input)
         if "credential" in values:
             # Merge with the existing credential so a partial update (e.g.
             # "rotate only the username", or "leave the password alone")
@@ -624,6 +650,7 @@ class ConnectorService:
                     "sql_preview": safety.normalized_preview,
                     "tables": safety.tables,
                     "system_catalog_tables": safety.system_catalog_tables,
+                    "server_metadata_tables": safety.server_metadata_tables,
                     "required_capabilities": required_capabilities,
                     "reason": reason,
                 },
@@ -650,15 +677,20 @@ class ConnectorService:
     def _required_query_capabilities(analysis, requested_capability: str) -> list[str]:
         """Map AST table references to the capabilities a query needs.
 
-        System-catalog references require ``database.query.system_catalog``;
-        business tables require the requested query capability. A query with no
-        table references (``SELECT 1``) keeps the requested capability as the
+        Per-database catalog references (``information_schema``,
+        ``pg_catalog``) require ``database.query.system_catalog``. Whole-server
+        metadata schemas (``mysql``, ``performance_schema``, ``sys``) describe
+        the server rather than the connected database and can carry rows that
+        are not metadata of that database, so they require both the
+        system-catalog capability and the requested query capability. Business
+        tables require the requested query capability. A query with no table
+        references (``SELECT 1``) keeps the requested capability as the
         baseline gate.
         """
         required: list[str] = []
-        if analysis.system_catalog_tables:
+        if analysis.system_catalog_tables or analysis.server_metadata_tables:
             required.append(DATABASE_QUERY_SYSTEM_CATALOG)
-        if analysis.business_tables or not analysis.tables:
+        if analysis.business_tables or analysis.server_metadata_tables or not analysis.tables:
             required.append(requested_capability)
         return list(dict.fromkeys(required))
 
@@ -678,15 +710,16 @@ class ConnectorService:
         _assert_safe_identifier(table)
         sql = f"SELECT * FROM `{schema}`.`{table}` LIMIT {max(1, min(limit, 100))}"
         # Sampling is a plain ``SELECT * ... LIMIT n`` with safe identifiers, so
-        # it adds no restriction over ``database.query`` and is authorized as
-        # that capability. Legacy ``database.table.sample`` grants still work
-        # through ``capability_matches``.
+        # it adds no restriction over ``database.query``.  It is nevertheless
+        # requested as its own narrow capability: a grant that names only
+        # ``database.table.sample`` authorizes sampling and nothing else,
+        # while a ``database.query`` grant covers sampling as well.
         return await self._execute_database_query(
             connector_id,
             sql,
             reason=f"Sample table {schema}.{table}",
             context=context,
-            capability=DATABASE_QUERY,
+            capability=DATABASE_TABLE_SAMPLE,
             operation="sample",
         )
 

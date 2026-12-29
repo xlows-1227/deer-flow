@@ -40,15 +40,36 @@ curl -X POST "${DEERFLOW_BASE_URL}/api/v1/external/conversations" \
 
 | 维度 | 上限 | 超限后的行为 |
 | --- | --- | --- |
-| 顶层键数量 | 32 | 从第 33 个键起直接丢弃 |
-| 键名长度 | 64 字符 | 该键整条丢弃（非字符串键、空键同样丢弃） |
+| 顶层键数量 | 32 | 第 33 个键起丢弃（计入「超限丢弃」） |
+| 键名长度 | 64 字符 | 该键整条丢弃（非字符串键、空键同样丢弃，计入「不可用」） |
 | 字符串值 | 512 字符 | 截断到 512 字符（不丢弃） |
 | 嵌套深度 | 2 层（相对顶层键） | 更深的分支整条丢弃，例如 `{"a": {"b": {"c": "x"}}}` 会被丢掉 |
-| 单个对象 / 数组元素数 | 16 | 超出的元素丢弃 |
-| 序列化后总长度 | 4096 字符 | **整份属性全部丢弃**（不是截断），prompt 段也不注入 |
+| 单个对象 / 数组元素数 | 16 | 超出的元素丢弃（计入「值内丢弃」） |
+| 序列化后总长度 | 4096 字符 | 逐键裁剪：装不下的键连同它后面的键一起丢弃，不会整份作废 |
 | 值类型 | JSON 标量 / 数组 / 对象 | 其它类型（如自定义对象）丢弃 |
 
 另外，创建会话时的 `metadata` 在 API 边界还有一条 32 KB 上限（超过返回参数校验错误）。这条 32 KB 是「请求能不能进来」，4096 是「属性能不能用」，两者不要混。
+
+#### 1.1.1 保留的是「按顺序的前缀」
+
+预算按 `metadata` 里的**键序**逐个累加：能装下就留下，装不下就停在这个键，**它后面的所有键一起丢弃**。所以键序就是优先级——把最该被模型看到的属性写在前面。
+
+- 这个顺序在服务端全程保留（请求 JSON → 会话元数据 → run 读取），服务端不会按值大小重排，也不会把「小的键」往前挪。
+- 保留集合因此是确定的：同样的 `metadata` 永远得到同样的结果。
+- 三类丢弃分开计数，任何一类都会让模型知道快照不完整：
+
+| 计数 | 含义 | 例 |
+| --- | --- | --- |
+| 超限丢弃 | 键数或序列化长度超限 | 传了 40 个键，只留下前 32 个 |
+| 不可用 | 键名超长 / 类型不支持 / 空值 / 嵌套过深 | `{"a": null}` |
+| 值内丢弃 | 属性本身注入了，但内部有子键或元素被丢掉 | `{"a": {"ok": 1, "<70 字符的键>": 2}}` |
+
+#### 1.1.2 丢弃会通知到哪里
+
+- **模型看到的**（system reminder）：`<partial_attributes>`（超限丢弃）、`<invalid_attributes>`（不可用）、`<incomplete_attributes>`（值内丢弃）三行，按需出现。
+- **skill 看到的**（`get_conversation_attributes` 的返回）：`truncation_note` / `invalid_note` / `incomplete_note` 三个字段，按需出现。
+- **调用方看到的**（run 的 SSE 流）：一条 `warning` 事件，`code` 为 `conversation_attributes_truncated`，`data` 里带 `dropped_over_ceiling` / `dropped_unusable` / `dropped_inside_values` 三个计数。
+- **创建会话的调用方看到的**（创建 Conversation 的响应）：External API V1 与 Agent API 都会在会话属性放不下时多返回一个 `attributes_dropped` 对象，字段是 `over_ceiling` / `unusable` / `inside_values`，与上面三个计数一一对应；全部放得下时不返回该字段。
 
 ### 1.2 prompt 里长什么样
 
@@ -65,10 +86,11 @@ curl -X POST "${DEERFLOW_BASE_URL}/api/v1/external/conversations" \
 </system-reminder>
 ```
 
-两点细节：
+三点细节：
 
 - `<attributes>` 里是**按键名排序后的 JSON 文本**，并且 `&`、`<`、`>` 做了 XML 转义。要拿精确原值，用工具，不要从这段文本里抠字符串。
-- 会话没有可用属性时，整段 `<conversation_attributes>` 不会出现（连标签都没有），不会有空壳提示。
+- 会话压根没写 `metadata` 时，整段 `<conversation_attributes>` 不会出现（连标签都没有），不会有空壳提示。
+- 写了 `metadata` 但全部被丢弃时，这一段**会出现**，并在 `<attributes>` 后面带上 `<partial_attributes>` / `<invalid_attributes>` / `<incomplete_attributes>` 说明丢了什么，模型据此知道不能靠猜。
 
 ### 1.3 工具返回什么
 
@@ -89,9 +111,17 @@ curl -X POST "${DEERFLOW_BASE_URL}/api/v1/external/conversations" \
 ```json
 {
   "conversation_attributes": {},
-  "note": "当前会话没有任何调用方属性（未在会话创建时写入 client_metadata）。"
+  "note": "当前会话没有任何可用属性（未在会话创建时写入 client_metadata，或写入的属性全部被丢弃或不可用）。"
 }
 ```
+
+属性被部分丢弃时，返回值里会多出说明字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `truncation_note` | 有键因为键数或长度上限没注入 |
+| `invalid_note` | 有键格式不合法（类型不支持、空值、嵌套过深、键名超长）没注入 |
+| `incomplete_note` | 属性注入了，但内部有子键或元素被丢掉 |
 
 skill 必须能处理 `conversation_attributes` 为空对象的情况：不要编造发起人，也不要拿对话里出现的第一个人名当发起人。
 
@@ -346,7 +376,7 @@ prompt 里的 `<conversation_attributes>` 是会话第一轮插进历史的一�
 
 | 行为 | 位置 |
 | --- | --- |
-| 白名单与预算（32 键 / 64 字符键名 / 512 字符值 / 2 层嵌套 / 16 项 / 4096 字符） | `backend/packages/harness/deerflow/runtime/runs/worker.py`（`_sanitize_conversation_attributes`、`_bound_attribute_value`） |
+| 白名单与预算（32 键 / 64 字符键名 / 512 字符值 / 2 层嵌套 / 16 项 / 4096 字符） | `backend/packages/harness/deerflow/runtime/runs/worker.py`（`_bound_conversation_attributes_report`、`_bound_attribute_value`） |
 | 从 thread metadata 的 `client_metadata` 读取，并强制覆盖运行上下文 | `backend/packages/harness/deerflow/runtime/runs/worker.py`（run 装配段、`_install_runtime_context`） |
 | prompt 注入与固定说明、每会话一次 | `backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py`（`_CONVERSATION_ATTRIBUTES_NOTE`、`_build_conversation_attributes_section`、`_inject`） |
 | 只读工具 | `backend/packages/harness/deerflow/tools/builtins/conversation_attributes_tool.py`；注册于 `backend/packages/harness/deerflow/tools/tools.py`（`BUILTIN_TOOLS`） |

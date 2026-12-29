@@ -14,6 +14,7 @@ from deerflow.connectors.adapters.starrocks import StarRocksConnectorAdapter
 from deerflow.connectors.errors import (
     ConnectorAuthorizationError,
     ConnectorCapabilityError,
+    ConnectorSqlCredentialTableError,
     ConnectorSqlUnparseableError,
 )
 from deerflow.connectors.policy import merge_database_policies
@@ -129,6 +130,41 @@ async def test_system_catalog_capability_alone_cannot_read_business_tables(servi
     with pytest.raises(ConnectorAuthorizationError) as denied:
         await service.query_database(connector.id, "SELECT * FROM orders.fact_orders", reason="x", context=context)
     assert DATABASE_QUERY in denied.value.message
+
+
+@pytest.mark.asyncio
+async def test_server_metadata_needs_catalog_and_query_capabilities(service: ConnectorService):
+    connector = await _mysql_connector(service)
+    # The catalog capability alone covers ``information_schema`` but not the
+    # whole-server schemas: ``mysql`` / ``performance_schema`` / ``sys``
+    # describe the server, so they need the business-query capability too.
+    catalog_only = ConnectorRuntimeContext(
+        user_id="owner",
+        connector_capabilities={connector.id: [DATABASE_QUERY_SYSTEM_CATALOG]},
+    )
+
+    with pytest.raises(ConnectorAuthorizationError) as denied:
+        await service.query_database(connector.id, "SELECT * FROM mysql.db", reason="x", context=catalog_only)
+    assert DATABASE_QUERY in denied.value.message
+
+    both = catalog_only.model_copy(
+        update={"connector_capabilities": {connector.id: [DATABASE_QUERY_SYSTEM_CATALOG, DATABASE_QUERY]}}
+    )
+    result = await service.query_database(connector.id, "SELECT * FROM mysql.db", reason="x", context=both)
+    assert result.rows == [[1]]
+
+
+@pytest.mark.asyncio
+async def test_credential_tables_are_denied_even_with_every_capability(service: ConnectorService):
+    connector = await _mysql_connector(service)
+    context = ConnectorRuntimeContext(
+        user_id="owner",
+        connector_capabilities={connector.id: [DATABASE_QUERY, DATABASE_QUERY_SYSTEM_CATALOG]},
+    )
+
+    with pytest.raises(ConnectorSqlCredentialTableError) as denied:
+        await service.query_database(connector.id, "SELECT * FROM mysql.user", reason="x", context=context)
+    assert denied.value.code == "connector.sql.credential_table_denied"
 
 
 @pytest.mark.asyncio
@@ -296,7 +332,9 @@ async def test_published_map_with_any_capability_still_lists_the_connector(servi
     summaries = await service.list_available_summaries(context=context)
 
     assert [summary["id"] for summary in summaries] == [connector.id]
-    assert summaries[0]["capabilities"] == [DATABASE_QUERY]
+    # ``database.query`` covers the narrow sampling capability, so both are
+    # reported as visible for this connector.
+    assert summaries[0]["capabilities"] == [DATABASE_QUERY, DATABASE_TABLE_SAMPLE]
 
 
 def test_registry_declares_read_only_enforcement_per_engine():
@@ -329,9 +367,11 @@ def test_registry_exposes_capability_metadata_to_the_frontend():
     assert DATABASE_QUERY_SYSTEM_CATALOG in definitions
     assert DATABASE_CONNECT_TEST in definitions
     assert definitions[CONNECTOR_ACTION_GENERIC]["default_granted"] is False
-    # Sampling was retired as a standalone capability: it is plain SELECT.
-    assert DATABASE_TABLE_SAMPLE not in definitions
-    assert DATABASE_TABLE_SAMPLE not in get_connector_registry().get("mysql").capabilities
+    # Sampling is a narrow capability of its own: ``database.query`` covers it,
+    # but a grant naming only sampling must not authorize arbitrary SELECTs, so
+    # it is exposed (never implied by ownership) instead of being hidden.
+    assert definitions[DATABASE_TABLE_SAMPLE]["default_granted"] is False
+    assert DATABASE_TABLE_SAMPLE in get_connector_registry().get("mysql").capabilities
     for definition in definitions.values():
         assert definition["display_name"]["zh-CN"]
         assert definition["display_name"]["en-US"]

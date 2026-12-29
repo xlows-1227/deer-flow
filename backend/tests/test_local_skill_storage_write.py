@@ -40,6 +40,25 @@ def _skill_markdown(name: str) -> str:
     return f"---\nname: {name}\ndescription: Test skill\n---\n\n# {name}\n"
 
 
+def test_can_access_custom_skill_dir_tracks_owner_and_isolation(tmp_path):
+    """The public accessor must mirror the protected gate, including the unowned case."""
+    root = tmp_path / "skills"
+    root.mkdir(parents=True)
+    open_storage = LocalSkillStorage(host_path=str(root), enforce_owner_isolation=False)
+    skill_dir = open_storage.get_custom_skill_dir("demo")
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    assert open_storage.can_access_custom_skill_dir(skill_dir) is True
+
+    isolated = LocalSkillStorage(host_path=str(root), enforce_owner_isolation=True)
+    with _as_user("user-a"):
+        isolated.write_custom_skill("owned", "SKILL.md", _skill_markdown("owned"))
+    owned_dir = isolated.get_custom_skill_dir("owned")
+    with _as_user("user-b"):
+        assert isolated.can_access_custom_skill_dir(owned_dir) is False
+    with _as_user("user-a"):
+        assert isolated.can_access_custom_skill_dir(owned_dir) is True
+
+
 def _mode(path) -> int:
     return stat.S_IMODE(path.stat().st_mode)
 
@@ -342,3 +361,13 @@ def test_delete_support_path_still_allows_nested_cleanup(storage, skill_dir):
     (nested / "notes.md").write_text("stale", encoding="utf-8")
     storage.delete_custom_skill_file("demo-skill", "skills/demo-skill/notes.md")
     assert not (nested / "notes.md").exists()
+
+
+def test_write_preserves_the_line_endings_of_the_content(tmp_path, storage):
+    """The file must contain exactly the bytes it was given (no CRLF rewriting)."""
+    content = "line one\r\nline two\nline three"
+
+    storage.write_custom_skill("demo-skill", "SKILL.md", content)
+
+    written = (tmp_path / "custom" / "demo-skill" / "SKILL.md").read_bytes()
+    assert written == content.encode("utf-8")

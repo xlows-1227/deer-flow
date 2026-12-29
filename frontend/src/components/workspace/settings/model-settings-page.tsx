@@ -44,7 +44,6 @@ import {
   createCustomModel,
   deleteCustomModel,
   loadCustomModels,
-  MASKED_API_KEY,
   updateCustomModel,
   type CustomModel,
   type ModelProvider,
@@ -54,66 +53,23 @@ import { cn } from "@/lib/utils";
 
 import { useOnboardingGuide } from "../onboarding/onboarding-guide-provider";
 
+import {
+  DEFAULT_BASE_URLS,
+  GAIA_DEFAULTS,
+  MODEL_FORM_DEFAULTS,
+  modelFormFromModel,
+  PROVIDER_SUPPORTS_THINKING,
+  type ModelForm,
+} from "./model-capabilities";
 import { SettingsDialogSlot } from "./settings-dialog-slots";
 import { SettingsSection } from "./settings-section";
 
-type ModelForm = {
-  id: string | null;
-  name: string;
-  provider: ModelProvider;
-  model: string;
-  baseUrl: string;
-  apiKey: string;
-  hasStoredKey: boolean;
-  enabled: boolean;
-  supportsThinking: boolean;
-  supportsVision: boolean;
-};
-
-const GAIA_DEFAULTS = {
-  name: "yumcode-pro",
-  model: "yumcode-pro",
-  baseUrl: "http://api.llm.prd.yumc.local/v1",
-} as const;
-
-const DEFAULT_BASE_URLS: Record<ModelProvider, string> = {
-  gaia: GAIA_DEFAULTS.baseUrl,
-  openai: "https://api.openai.com/v1",
-  anthropic: "https://api.anthropic.com",
-};
-
-const emptyForm: ModelForm = {
-  id: null,
-  name: GAIA_DEFAULTS.name,
-  provider: "gaia",
-  model: GAIA_DEFAULTS.model,
-  baseUrl: GAIA_DEFAULTS.baseUrl,
-  apiKey: "",
-  hasStoredKey: false,
-  enabled: true,
-  supportsThinking: true,
-  supportsVision: false,
-};
+const emptyForm: ModelForm = MODEL_FORM_DEFAULTS;
 
 type ModelSettingsPageProps = {
   settingsOpen?: boolean;
   onFormOpenChange?: (open: boolean) => void;
 };
-
-function formFromModel(model: CustomModel): ModelForm {
-  return {
-    id: model.id,
-    name: model.name,
-    provider: model.provider,
-    model: model.model,
-    baseUrl: model.base_url ?? DEFAULT_BASE_URLS[model.provider],
-    apiKey: model.has_api_key ? MASKED_API_KEY : "",
-    hasStoredKey: model.has_api_key,
-    enabled: model.enabled,
-    supportsThinking: model.supports_thinking ?? true,
-    supportsVision: model.supports_vision ?? false,
-  };
-}
 
 type ReasoningEffortOverride = "minimal" | "low" | "medium" | "high";
 
@@ -166,7 +122,7 @@ export function ModelSettingsPage({
   };
 
   const openEditDialog = (model: CustomModel) => {
-    setForm(formFromModel(model));
+    setForm(modelFormFromModel(model));
     setDialogOpen(true);
   };
 
@@ -284,6 +240,7 @@ export function ModelSettingsPage({
           name: GAIA_DEFAULTS.name,
           model: GAIA_DEFAULTS.model,
           baseUrl: GAIA_DEFAULTS.baseUrl,
+          supportsThinking: PROVIDER_SUPPORTS_THINKING[provider],
         };
       }
       return {
@@ -292,6 +249,7 @@ export function ModelSettingsPage({
         name: "",
         model: "",
         baseUrl: DEFAULT_BASE_URLS[provider],
+        supportsThinking: PROVIDER_SUPPORTS_THINKING[provider],
       };
     });
   };
@@ -393,6 +351,7 @@ export function ModelSettingsPage({
                       type="button"
                       variant="ghost"
                       size="icon"
+                      aria-label={`${t.settings.models.editModel}: ${model.name}`}
                       onClick={() => openEditDialog(model)}
                     >
                       <PencilIcon className="size-4" />
@@ -401,6 +360,7 @@ export function ModelSettingsPage({
                       type="button"
                       variant="ghost"
                       size="icon"
+                      aria-label={`${t.settings.models.deleteModel}: ${model.name}`}
                       onClick={() => void handleDelete(model)}
                     >
                       <Trash2Icon className="size-4" />

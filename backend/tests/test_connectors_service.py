@@ -5,7 +5,7 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from deerflow.config.app_config import AppConfig
-from deerflow.config.connectors_config import ConnectorsConfig
+from deerflow.config.connectors_config import ConnectorDatabaseDefaultPolicyConfig, ConnectorDefaultPolicyConfig, ConnectorsConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.connectors.errors import ConnectorAuthorizationError, ConnectorDisabledError, ConnectorNotFoundError, ConnectorValidationError
 from deerflow.connectors.registry import ConnectorRegistry
@@ -29,6 +29,17 @@ class FakeAdapter:
         return ConnectorMetadata(schemas=[{"name": "orders", "tables": []}], tables=[])
 
     async def query(self, instance, sql, policy, context, *, secrets=None):  # noqa: ARG002
+        return QueryResult(columns=[QueryColumn(name="n", type="integer")], rows=[[1]], row_count=1)
+
+
+class CapturingAdapter(FakeAdapter):
+    """Records the SQL that the guard handed to the engine."""
+
+    def __init__(self) -> None:
+        self.sqls: list[str] = []
+
+    async def query(self, instance, sql, policy, context, *, secrets=None):  # noqa: ARG002
+        self.sqls.append(sql)
         return QueryResult(columns=[QueryColumn(name="n", type="integer")], rows=[[1]], row_count=1)
 
 
@@ -85,7 +96,7 @@ async def test_connector_service_query_audits_and_masks_secrets(connector_servic
 
 
 @pytest.mark.asyncio
-async def test_database_table_sample_is_authorized_as_database_query(connector_service: ConnectorService):
+async def test_database_table_sample_is_authorized_by_a_database_query_grant(connector_service: ConnectorService):
     connector = await connector_service.create_connector(
         {
             "name": "orders",
@@ -110,7 +121,7 @@ async def test_database_table_sample_is_authorized_as_database_query(connector_s
 
     assert result.rows == [[1]]
     audit = await connector_service.repository.list_audit(connector_id=connector.id)
-    assert audit[0]["capability"] == "database.query"
+    assert audit[0]["capability"] == "database.table.sample"
     assert audit[0]["operation"] == "sample"
 
     with pytest.raises(ConnectorAuthorizationError):
@@ -127,8 +138,8 @@ async def test_database_table_sample_is_authorized_as_database_query(connector_s
 
 
 @pytest.mark.asyncio
-async def test_legacy_sample_capability_in_release_map_still_authorizes(connector_service: ConnectorService):
-    """Old Release snapshots keep the retired capability name; treat it as database.query."""
+async def test_a_narrow_sample_capability_does_not_authorize_an_arbitrary_query(connector_service: ConnectorService):
+    """The sample capability stays narrow: it must not open arbitrary SELECTs."""
     connector = await connector_service.create_connector(
         {
             "name": "orders",
@@ -147,17 +158,17 @@ async def test_legacy_sample_capability_in_release_map_still_authorizes(connecto
     sampled = await connector_service.sample_database_table(
         connector.id, schema="orders", table="fact_orders", limit=5, context=context
     )
-    queried = await connector_service.query_database(
-        connector.id, "select * from orders.fact_orders", reason="legacy release", context=context
-    )
-
     assert sampled.rows == [[1]]
-    assert queried.rows == [[1]]
+
+    with pytest.raises(ConnectorAuthorizationError):
+        await connector_service.query_database(
+            connector.id, "select * from orders.fact_orders", reason="narrow grant", context=context
+        )
 
 
 @pytest.mark.asyncio
-async def test_legacy_sample_grant_row_still_authorizes_database_query(connector_service: ConnectorService):
-    """Grant rows written before retirement must not be rejected after the change."""
+async def test_legacy_sample_grant_row_authorizes_sampling_only(connector_service: ConnectorService):
+    """Grant rows written before the split keep working for sampling only."""
     connector = await connector_service.create_connector(
         {
             "name": "orders",
@@ -178,12 +189,12 @@ async def test_legacy_sample_grant_row_still_authorizes_database_query(connector
     sampled = await connector_service.sample_database_table(
         connector.id, schema="orders", table="fact_orders", limit=5, context=context
     )
-    queried = await connector_service.query_database(
-        connector.id, "select * from orders.fact_orders", reason="legacy grant", context=context
-    )
-
     assert sampled.rows == [[1]]
-    assert queried.rows == [[1]]
+
+    with pytest.raises(ConnectorAuthorizationError):
+        await connector_service.query_database(
+            connector.id, "select * from orders.fact_orders", reason="legacy grant", context=context
+        )
 
 
 @pytest.mark.asyncio
@@ -654,5 +665,137 @@ async def test_connector_service_partial_inline_credential_preserves_existing_se
         )
         assert unchanged.credential.ref == original_ref
         assert unchanged.credential.username == "newuser"
+    finally:
+        await engine.dispose()
+
+@pytest.mark.asyncio
+async def test_partial_policy_update_keeps_the_fields_the_caller_omitted(connector_service: ConnectorService):
+    """A partial policy update must not drop the stored fields back to the type default."""
+    connector = await connector_service.create_connector(
+        {
+            "name": "orders",
+            "type": "mysql",
+            "config": {"host": "db", "database": "orders"},
+            "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            "default_policy": {"allowed_schemas": ["orders"], "max_rows": 10},
+        },
+        owner_id="u1",
+    )
+
+    updated = await connector_service.update_connector(
+        connector.id,
+        {"default_policy": {"max_rows": 20}},
+        owner_id="u1",
+    )
+
+    assert updated.default_policy["allowed_schemas"] == ["orders"]
+    assert updated.default_policy["max_rows"] == 20
+
+
+@pytest.mark.asyncio
+async def test_submitted_policy_replaces_the_stored_value_of_the_same_field(connector_service: ConnectorService):
+    """An explicit value still wins: the stored list is replaced, not intersected."""
+    connector = await connector_service.create_connector(
+        {
+            "name": "orders",
+            "type": "mysql",
+            "config": {"host": "db", "database": "orders"},
+            "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            "default_policy": {"allowed_schemas": ["orders"], "max_rows": 10},
+        },
+        owner_id="u1",
+    )
+
+    updated = await connector_service.update_connector(
+        connector.id,
+        {"default_policy": {"allowed_schemas": ["orders", "crm"]}},
+        owner_id="u1",
+    )
+
+    assert updated.default_policy["allowed_schemas"] == ["orders", "crm"]
+    assert updated.default_policy["max_rows"] == 10
+
+@pytest.mark.asyncio
+async def test_platform_row_ceiling_applies_when_the_connector_has_no_own_limit(tmp_path):
+    """A platform-level ``max_rows`` above the default must reach the executed SQL."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'connectors.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    repo = ConnectorRepository(async_sessionmaker(engine, expire_on_commit=False))
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        connectors=ConnectorsConfig(
+            enabled=True,
+            default_policy=ConnectorDefaultPolicyConfig(
+                database=ConnectorDatabaseDefaultPolicyConfig(max_rows=50000),
+            ),
+        ),
+    )
+    service = ConnectorService(repo, secret_store=FakeSecretStore(), app_config=app_config)
+    capturing = CapturingAdapter()
+    service._adapters["mysql"] = capturing
+    try:
+        connector = await service.create_connector(
+            {
+                "name": "orders",
+                "type": "mysql",
+                "config": {"host": "db", "database": "orders"},
+                "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            },
+            owner_id="u1",
+        )
+
+        # The stored policy must not bake in the default row ceiling, otherwise
+        # the platform value could never be larger.
+        assert "max_rows" not in connector.default_policy
+
+        await service.query_database(
+            connector.id,
+            "select * from orders.fact_orders",
+            reason="platform ceiling",
+            context=ConnectorRuntimeContext(user_id="u1"),
+        )
+
+        assert capturing.sqls == ["select * from orders.fact_orders LIMIT 50000"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_platform_account_gate_reaches_the_effective_policy(tmp_path):
+    """The documented platform switch must reach the policy, not be dropped by the config model."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'connectors.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    repo = ConnectorRepository(async_sessionmaker(engine, expire_on_commit=False))
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        connectors=ConnectorsConfig(
+            enabled=True,
+            default_policy=ConnectorDefaultPolicyConfig(
+                database=ConnectorDatabaseDefaultPolicyConfig(require_read_only_account=True),
+            ),
+        ),
+    )
+    service = ConnectorService(repo, secret_store=FakeSecretStore(), app_config=app_config)
+    service._adapters["mysql"] = FakeAdapter()
+    try:
+        connector = await service.create_connector(
+            {
+                "name": "orders",
+                "type": "mysql",
+                "config": {"host": "db", "database": "orders"},
+                "credential": {"provider": "env", "ref": "MYSQL_URL"},
+            },
+            owner_id="u1",
+        )
+
+        decision = await service.authorize_capability(
+            connector.id,
+            "database.query",
+            context=ConnectorRuntimeContext(user_id="u1"),
+        )
+
+        assert decision.effective_policy["require_read_only_account"] is True
     finally:
         await engine.dispose()

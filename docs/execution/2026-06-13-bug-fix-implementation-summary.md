@@ -106,7 +106,7 @@ cd frontend && npx vitest run tests/unit/core/tasks tests/unit/core/messages tes
 
 ## Review 后重新修复
 
-针对 `docs/design/2026-06-13-bug-fix-code-review.md` 中提出的回归/不完美项，进行了第二轮修复：
+针对 `docs/design/2026-06-14-bug-fix-code-review.md#bug-v1` 中提出的回归/不完美项，进行了第二轮修复：
 
 ### 后端
 
@@ -190,7 +190,7 @@ cd frontend && npx vitest run tests/unit/core/tasks tests/unit/core/messages tes
 
 ## Review V2 后再次修复
 
-针对 `docs/design/2026-06-13-bug-fix-code-review-v2.md` 中提出的 3 项 P1 与 3 项 P2 问题，进行了第三轮修复：
+针对 `docs/design/2026-06-14-bug-fix-code-review.md#bug-v2` 中提出的 3 项 P1 与 3 项 P2 问题，进行了第三轮修复：
 
 ### P1
 
@@ -274,7 +274,7 @@ cd frontend && npx vitest run tests/unit/core/tasks tests/unit/core/messages tes
 
 ## Review V3 后再次修复
 
-针对 `docs/design/2026-06-14-bug-fix-code-review-v3.md` 中提出的 2 项 P1、3 项 P2 与 2 项 P3 问题，进行了第四轮修复：
+针对 `docs/design/2026-06-14-bug-fix-code-review.md#bug-v3` 中提出的 2 项 P1、3 项 P2 与 2 项 P3 问题，进行了第四轮修复：
 
 ### P1
 

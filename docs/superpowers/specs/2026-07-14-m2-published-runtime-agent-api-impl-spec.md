@@ -9,7 +9,7 @@
 - 设计文档：[2026-07-12-multi-tenant-agent-publishing-design.md](./2026-07-12-multi-tenant-agent-publishing-design.md)
 - 开发计划：[../plans/2026-07-12-multi-tenant-agent-publishing-dev-plan.md](../plans/2026-07-12-multi-tenant-agent-publishing-dev-plan.md)
 - M1 实现规格：[2026-07-12-m1-agent-control-plane-impl-spec.md](./2026-07-12-m1-agent-control-plane-impl-spec.md)
-- M2 代码复审：[2026-07-14-m2-published-runtime-agent-api-code-review.md](./2026-07-14-m2-published-runtime-agent-api-code-review.md)
+- M2 代码复审：[2026-07-14-m2-published-runtime-agent-api-code-review.md](2026-07-14-m2-published-runtime-agent-api-review-log.md#m2-r1)
 
 **覆盖范围：** M2 的 6 个功能项（F2.1–F2.6）：受信任发布上下文、无记忆运行策略、Agent API Key、Agent 公共 API、分层配额与预留/结算、精确用量与双主体审计。
 
@@ -290,7 +290,7 @@ tests/test_auth_type_system.py::test_csrf_does_not_exempt_old_login_path
 - timeout 在 worker 最终 token flush 前结算，`max_tokens_per_run` 也没有运行时强制点；
 - Key quota override 缺少写入期字段/正整数验证。
 
-详细证据、严重度与 Standards 轴结果见 [M2 代码复审](./2026-07-14-m2-published-runtime-agent-api-code-review.md)。这些问题关闭并补回归测试前，不应将 §11.1 的 focused regression 通过解释为 M2 Review Gate 通过。
+详细证据、严重度与 Standards 轴结果见 [M2 代码复审](2026-07-14-m2-published-runtime-agent-api-review-log.md#m2-r1)。这些问题关闭并补回归测试前，不应将 §11.1 的 focused regression 通过解释为 M2 Review Gate 通过。
 
 ### 11.5 第一次复审问题修复记录（2026-07-14，已由 §11.6 修正）
 
@@ -323,7 +323,7 @@ Standards 轴同步完成：Agent Key 管理通过 `published_agents.owner_user_
 6. quota settlement 只有进程内单次调用，没有 transient retry、shutdown drain 或持久化恢复；失败后 reservation 最终过期释放，但不会产生 usage row，不能满足“每个外部 Run 恰好一条”。
 7. `start_run()` 先持久化 pending Run，再经过可取消的 await/配置步骤创建 worker；此间的 `CancelledError` 逃逸 `except Exception` 清理，会留下无 worker/settlement 的 pending Run，幂等重试又复用该 Run 而不会补启动。
 
-Standards 轴仍有两项：运行时新增的 `SkillRevisionRepository.get(revision_id)` 没有 `owner_user_id`/public scope；`AgentUsageRepository.record_usage(values)` 在全局 `run_id` 冲突读取时不验证 owner。详细证据、严重度与所需回归见 [M2 代码复审 §7](./2026-07-14-m2-published-runtime-agent-api-code-review.md#7-修复后二次独立复审head-50788bbf)。
+Standards 轴仍有两项：运行时新增的 `SkillRevisionRepository.get(revision_id)` 没有 `owner_user_id`/public scope；`AgentUsageRepository.record_usage(values)` 在全局 `run_id` 冲突读取时不验证 owner。详细证据、严重度与所需回归见 [M2 代码复审 §7](2026-07-14-m2-published-runtime-agent-api-review-log.md#m2-r1)。
 
 本次验证记录：13 个相关测试文件 `171 passed, 2 failed`；两条失败均为固定点前已有的 RunManager 同时间戳排序基线，非 M2 diff 引入。`ruff check`、679 文件 format check、`git diff --check` 与 Alembic single head 通过。依赖 `tmp_path` 的用例已在获批的仓库内专用临时目录重跑，沙箱内 50 个 Temp ACL setup error 均已排除；PostgreSQL 并发门禁与真实模型 smoke 仍未执行。
 

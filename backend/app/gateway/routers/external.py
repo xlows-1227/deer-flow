@@ -21,6 +21,7 @@ from app.gateway.deps import (
 from app.gateway.external.config import get_external_api_config
 from app.gateway.external.errors import ExternalAPIError
 from app.gateway.external.models import (
+    ExternalAttributeDropSummary,
     ExternalConversationCreateRequest,
     ExternalConversationResponse,
     ExternalRunCreateRequest,
@@ -28,7 +29,7 @@ from app.gateway.external.models import (
     ExternalSkillsResponse,
     ExternalSkillSummary,
 )
-from app.gateway.external.service import ExternalConversationService
+from app.gateway.external.service import ExternalConversationService, conversation_attribute_drops
 from app.gateway.external.skill_policy import (
     available_external_skills,
     require_external_agent,
@@ -109,7 +110,10 @@ def _set_audit_context(
     request.state.external_audit_skill_name = skill_name
 
 
-def _conversation_response(row: dict[str, Any], *, request_id: str | None = None) -> ExternalConversationResponse:
+def _conversation_response(row: dict[str, Any], *, request_id: str | None = None, attributes_dropped: dict[str, int] | None = None) -> ExternalConversationResponse:
+    summary = None
+    if attributes_dropped and any(attributes_dropped.values()):
+        summary = ExternalAttributeDropSummary(**attributes_dropped)
     return ExternalConversationResponse(
         request_id=request_id,
         conversation_id=row["conversation_id"],
@@ -120,6 +124,7 @@ def _conversation_response(row: dict[str, Any], *, request_id: str | None = None
         external_conversation_id=row.get("external_conversation_id"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        attributes_dropped=summary,
     )
 
 
@@ -246,7 +251,11 @@ async def create_external_conversation(
             await idempotency.release(api_key_id=request.state.api_key_id, idempotency_key=idempotency_key)
         raise
     _set_audit_context(request, resource_type="conversation", resource_id=row["conversation_id"])
-    response = _conversation_response(row, request_id=getattr(request.state, "request_id", None))
+    response = _conversation_response(
+        row,
+        request_id=getattr(request.state, "request_id", None),
+        attributes_dropped=conversation_attribute_drops(body.metadata),
+    )
     if idempotency_key:
         if claimed:
             await idempotency.complete(

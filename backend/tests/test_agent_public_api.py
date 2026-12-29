@@ -344,6 +344,40 @@ def test_conversation_creation_encodes_credential_in_legacy_mapping_source(monke
     assert captured["credential_id"] == "key_1"
 
 
+def test_conversation_creation_reports_attributes_that_will_not_reach_the_model(monkeypatch):
+    class ConversationService:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def create(self, **values):
+            return _conversation()
+
+    monkeypatch.setattr(agent_public_api, "ExternalConversationService", ConversationService)
+    resolver = AsyncMock()
+    resolver.resolve.return_value = _context()
+    app = _router_app(resolver=resolver, conversations=AsyncMock())
+    client = TestClient(app)
+
+    crowded = {f"attr_{index}": index for index in range(40)}
+    response = client.post(
+        "/api/v1/agents/pa_1/conversations",
+        json={"external_conversation_id": "shared-id", "metadata": crowded},
+    )
+    assert response.status_code == 201
+    assert response.json()["attributes_dropped"] == {
+        "over_ceiling": 8,
+        "unusable": 0,
+        "inside_values": 0,
+    }
+
+    fitting = client.post(
+        "/api/v1/agents/pa_1/conversations",
+        json={"external_conversation_id": "other-id", "metadata": {"tier": "gold"}},
+    )
+    assert fitting.status_code == 201
+    assert "attributes_dropped" not in fitting.json()
+
+
 def test_public_run_body_cannot_select_model_release_skill_or_context():
     resolver = AsyncMock()
     resolver.resolve.return_value = _context()
@@ -872,3 +906,127 @@ def test_sanitize_stream_string_content_is_unchanged():
     assert sanitize_stream_payload([{"content": "hello"}], event="messages") == [
         {"content": "hello"}
     ]
+
+
+def test_sanitize_stream_keeps_the_warning_diagnostics():
+    """A warning carries its code and counters; the public stream needs them."""
+    payload = {
+        "code": "conversation_attributes_truncated",
+        "message": "Some conversation attributes were dropped before they reached the model.",
+        "dropped_over_ceiling": 18,
+        "dropped_unusable": 0,
+        "dropped_inside_values": 2,
+    }
+
+    cleaned = sanitize_stream_payload(payload, event="warning")
+
+    assert cleaned["code"] == "conversation_attributes_truncated"
+    assert cleaned["dropped_over_ceiling"] == 18
+    assert cleaned["dropped_inside_values"] == 2
+
+
+def test_sanitize_stream_keeps_the_warning_diagnostics_out_of_other_events():
+    """The counters must not leak into the content events."""
+    payload = {"code": "conversation_attributes_truncated", "dropped_over_ceiling": 18}
+
+    cleaned = sanitize_stream_payload(payload, event="values")
+
+    assert cleaned == {}
+
+
+def test_stream_run_end_event_carries_the_run_identifiers() -> None:
+    """The end event is diagnostic, but it must name the run it closes."""
+    import json
+
+    conversations = AsyncMock()
+    conversations.get_for_agent.return_value = _conversation()
+    resolver = AsyncMock()
+    resolver.resolve.return_value = _context()
+    record = _run_record(status=RunStatus.success)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(agent_public_api, "start_run", AsyncMock(return_value=record))
+
+    class Bridge:
+        async def subscribe(self, run_id, *, last_event_id=None):
+            yield END_SENTINEL
+
+    app = _router_app(resolver=resolver, conversations=conversations)
+    app.state.stream_bridge = Bridge()
+    app.state.run_manager = SimpleNamespace(cancel=AsyncMock())
+    try:
+        response = TestClient(app).post(
+            "/api/v1/agents/pa_1/conversations/conv_1/runs/stream",
+            json={"message": "hello"},
+        )
+    finally:
+        monkeypatch.undo()
+
+    assert response.status_code == 200
+    end_payload = None
+    for block in response.text.split("\n\n"):
+        if block.startswith("event: end"):
+            data_line = next(line for line in block.splitlines() if line.startswith("data:"))
+            end_payload = json.loads(data_line[len("data:") :])
+    assert end_payload == {"run_id": record.run_id, "conversation_id": "conv_1", "status": "success"}
+
+
+def _patch_uploads_storage(monkeypatch, tmp_path):
+    """Point the shared upload writer at a temporary per-thread directory."""
+    from app.gateway.routers import uploads as uploads_router
+
+    uploads_dir = tmp_path / "uploads"
+    uploads_dir.mkdir(parents=True)
+    mounted = SimpleNamespace(uses_thread_data_mounts=True)
+    monkeypatch.setattr(uploads_router, "ensure_uploads_dir", lambda thread_id, user_id=None: uploads_dir)
+    monkeypatch.setattr(uploads_router, "get_sandbox_provider", lambda: mounted)
+    monkeypatch.setattr(
+        uploads_router,
+        "get_paths",
+        lambda: SimpleNamespace(sandbox_uploads_dir=lambda thread_id, user_id=None: uploads_dir),
+    )
+    return uploads_dir
+
+
+def test_public_upload_route_keeps_image_too_large_code(monkeypatch, tmp_path):
+    uploads_dir = _patch_uploads_storage(monkeypatch, tmp_path)
+    resolver = AsyncMock()
+    resolver.resolve.return_value = _context()
+    conversations = AsyncMock()
+    conversations.get_for_agent.return_value = _conversation()
+    app = _router_app(resolver=resolver, conversations=conversations)
+
+    response = TestClient(app).post(
+        "/api/v1/agents/pa_1/conversations/conv_1/uploads",
+        files=[("files", ("huge.png", b"\0" * (21 * 1024 * 1024), "image/png"))],
+    )
+
+    assert response.status_code == 413
+    detail = response.json()["detail"]
+    assert detail["code"] == "image_too_large"
+    assert "单图最大支持20MB，请重新上传" in detail["message"]
+    assert list(uploads_dir.iterdir()) == []
+
+
+def test_public_upload_route_still_maps_document_ceilings_to_upload_too_large(monkeypatch, tmp_path):
+    from app.gateway.routers import uploads as uploads_router
+
+    uploads_dir = _patch_uploads_storage(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        uploads_router,
+        "_get_upload_limits",
+        lambda _config: uploads_router.UploadLimits(max_files=10, max_file_size=4, max_total_size=100),
+    )
+    resolver = AsyncMock()
+    resolver.resolve.return_value = _context()
+    conversations = AsyncMock()
+    conversations.get_for_agent.return_value = _conversation()
+    app = _router_app(resolver=resolver, conversations=conversations)
+
+    response = TestClient(app).post(
+        "/api/v1/agents/pa_1/conversations/conv_1/uploads",
+        files=[("files", ("notes.txt", b"0123456789", "text/plain"))],
+    )
+
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "upload_too_large"
+    assert list(uploads_dir.iterdir()) == []

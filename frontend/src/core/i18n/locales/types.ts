@@ -385,6 +385,12 @@ export interface Translations {
         connector: string,
       ) => string;
       grantsHighRiskConfirmAction: string;
+      grantsHighRiskRevokeTitle: string;
+      grantsHighRiskRevokeDescription: (
+        count: number,
+        connector: string,
+      ) => string;
+      grantsHighRiskRevokeAction: string;
       grantsMatrixPermissionColumn: string;
       grantsMatrixSelectAll: (connector: string) => string;
       grantsMatrixToggleRow: (capability: string) => string;
@@ -682,6 +688,7 @@ export interface Translations {
     skillInstallTooltip: string;
     toolCallOmitted: (count: number) => string;
     toolCallOmittedDetail: string;
+    emptyReplyHint: string;
     expandToolCalls: string;
     collapseToolCalls: string;
   };
@@ -842,6 +849,7 @@ export interface Translations {
       empty: string;
       addModel: string;
       editModel: string;
+      deleteModel: string;
       formDescription: string;
       name: string;
       namePlaceholder: string;

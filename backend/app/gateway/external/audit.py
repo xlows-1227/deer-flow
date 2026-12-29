@@ -21,15 +21,14 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _API_KEY_RE = re.compile(r"df[ak]_[A-Za-z0-9_-]+")
 # Default ceiling for managed routes whose body carries prompt text only.
 _MAX_REQUEST_BYTES = 256 * 1024
-# Mirror of ``agent_public_api._MAX_MESSAGE_BYTES`` used only when that module
-# cannot be imported (kept in sync by ``_run_message_byte_cap`` preferring the
-# live constant).
-_DEFAULT_RUN_MESSAGE_BYTES = 4_000_000
-# Run requests may inline image payloads, so their body ceiling is the *smaller*
-# of the attachment budget and the per-message schema bound. The allowance
-# covers the JSON envelope (message parts, metadata) that is not counted as
-# attachment bytes; without it the two limits would contradict each other at
-# the boundary.
+# Mirror of the fallback in ``agent_public_api._MAX_MESSAGE_BYTES``, used only
+# when that module cannot be imported (kept in sync by ``_run_message_byte_cap``
+# preferring the live, configuration-derived cap).
+_DEFAULT_RUN_MESSAGE_BYTES = 8_000_000
+# Run requests may inline image payloads, so their body ceiling follows the
+# configured attachment budget. The allowance covers the JSON envelope (message
+# parts, metadata) that is not counted as attachment bytes; without it the two
+# limits would contradict each other at the boundary.
 _RUN_BODY_ENVELOPE_ALLOWANCE = 64 * 1024
 _RUN_PATH_RE = re.compile(
     r"^/api/v1/agents/[^/]+/conversations/[^/]+/runs(?:/wait|/stream)?/?$"
@@ -69,49 +68,38 @@ def _is_run_path(path: str) -> bool:
     return bool(_RUN_PATH_RE.fullmatch(path))
 
 
-def _public_api_total_bytes() -> int | None:
-    """Return ``public_api.total_bytes`` from the live config, if available."""
-    try:
-        from deerflow.config import get_app_config
-
-        budget = getattr(get_app_config(), "public_api", None)
-        total = int(getattr(budget, "total_bytes", 0))
-    except Exception:  # configuration problems must not break auditing
-        logger.warning("Could not resolve public_api.total_bytes for request size limit", exc_info=True)
-        return None
-    return total if total > 0 else None
-
-
 def request_body_limit(path: str) -> int | None:
     """Return the body ceiling for *path*, or ``None`` when uncapped here.
 
     * ``/uploads`` -> ``None``: multipart uploads are governed by
       ``uploads.max_file_size`` / ``uploads.max_total_size`` inside the route,
       so a 256 KB pre-check would reject every real image.
-    * run routes -> ``min(public_api.total_bytes, per-message schema bound)``
-      (+ envelope allowance) so the request-level ceiling and the attachment
-      budget cannot disagree. The attachment budget alone is not a body
-      ceiling: a generous budget (e.g. 120 MB) would admit a body no legal
-      message can ever produce.
+    * run routes -> the per-message byte bound of the public API (+ envelope
+      allowance).  That bound *is* ``public_api.total_bytes``: a run request
+      may inline several large images (the configured budget allows eight
+      ~10 MiB images), so a body of that size is one a legal message can
+      produce.  The static constant is only the fallback for when the live
+      configuration cannot be resolved.
     * everything else -> the conservative prompt-only default.
     """
     if _is_upload_path(path):
         return None
     if _is_run_path(path):
-        total = _public_api_total_bytes()
-        message_cap = _run_message_byte_cap()
-        if total is not None:
-            message_cap = min(total, message_cap)
-        return message_cap + _RUN_BODY_ENVELOPE_ALLOWANCE
+        return _run_message_byte_cap() + _RUN_BODY_ENVELOPE_ALLOWANCE
     return _MAX_REQUEST_BYTES
 
 
 def _run_message_byte_cap() -> int:
-    """Per-message byte bound enforced by the public run request schema."""
-    try:
-        from app.gateway.routers.agent_public_api import _MAX_MESSAGE_BYTES
+    """Per-message byte bound enforced by the public run request schema.
 
-        return int(_MAX_MESSAGE_BYTES)
+    It resolves to ``public_api.total_bytes`` — the same budget the attachment
+    validation charges against — so the request body ceiling and the
+    attachment budget can never disagree.
+    """
+    try:
+        from app.gateway.routers.agent_public_api import _configured_message_byte_cap
+
+        return int(_configured_message_byte_cap())
     except Exception:  # pragma: no cover - import cycle / partial install
         logger.debug("Falling back to the default run message byte cap", exc_info=True)
         return _DEFAULT_RUN_MESSAGE_BYTES

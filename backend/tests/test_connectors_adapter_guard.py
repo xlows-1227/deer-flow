@@ -20,17 +20,44 @@ from deerflow.connectors.schemas import (
 )
 
 
+class _ScalarRow:
+    """Minimal ``CursorResult`` stand-in for ``SELECT @@SESSION.sql_mode``."""
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def first(self):
+        return (self._value,)
+
+
 class _FakeConnection:
-    def __init__(self, *, fail_read_only: bool = False, grants=None, fail_grants: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_read_only: bool = False,
+        grants=None,
+        fail_grants: bool = False,
+        fail_sql_mode: bool = False,
+    ) -> None:
         self.fail_read_only = fail_read_only
         self.grants = grants
         self.fail_grants = fail_grants
+        self.fail_sql_mode = fail_sql_mode
         self.statements: list[str] = []
         self.committed = False
+        # A mode that must be stripped before the query is allowed to run.
+        self.sql_mode = "STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES"
 
     async def execute(self, statement):
         sql = str(statement)
         self.statements.append(sql)
+        if "SELECT @@SESSION.sql_mode" in sql:
+            return _ScalarRow(self.sql_mode)
+        if sql.startswith("SET SESSION sql_mode"):
+            if self.fail_sql_mode:
+                raise RuntimeError("sql_mode cannot be changed")
+            self.sql_mode = sql.split("'")[1] if "'" in sql else ""
+            return []
         if self.fail_read_only and "SET SESSION TRANSACTION READ ONLY" in sql:
             raise RuntimeError("statement is not supported by this engine")
         if "SHOW GRANTS" in sql:
@@ -61,7 +88,10 @@ async def test_successful_read_only_session_is_committed_before_the_select():
 
     await MySQLConnectorAdapter().before_query(conn, DatabasePolicy())
 
-    assert conn.statements == ["SET SESSION TRANSACTION READ ONLY"]
+    # The escape semantics are pinned first, then the read-only transaction.
+    assert conn.statements[0] == "SELECT @@SESSION.sql_mode"
+    assert conn.statements[1] == "SET SESSION sql_mode = 'STRICT_TRANS_TABLES'"
+    assert conn.statements[-1] == "SET SESSION TRANSACTION READ ONLY"
     assert conn.committed is True
 
 
@@ -164,7 +194,7 @@ async def test_mysql_optional_gate_still_sets_the_session_and_then_checks_the_ac
 
     await MySQLConnectorAdapter().before_query(conn, DatabasePolicy(require_read_only_account=True))
 
-    assert conn.statements[0] == "SET SESSION TRANSACTION READ ONLY"
+    assert "SET SESSION TRANSACTION READ ONLY" in conn.statements
     assert conn.committed is True
     assert any(statement.startswith("SHOW GRANTS") for statement in conn.statements)
 
@@ -235,8 +265,9 @@ async def test_bound_parameter_lookalikes_are_executed_verbatim(sql: str):
     assert result.rows == [["ok"]]
     # ``exec_driver_sql`` bypasses SQLAlchemy's ``:name`` bind-parameter parsing.
     assert conn.driver_sql == [sql]
-    # Only the read-only session statement goes through ``execute``.
-    assert conn.statements == ["SET SESSION TRANSACTION READ ONLY"]
+    # Only the session hardening statements go through ``execute``.
+    assert conn.statements[0] == "SELECT @@SESSION.sql_mode"
+    assert conn.statements[-1] == "SET SESSION TRANSACTION READ ONLY"
 
 
 @pytest.mark.asyncio

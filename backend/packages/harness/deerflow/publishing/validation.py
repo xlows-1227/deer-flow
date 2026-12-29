@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from deerflow.connectors.schemas import canonical_capability, capability_matches
+from deerflow.connectors.schemas import capability_covers, capability_matches
 
 logger = logging.getLogger(__name__)
 
@@ -210,10 +210,12 @@ def validate_draft_for_publish(
         # Each declared connector capability must be covered by a grant.
         for cap in (info or {}).get("caps", []) if isinstance(info, dict) else []:
             # A capability is satisfied if any granted (instance, capability)
-            # pair matches the capability string (instance-agnostic check: the
+            # pair covers the capability string (instance-agnostic check: the
             # publish service separately confirms the granted instances belong
-            # to the owner). Retired names are compared canonically.
-            if not any(canonical_capability(granted_cap[1]) == canonical_capability(cap) for granted_cap in granted_caps):
+            # to the owner).  Retired names are compared canonically, and the
+            # broad ``database.query`` grant covers the narrow
+            # ``database.table.sample``.
+            if not any(capability_covers(granted_cap[1], cap) for granted_cap in granted_caps):
                 violations.append(
                     PublishViolation(
                         code="CONNECTOR_NOT_GRANTED",

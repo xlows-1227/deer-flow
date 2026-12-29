@@ -78,20 +78,22 @@ async def _active_owner_ids(owner_user_ids: Iterable[str]) -> set[str] | None:
     raw_ids = list(dict.fromkeys(str(uid) for uid in owner_user_ids if uid))
     if not raw_ids:
         return set()
+    from deerflow.persistence.engine import get_session_factory
+
+    if get_session_factory() is None:
+        # Explicit state check (not an exception): no persistence engine means
+        # no user directory, i.e. a memory/CLI deployment with no authenticated
+        # caller to protect. Only there is an unverifiable grant trusted.
+        logger.warning(
+            "Skill access: no persistence engine (memory/CLI deployment); shared skills for %d owner id(s) stay visible",
+            len(raw_ids),
+        )
+        return None
     try:
         from app.gateway.deps import get_local_provider
 
         repository = get_local_provider().repository
-    except RuntimeError:
-        # ``get_local_provider`` raises RuntimeError only when no engine/auth
-        # subsystem exists (memory or CLI deployments): there is no user
-        # directory — and no authenticated caller — to verify against.
-        logger.warning(
-            "Skill access: no auth provider wired; shared skills for %d owner id(s) cannot be verified and stay visible",
-            len(raw_ids),
-        )
-        return None
-    except Exception:  # noqa: BLE001 - any other provider failure must not widen access
+    except Exception:  # noqa: BLE001 - an engine without a provider must not widen access
         logger.warning("Skill access: user repository unavailable; hiding shared skills", exc_info=True)
         return set()
 
@@ -121,6 +123,78 @@ async def _active_owner_ids(owner_user_ids: Iterable[str]) -> set[str] | None:
     return active
 
 
+async def _verified_shared_rows(
+    *,
+    config: Any,
+    rows: list[Any],
+) -> list[Any]:
+    """Return the share rows that still grant access, verified server-side.
+
+    A share row is only authority while every one of these holds:
+
+    * the owner account still exists and is not deleted;
+    * the skill still exists on disk;
+    * the on-disk owner still matches the recorded grant owner.
+
+    Dropping any of them makes the row stale, and a stale row must not keep
+    granting read access to whoever it names.
+    """
+    if not rows:
+        return []
+
+    active_owners = await _active_owner_ids({row.owner_user_id for row in rows if getattr(row, "owner_user_id", None)})
+
+    storage = get_or_new_skill_storage(app_config=config)
+    verified: list[Any] = []
+    seen: set[str] = set()
+    for row in rows:
+        skill_name = getattr(row, "skill_name", None)
+        if not skill_name or skill_name in seen:
+            continue
+        owner_user_id = getattr(row, "owner_user_id", None)
+        if not owner_user_id:
+            # A row without an owner id cannot be checked against the on-disk
+            # ownership metadata, so it proves nothing and grants nothing.
+            logger.warning(
+                "Skill access: ignoring share for %s: row has no owner_user_id",
+                skill_name,
+            )
+            continue
+        if active_owners is not None and owner_user_id.casefold() not in active_owners:
+            continue
+        try:
+            skill_dir = storage.get_custom_skill_dir(skill_name)
+        except ValueError:
+            continue
+        if not (skill_dir / SKILL_MD_FILE).exists():
+            # DB drift: the grant references a skill that no longer exists.
+            continue
+        # The share row is only authority while the directory still belongs to
+        # the recorded owner.  After an ownership transfer (or a hand-edited
+        # ``.owners/*.json``) the row grants nothing, otherwise a stale grant
+        # would expose the new owner's skill to the old recipient.
+        on_disk_owner = read_custom_skill_owner(skill_dir)
+        # A missing or unreadable owner file means the directory is not provably
+        # owned by the recorded owner, so the row grants nothing.
+        if not on_disk_owner:
+            logger.warning(
+                "Skill access: ignoring share for %s: no readable on-disk owner metadata",
+                skill_name,
+            )
+            continue
+        if on_disk_owner.casefold() != owner_user_id.casefold():
+            logger.warning(
+                "Skill access: ignoring share for %s: on-disk owner %s no longer matches grant owner %s",
+                skill_name,
+                on_disk_owner,
+                owner_user_id,
+            )
+            continue
+        seen.add(skill_name)
+        verified.append(row)
+    return verified
+
+
 async def load_shared_skill_grants(
     *,
     config: Any,
@@ -135,42 +209,21 @@ async def load_shared_skill_grants(
     if not user_id or share_repo is None:
         return []
     rows = await share_repo.list_shares_for_shared_user(str(user_id))
-    rows = [row for row in rows if getattr(row, "skill_name", None)]
+    # A row without an owner id cannot be verified on disk, so it is dropped
+    # here instead of being turned into an unverifiable grant.
+    rows = [
+        row
+        for row in rows
+        if getattr(row, "skill_name", None) and getattr(row, "owner_user_id", None)
+    ]
     if not rows:
         return []
 
-    active_owners = await _active_owner_ids({row.owner_user_id for row in rows if getattr(row, "owner_user_id", None)})
-
-    storage = get_or_new_skill_storage(app_config=config)
-    by_name: dict[str, SkillGrant] = {}
-    for row in rows:
-        if row.skill_name in by_name:
-            continue
-        owner_user_id = getattr(row, "owner_user_id", None)
-        if active_owners is not None and owner_user_id and owner_user_id.casefold() not in active_owners:
-            continue
-        try:
-            skill_dir = storage.get_custom_skill_dir(row.skill_name)
-        except ValueError:
-            continue
-        if not (skill_dir / SKILL_MD_FILE).exists():
-            # DB drift: the grant references a skill that no longer exists.
-            continue
-        # The share row is only authority while the directory still belongs to
-        # the recorded owner.  After an ownership transfer (or a hand-edited
-        # ``.owners/*.json``) the row grants nothing, otherwise a stale grant
-        # would expose the new owner's skill to the old recipient.
-        on_disk_owner = read_custom_skill_owner(skill_dir)
-        if owner_user_id and on_disk_owner and on_disk_owner.casefold() != owner_user_id.casefold():
-            logger.warning(
-                "Skill access: ignoring share for %s: on-disk owner %s no longer matches grant owner %s",
-                row.skill_name,
-                on_disk_owner,
-                owner_user_id,
-            )
-            continue
-        by_name[row.skill_name] = SkillGrant(skill_name=row.skill_name, owner_user_id=owner_user_id)
-    return [by_name[name] for name in sorted(by_name)]
+    verified = await _verified_shared_rows(config=config, rows=rows)
+    return [
+        SkillGrant(skill_name=row.skill_name, owner_user_id=getattr(row, "owner_user_id", None))
+        for row in sorted(verified, key=lambda item: item.skill_name)
+    ]
 
 
 def materialize_shared_skills(
@@ -287,13 +340,42 @@ async def ensure_run_skill_available(
     )
 
 
-async def is_shared_with_caller(*, skill_name: str, user_id: str | None, share_repo: Any | None) -> bool:
-    """Whether ``skill_name`` is a custom skill shared *to* ``user_id``."""
+async def is_shared_with_caller(
+    *,
+    skill_name: str,
+    user_id: str | None,
+    share_repo: Any | None,
+    config: Any | None = None,
+) -> bool:
+    """Whether ``skill_name`` is a custom skill shared *to* ``user_id``.
+
+    The share row alone is not enough: it must still be backed by an active
+    owner, an existing skill on disk and the same on-disk owner, exactly like
+    the grants handed to the runtime. Otherwise a stale row would keep
+    granting read access (or a misleading 403) after the skill was transferred
+    or deleted.
+    """
     if not user_id or share_repo is None:
         return False
     rows = await share_repo.list_shares_for_shared_user(str(user_id))
+    rows = [
+        row
+        for row in rows
+        if getattr(row, "skill_name", None) and getattr(row, "owner_user_id", None)
+    ]
+    if not rows:
+        return False
     target = skill_name.lower()
-    return any(str(getattr(row, "skill_name", "")).lower() == target for row in rows)
+    candidates = [row for row in rows if str(getattr(row, "skill_name", "")).lower() == target]
+    if not candidates:
+        return False
+    if config is None:
+        # Without a config the on-disk owner checks cannot run, so there is no
+        # way to prove the share is still backed by the directory: fail closed.
+        logger.warning("Skill access: no config available to verify share for %s; denying", skill_name)
+        return False
+    verified = await _verified_shared_rows(config=config, rows=candidates)
+    return bool(verified)
 
 
 __all__ = [

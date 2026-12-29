@@ -34,12 +34,49 @@ const SERVER_SUPPORT_ROOTS = new Set([
   "assets",
 ]);
 
+/**
+ * Root-level files the gateway accepts next to SKILL.md: a skill may document
+ * itself with README.md and state its working rules in AGENTS.md.
+ */
+const SERVER_ROOT_FILES = new Set(["readme.md", "agents.md"]);
+
 const BINARY_SKILL_FILE_PATTERN =
   /\.(skill|zip|png|jpe?g|gif|webp|svg|pdf|docx?|xlsx?|pptx?)$/i;
 
 export function isReadableSkillServerFile(path: string) {
   const fileName = path.replace(/\\/g, "/").split("/").pop() ?? path;
   return !BINARY_SKILL_FILE_PATTERN.test(fileName);
+}
+
+/**
+ * Cheap structural equality for two drafts (skill folder, file set, file
+ * contents, directories, and the metadata that marks locally edited paths).
+ *
+ * The editor skips replacing the draft when a server refresh returns the same
+ * snapshot, so every field that influences the editor has to be part of the
+ * comparison: the locally edited markers in particular protect local edits
+ * from the next thread import.
+ */
+export function hasSameDraftContent(a: SkillLocalDraft, b: SkillLocalDraft) {
+  if (a.skillName !== b.skillName) return false;
+  if (a.displayName !== b.displayName) return false;
+  if (a.descriptionZh !== b.descriptionZh) return false;
+  const aPaths = Object.keys(a.files);
+  if (aPaths.length !== Object.keys(b.files).length) return false;
+  for (const path of aPaths) {
+    if (a.files[path] !== b.files[path]) return false;
+  }
+  if (a.directories.length !== b.directories.length) return false;
+  for (let index = 0; index < a.directories.length; index += 1) {
+    if (a.directories[index] !== b.directories[index]) return false;
+  }
+  const aEdited = a.editedPaths ?? [];
+  const bEdited = b.editedPaths ?? [];
+  if (aEdited.length !== bEdited.length) return false;
+  for (let index = 0; index < aEdited.length; index += 1) {
+    if (aEdited[index] !== bEdited[index]) return false;
+  }
+  return true;
 }
 
 export function createEmptyLocalDraft(): SkillLocalDraft {
@@ -482,10 +519,20 @@ export function createFileInDirectory(directory: string, fileName: string) {
 export function findWorkspaceSkillMdPath(
   draft: SkillLocalDraft,
 ): string | null {
+  const skillName = draft.skillName?.trim();
+  const namedSkillMdPath = skillName
+    ? `${SKILL_WORKSPACE_DIR}/${skillName}/SKILL.md`
+    : null;
   let nestedSkillMdPath: string | null = null;
   for (const path of Object.keys(draft.files)) {
     const normalized = path.replace(/\\/g, "/").toLowerCase();
     if (normalized === SKILL_MD_WORKSPACE_PATH.toLowerCase()) {
+      return path;
+    }
+    if (
+      namedSkillMdPath &&
+      normalized === namedSkillMdPath.toLowerCase()
+    ) {
       return path;
     }
     if (
@@ -529,6 +576,130 @@ export function isValidServerSupportDirectory(path: string) {
   return SERVER_SUPPORT_ROOTS.has(topLevel);
 }
 
+/**
+ * What the frontend knows about the skill on the server.
+ *
+ * `subSkillDirs` lists the sub-skill directories that already exist on disk
+ * (`<skill>/skills/<sub>/`). The gateway only writes inside a registered
+ * sub-skill, so the frontend needs the same list to tell a legal sub-skill
+ * path from an illegal top-level folder.
+ */
+export interface ServerSkillPathOptions {
+  subSkillDirs?: string[];
+}
+
+function isKnownSubSkill(name: string, options: ServerSkillPathOptions) {
+  const key = name.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (!key) return false;
+  return (options.subSkillDirs ?? []).some(
+    (candidate) =>
+      candidate.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase() ===
+      key,
+  );
+}
+
+/**
+ * Whether a server-relative path may live inside a skill directory.
+ *
+ * The gateway accepts the support directories plus the two root-level
+ * instruction files; everything else (evaluation harnesses, logs, scratch
+ * output) has no place in a published skill. `skills/` holds the sub-skills,
+ * so `skills/<sub>/<file>` is writable only for a sub-skill that already
+ * exists on the server, and the editor addresses such a file as
+ * `<sub>/<file>`.
+ */
+export function isValidServerSkillPath(
+  path: string,
+  options: ServerSkillPathOptions = {},
+) {
+  const normalized = path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return false;
+  const segments = normalized.split("/");
+  const fileName = (segments[segments.length - 1] ?? "").toLowerCase();
+  if (fileName === "skill.md") {
+    // SKILL.md is the skill body and only exists at the skill root — except
+    // inside a registered sub-skill, which has its own body.
+    if (segments.length === 1) return true;
+    if (segments.length === 3 && (segments[0] ?? "").toLowerCase() === "skills") {
+      return isKnownSubSkill(segments[1] ?? "", options);
+    }
+    if (segments.length === 2) {
+      return isKnownSubSkill(segments[0] ?? "", options);
+    }
+    return false;
+  }
+  if (segments.length === 1) {
+    // Root-level instruction files (README.md / AGENTS.md).
+    return SERVER_ROOT_FILES.has(fileName);
+  }
+  const topLevel = (segments[0] ?? "").toLowerCase();
+  if (topLevel === "skills") {
+    // `skills/` holds the sub-skills: only `skills/<sub>/<file>` is writable.
+    if (segments.length < 3) return false;
+    return isKnownSubSkill(segments[1] ?? "", options);
+  }
+  if (SERVER_SUPPORT_ROOTS.has(topLevel)) {
+    // references/ templates/ scripts/ assets/
+    return true;
+  }
+  // Bare sub-skill form: `<sub>/<file>` addresses `skills/<sub>/<file>`.
+  return isKnownSubSkill(segments[0] ?? "", options);
+}
+
+/**
+ * Sub-skill directories the server snapshot already holds.
+ *
+ * A directory is a registered sub-skill only when it carries its own body
+ * (`SKILL.md` / `README.md`); the gateway applies the same rule.  A stray
+ * folder (`logs/`, `output/`) left in the tree is not a sub-skill, and
+ * treating it as one would let the editor plan a write the gateway refuses.
+ */
+export function collectServerSubSkillDirs(
+  draft: SkillLocalDraft,
+  skillName: string,
+): string[] {
+  const dirs = new Map<string, string>();
+  for (const path of Object.keys(draft.files)) {
+    const serverPath = workspacePathToServerPath(path, skillName);
+    const segments = serverPath.split("/");
+    if (segments.length < 2) continue;
+    const topLevel = (segments[0] ?? "").toLowerCase();
+    let candidate: string | undefined;
+    let rest: string[];
+    if (topLevel === "skills") {
+      candidate = segments[1];
+      rest = segments.slice(2);
+    } else if (!SERVER_SUPPORT_ROOTS.has(topLevel)) {
+      candidate = segments[0];
+      rest = segments.slice(1);
+    } else {
+      continue;
+    }
+    if (!candidate) continue;
+    const fileName = (rest[rest.length - 1] ?? "").toLowerCase();
+    if (rest.length !== 1 || (fileName !== "skill.md" && fileName !== "readme.md")) {
+      continue;
+    }
+    dirs.set(candidate.toLowerCase(), candidate);
+  }
+  return [...dirs.values()];
+}
+
+/**
+ * Whether the editor may create a directory inside the skill.
+ *
+ * The gateway creates the `skills/` container and the support directories,
+ * but a `skills/<sub>/` folder belongs to a sub-skill that already exists on
+ * the server.
+ */
+export function isCreatableServerDirectory(path: string) {
+  const normalized = path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return false;
+  if (normalized.toLowerCase() === "skills") return true;
+  if (!isValidServerSupportDirectory(normalized)) return false;
+  return !normalized.toLowerCase().startsWith("skills/");
+}
+
 export function workspaceDirectoryToServerPath(
   workspacePath: string,
   skillName: string,
@@ -544,7 +715,7 @@ export function workspaceDirectoryToServerPath(
     return null;
   }
   const serverPath = workspacePathToServerPath(normalized, skillName);
-  if (serverPath === "SKILL.md" || !isValidServerSupportDirectory(serverPath)) {
+  if (serverPath === "SKILL.md" || !isCreatableServerDirectory(serverPath)) {
     return null;
   }
   return serverPath;
@@ -634,9 +805,44 @@ export function reorganizeSkillsIntoNamedFolder(
   return next;
 }
 
+/**
+ * Workspace paths that cannot live inside a skill directory.
+ *
+ * A skill body may only hold `SKILL.md` plus the support directories
+ * (`skills/`, `references/`, `templates/`, `scripts/`, `assets/`).  Anything
+ * else the agent left in the thread output (evaluation harnesses, logs,
+ * scratch scripts) has no place in the published skill and would otherwise
+ * make the whole publish fail with an opaque 400.
+ */
+export function collectInvalidServerPaths(
+  draft: SkillLocalDraft,
+  skillName: string,
+  options: ServerSkillPathOptions = {},
+): string[] {
+  const invalid: string[] = [];
+  for (const path of Object.keys(draft.files)) {
+    const normalized = path.replace(/\\/g, "/");
+    if (
+      !normalized.startsWith(`${SKILL_WORKSPACE_DIR}/`) &&
+      normalized !== "SKILL.md"
+    ) {
+      continue;
+    }
+    const serverPath = workspacePathToServerPath(normalized, skillName);
+    if (serverPath === "SKILL.md") {
+      continue;
+    }
+    if (!isValidServerSkillPath(serverPath, options)) {
+      invalid.push(serverPath);
+    }
+  }
+  return invalid;
+}
+
 export function convertWorkspaceDraftToServerDraft(
   draft: SkillLocalDraft,
   skillName: string,
+  options: ServerSkillPathOptions = {},
 ): SkillLocalDraft {
   const files: Record<string, string> = {};
   const directories = new Set<string>();
@@ -648,7 +854,7 @@ export function convertWorkspaceDraftToServerDraft(
     }
     for (let index = 1; index < parts.length; index += 1) {
       const directory = parts.slice(0, index).join("/");
-      if (isValidServerSupportDirectory(directory)) {
+      if (isCreatableServerDirectory(directory)) {
         directories.add(directory);
       }
     }
@@ -673,6 +879,11 @@ export function convertWorkspaceDraftToServerDraft(
       continue;
     }
     const serverPath = workspacePathToServerPath(normalized, skillName);
+    if (!isValidServerSkillPath(serverPath, options)) {
+      // Not a legal location inside a skill directory: skip it here and let
+      // the caller report it instead of failing the whole publish.
+      continue;
+    }
     files[serverPath] = content;
     trackDirectory(serverPath);
   }
@@ -691,13 +902,33 @@ export function convertWorkspaceDraftToServerDraft(
 export function convertWorkspaceBinariesToServer(
   binaries: SkillLocalBinaryFile[],
   skillName: string,
+  options: ServerSkillPathOptions = {},
 ): SkillLocalBinaryFile[] {
   return binaries
     .map((entry) => ({
       ...entry,
       path: workspacePathToServerPath(entry.path, skillName),
     }))
-    .filter((entry) => entry.path !== "SKILL.md");
+    .filter((entry) => entry.path !== "SKILL.md")
+    .filter((entry) => isValidServerSkillPath(entry.path, options));
+}
+
+/**
+ * Server paths of binary attachments that cannot be uploaded into the skill.
+ *
+ * `convertWorkspaceBinariesToServer` drops them, so callers use this to report
+ * the loss instead of letting the files disappear silently.
+ */
+export function collectInvalidServerBinaryPaths(
+  binaries: SkillLocalBinaryFile[],
+  skillName: string,
+  options: ServerSkillPathOptions = {},
+): string[] {
+  return binaries
+    .map((entry) => workspacePathToServerPath(entry.path, skillName))
+    .filter(
+      (path) => path !== "SKILL.md" && !isValidServerSkillPath(path, options),
+    );
 }
 
 export async function publishLocalDraft(
@@ -724,10 +955,10 @@ export async function publishLocalDraft(
 
   for (const [path, content] of Object.entries(draft.files)) {
     const normalized = path.replace(/\\/g, "/");
-    if (
-      normalized === "SKILL.md" ||
-      normalized.toLowerCase().endsWith("/skill.md")
-    ) {
+    // Only the skill root holds the body. A nested `SKILL.md` belongs to a
+    // sub-skill and would overwrite the parent skill if it were written as
+    // the body.
+    if (normalized.toLowerCase() === "skill.md") {
       await writers.writeSkillMd(content);
       continue;
     }

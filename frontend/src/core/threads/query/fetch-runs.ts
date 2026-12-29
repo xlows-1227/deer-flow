@@ -3,8 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 
 import { fetch } from "../../api/fetcher";
 import { getBackendBaseURL } from "../../config";
+import { threadRunsQueryKey } from "./keys";
 
 export const THREAD_RUNS_PAGE_SIZE = 100;
+
+export { threadRunsQueryKey };
 
 /**
  * Fetch the list of runs for a thread, paginating through all pages.
@@ -13,7 +16,7 @@ export const THREAD_RUNS_PAGE_SIZE = 100;
  */
 export function useThreadRuns(threadId?: string) {
   return useQuery<Run[]>({
-    queryKey: ["thread", threadId],
+    queryKey: threadRunsQueryKey(threadId),
     queryFn: async () => {
       if (!threadId) {
         return [];

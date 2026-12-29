@@ -7,6 +7,7 @@ import {
   rehypeSplitWordsIntoSpans,
   rehypeStripBlockWhitespace,
 } from "../rehype";
+import { remarkRawHtmlAsText } from "./remark-raw-html-as-text";
 
 /**
  * Plugins for content that the agent, an uploaded file, or a sandbox artifact
@@ -26,7 +27,9 @@ export const untrustedMarkdownPlugins = {
   remarkPlugins: [
     remarkGfm,
     [remarkMath, { singleDollarTextMath: true }],
-  ] as StreamdownProps["remarkPlugins"],
+    // Raw HTML is shown as literal text instead of disappearing.
+    remarkRawHtmlAsText,
+  ] as unknown as StreamdownProps["remarkPlugins"],
   rehypePlugins: [
     [rehypeKatex, { output: "html" }],
     rehypeStripBlockWhitespace,
@@ -37,7 +40,8 @@ export const streamdownPluginsWithWordAnimation = {
   remarkPlugins: [
     remarkGfm,
     [remarkMath, { singleDollarTextMath: true }],
-  ] as StreamdownProps["remarkPlugins"],
+    remarkRawHtmlAsText,
+  ] as unknown as StreamdownProps["remarkPlugins"],
   rehypePlugins: [
     [rehypeKatex, { output: "html" }],
     rehypeSplitWordsIntoSpans,
@@ -56,7 +60,8 @@ export const humanMessagePlugins = {
     // Use remark-gfm without autolink literals by not including it
     // Only include math support for human messages
     [remarkMath, { singleDollarTextMath: true }],
-  ] as StreamdownProps["remarkPlugins"],
+    remarkRawHtmlAsText,
+  ] as unknown as StreamdownProps["remarkPlugins"],
   rehypePlugins: [
     [rehypeKatex, { output: "html" }],
   ] as StreamdownProps["rehypePlugins"],

@@ -1,4 +1,9 @@
 import type { SkillLocalDraft } from "@/components/workspace/skills/ai-create/skill-local-draft";
+import {
+  isValidServerSkillPath,
+  workspacePathToServerPath,
+  type ServerSkillPathOptions,
+} from "@/components/workspace/skills/ai-create/skill-local-draft";
 
 export type SkillDraftChangeType = "added" | "modified" | "deleted";
 
@@ -48,6 +53,50 @@ export function buildSkillDraftChanges(
       }
       return [];
     });
+}
+
+export interface SkillChangeWritePlan {
+  /** Changes whose server path the skill store accepts. */
+  writable: SkillDraftChange[];
+  /** Changes that must not reach the server (they would 400 one by one). */
+  skipped: SkillDraftChange[];
+  /** Server paths of {@link skipped}, for one actionable message. */
+  skippedServerPaths: string[];
+}
+
+/**
+ * Split changes into the writes the skill store accepts and the ones it rejects.
+ *
+ * Applying used to PUT file by file with no up-front check, so the first
+ * out-of-layout path (a probe or validation script the agent left in the skill
+ * root) aborted the loop after the earlier files were already committed, and
+ * every retry failed on the same path. Deletions are never filtered: they must
+ * keep behaving exactly as before.
+ */
+export function planSkillChangeWrites(
+  changes: SkillDraftChange[],
+  skillName: string,
+  options: ServerSkillPathOptions = {},
+): SkillChangeWritePlan {
+  const writable: SkillDraftChange[] = [];
+  const skipped: SkillDraftChange[] = [];
+  const skippedServerPaths: string[] = [];
+
+  for (const change of changes) {
+    if (change.type === "deleted") {
+      writable.push(change);
+      continue;
+    }
+    const serverPath = workspacePathToServerPath(change.path, skillName);
+    if (isValidServerSkillPath(serverPath, options)) {
+      writable.push(change);
+      continue;
+    }
+    skipped.push(change);
+    skippedServerPaths.push(serverPath);
+  }
+
+  return { writable, skipped, skippedServerPaths };
 }
 
 export function applySkillDraftChangeToBaseline(

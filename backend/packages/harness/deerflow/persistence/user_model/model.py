@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, Index, String, Text
+from sqlalchemy import Boolean, DateTime, Index, String, Text, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -28,8 +28,11 @@ class UserModelRow(Base):
     supports_thinking: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     supports_reasoning_effort: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Whether the model accepts image inputs directly. Off by default: a
-    # text-only model must not be handed images it would silently drop.
-    supports_vision: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # text-only model must not be handed images it would silently drop.  The
+    # server default mirrors the Alembic revision, so a database created from
+    # the metadata and a database migrated from the previous revision behave
+    # the same for rows that do not carry the column.
+    supports_vision: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     # JSON array of effort labels the target model accepts (e.g. ["low","medium","xhigh"]).
     # NULL means "not declared" and lets the factory fall back to protocol defaults.
     supported_reasoning_efforts: Mapped[str | None] = mapped_column(Text)

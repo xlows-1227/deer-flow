@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from deerflow.connectors.errors import (
+    ConnectorSqlCredentialTableError,
     ConnectorSqlDdlDisabledError,
     ConnectorSqlExecutableCommentError,
     ConnectorSqlFunctionNotAllowedError,
@@ -70,11 +71,43 @@ def test_information_schema_is_classified_as_system_catalog():
     assert result.requires_system_catalog is True
 
 
-@pytest.mark.parametrize("schema", ["mysql", "performance_schema", "pg_catalog"])
-def test_every_system_catalog_schema_is_classified(schema: str):
+@pytest.mark.parametrize("schema", ["information_schema", "pg_catalog"])
+def test_every_per_database_catalog_schema_is_classified(schema: str):
     result = _validate(f"SELECT * FROM {schema}.some_table")
 
     assert result.requires_system_catalog is True
+    assert result.server_metadata_tables == []
+
+
+@pytest.mark.parametrize("schema", ["mysql", "performance_schema", "sys"])
+def test_whole_server_metadata_schemas_are_classified_apart(schema: str):
+    result = _validate(f"SELECT * FROM {schema}.some_table")
+
+    assert result.server_metadata_tables == [f"{schema}.some_table"]
+    assert result.system_catalog_tables == []
+    assert result.business_tables == []
+    # The capability gate is the catalog capability, plus the business query
+    # capability because these schemas describe the server, not this database.
+    assert result.requires_system_catalog is True
+    assert result.requires_server_metadata is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM mysql.user",
+        "SELECT host, authentication_string FROM mysql.user",
+        "SELECT * FROM mysql.global_priv",
+        "SELECT * FROM pg_catalog.pg_authid",
+        "SELECT * FROM pg_catalog.pg_shadow",
+    ],
+)
+def test_credential_tables_are_rejected(sql: str):
+    with pytest.raises(ConnectorSqlCredentialTableError) as excinfo:
+        _validate(sql)
+
+    assert excinfo.value.code == "connector.sql.credential_table_denied"
+    assert excinfo.value.status_code == 400
 
 
 def test_case_and_backtick_variants_are_accepted():
@@ -146,6 +179,11 @@ def test_analyze_reports_business_and_system_tables_separately():
         ("SELECT * FROM t INTO OUTFILE '/tmp/x'", ConnectorSqlIntoFileError, "connector.sql.into_file"),
         ("SELECT * FROM t INTO DUMPFILE '/tmp/x'", ConnectorSqlIntoFileError, "connector.sql.into_file"),
         ("SELECT * FROM t FOR UPDATE", ConnectorSqlLockingError, "connector.sql.locking_not_allowed"),
+        # ``SELECT ... INTO <table>`` creates a table (PostgreSQL / T-SQL) or
+        # assigns a variable (MySQL). The AST keeps a ``Select`` root with an
+        # ``Into`` child, so the write has to be caught by the node name.
+        ("SELECT * INTO newtbl FROM t", ConnectorSqlWriteDisabledError, "connector.sql.write_disabled"),
+        ("SELECT a INTO @var FROM t", ConnectorSqlWriteDisabledError, "connector.sql.write_disabled"),
         ("SELECT * FROM t LOCK IN SHARE MODE", ConnectorSqlLockingError, "connector.sql.locking_not_allowed"),
         ("SELECT myfunc(a) FROM t", ConnectorSqlFunctionNotAllowedError, "connector.sql.function_not_allowed"),
         ("SELECT LOAD_FILE('/etc/passwd') FROM t", ConnectorSqlFunctionNotAllowedError, "connector.sql.function_not_allowed"),
@@ -169,6 +207,19 @@ def test_blocked_table_and_schema_policy_still_applies():
 
     with pytest.raises(ConnectorSqlSafetyError):
         _validate("SELECT * FROM other.table_name", allowed_schemas=["mart"])
+
+
+def test_empty_allowlist_is_a_deny_all_posture():
+    # An empty allowlist means "nothing is allowed"; it must never be read as
+    # "no restriction".
+    with pytest.raises(ConnectorSqlSafetyError):
+        _validate("SELECT * FROM hr.secrets", allowed_schemas=[])
+
+    with pytest.raises(ConnectorSqlSafetyError):
+        _validate("SELECT * FROM hr.secrets", allowed_tables=[])
+
+    # ``None`` keeps the dimension unconstrained.
+    assert _validate("SELECT * FROM hr.secrets", allowed_schemas=None, allowed_tables=None).tables == ["hr.secrets"]
 
 
 def test_mysql_optimizer_hints_are_stripped_before_parsing():
@@ -288,3 +339,28 @@ def test_allow_write_and_allow_ddl_switches_are_read_at_runtime():
         analyze_read_only_sql("UPDATE t SET a = 1", dialect="mysql", allow_write=False)
     with pytest.raises(ConnectorSqlDdlDisabledError):
         analyze_read_only_sql("DROP TABLE t", dialect="mysql", allow_ddl=False)
+
+
+def test_system_catalog_survives_a_business_schema_allowlist():
+    """The catalog has its own capability; a business schema allowlist must not lock it out."""
+    result = _validate(
+        "SELECT table_name FROM information_schema.columns",
+        allowed_schemas=["orders"],
+    )
+
+    assert result.system_catalog_tables == ["information_schema.columns"]
+    assert result.requires_system_catalog is True
+
+
+def test_a_business_schema_allowlist_still_blocks_another_schema():
+    with pytest.raises(ConnectorSqlSafetyError):
+        _validate("SELECT id FROM hr.secrets", allowed_schemas=["orders"])
+
+
+def test_a_blocked_table_wins_over_the_catalog_exemption():
+    with pytest.raises(ConnectorSqlSafetyError):
+        _validate(
+            "SELECT table_name FROM information_schema.columns",
+            allowed_schemas=["orders"],
+            blocked_tables=["information_schema.columns"],
+        )

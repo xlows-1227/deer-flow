@@ -6,7 +6,7 @@
 - 完成日期：2026-07-13
 - 优先级：P0
 - 对应 Spec：[`../design/2026-07-13-skill-execution-content-redaction-spec.md`](../design/2026-07-13-skill-execution-content-redaction-spec.md)
-- 代码审查：[`../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md`](../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md)
+- 代码审查：[`../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md`](../design/2026-07-13-skill-execution-content-redaction-code-review.md#red-v2)
 - ADR：`ADR-SSCR-001` 已由 Proposed 更新为 Accepted
 
 ## 结论
@@ -209,7 +209,7 @@ Spec 对 200 条普通分页响应的 p95 目标为不超过 10ms，本次基准
 
 ### 代码 Review 闭环（2026-07-13）
 
-复审结论见 [`../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md`](../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md)；初审问题清单见 [`../design/2026-07-13-skill-execution-content-redaction-code-review.md`](../design/2026-07-13-skill-execution-content-redaction-code-review.md)。
+复审结论见 [`../design/2026-07-13-skill-execution-content-redaction-code-review-v2.md`](../design/2026-07-13-skill-execution-content-redaction-code-review.md#red-v2)；初审问题清单见 [`../design/2026-07-13-skill-execution-content-redaction-code-review.md`](../design/2026-07-13-skill-execution-content-redaction-code-review.md#red-v1)。
 
 | ID | 严重度 | 处理结果 |
 |---|---|---|

@@ -86,6 +86,22 @@ def apply_logging_level(name: str | None) -> None:
             handler.setLevel(level)
 
 
+def apply_config_log_level(config: "AppConfig | None") -> None:
+    """Apply *config*'s ``log_level`` to the logging setup and remember it.
+
+    The level is only re-applied when it actually changed, so a hot reload of
+    an unrelated key never touches the logging setup.
+    """
+    global _applied_log_level
+    if config is None:
+        return
+    level = (config.log_level or "info").strip().lower()
+    if level == _applied_log_level:
+        return
+    apply_logging_level(level)
+    _applied_log_level = level
+
+
 class ModelDefaultsConfig(BaseModel):
     """Fallback output budget applied to per-user custom models.
 
@@ -378,6 +394,8 @@ class AppConfig(BaseModel):
 _app_config: AppConfig | None = None
 _app_config_path: Path | None = None
 _app_config_mtime: float | None = None
+# The ``log_level`` that is currently applied to the logging setup.
+_applied_log_level: str | None = None
 _app_config_is_custom = False
 _current_app_config: ContextVar[AppConfig | None] = ContextVar("deerflow_current_app_config", default=None)
 _current_app_config_stack: ContextVar[tuple[AppConfig | None, ...]] = ContextVar("deerflow_current_app_config_stack", default=())
@@ -432,6 +450,9 @@ def get_app_config() -> AppConfig:
                 current_mtime,
             )
         _load_and_cache_app_config(str(resolved_path))
+        # A hot reload has to carry the new log level into the running
+        # process, otherwise ``log_level`` only ever takes effect at startup.
+        apply_config_log_level(_app_config)
     return _app_config
 
 

@@ -14,7 +14,9 @@ from langgraph.config import get_config
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.display_markers import strip_display_tool_markers
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
+from deerflow.agents.middlewares.empty_assistant_guard import ai_message_has_payload
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 
 logger = logging.getLogger(__name__)
@@ -138,7 +140,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._partition_with_skill_rescue(messages, cutoff_index)
         messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
         self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
-        summary = self._create_summary(messages_to_summarize)
+        summary = self._create_summary(self._strip_display_markers(messages_to_summarize))
         new_messages = self._build_new_messages(summary)
 
         return {
@@ -164,7 +166,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         messages_to_summarize, preserved_messages = self._partition_with_skill_rescue(messages, cutoff_index)
         messages_to_summarize, preserved_messages = self._preserve_dynamic_context_reminders(messages_to_summarize, preserved_messages)
         self._fire_hooks(messages_to_summarize, preserved_messages, runtime)
-        summary = await self._acreate_summary(messages_to_summarize)
+        summary = await self._acreate_summary(self._strip_display_markers(messages_to_summarize))
         new_messages = self._build_new_messages(summary)
 
         return {
@@ -174,6 +176,28 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 *preserved_messages,
             ]
         }
+
+    @staticmethod
+    def _strip_display_markers(messages: list[AnyMessage]) -> list[AnyMessage]:
+        """Remove the display-only tool-call markers before summarizing.
+
+        The compaction call does not go through the request middleware, so a
+        marker that survived in the state would be summarized by the model and
+        echoed back into the summary.
+
+        An assistant message that carries nothing but a marker is dropped: it
+        was never an answer, so it must not reach the summarizer either.  Other
+        message types keep their text, because an empty human or tool message
+        is worse than a marked one.
+        """
+        cleaned: list[AnyMessage] = []
+        for message in messages:
+            stripped = strip_display_tool_markers(message, allow_empty=isinstance(message, AIMessage))
+            if isinstance(message, AIMessage) and not ai_message_has_payload(stripped):
+                logger.debug("Dropping a marker-only assistant message from the summarization input")
+                continue
+            cleaned.append(stripped)
+        return cleaned
 
     @override
     def _build_new_messages(self, summary: str) -> list[HumanMessage]:

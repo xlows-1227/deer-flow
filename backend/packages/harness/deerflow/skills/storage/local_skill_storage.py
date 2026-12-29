@@ -100,6 +100,10 @@ class LocalSkillStorage(SkillStorage):
         """Public owner lookup used by the background security rescan."""
         return read_custom_skill_owner(self.get_custom_skill_dir(self.validate_skill_name(name)))
 
+    def custom_skill_owner(self, skill_dir: Path) -> str | None:
+        """Owner metadata recorded for ``skill_dir``, ``None`` when it has none."""
+        return self._read_custom_skill_owner(skill_dir)
+
     def _can_access_custom_skill_dir(self, skill_dir: Path) -> bool:
         if not self._enforce_owner_isolation:
             return True
@@ -243,6 +247,10 @@ class LocalSkillStorage(SkillStorage):
         with tempfile.NamedTemporaryFile(
             "w",
             encoding="utf-8",
+            # Write the content byte for byte: the default text mode translates
+            # "\n" into the platform line ending, which turns content that
+            # already carries CRLF into "\r\r\n".
+            newline="",
             delete=False,
             dir=str(target.parent),
         ) as tmp_file:
@@ -392,7 +400,10 @@ class LocalSkillStorage(SkillStorage):
         self.ensure_custom_skill_is_editable(name)
         target = self.get_custom_skill_dir(name)
         if history_meta is not None:
-            prev_content = self.read_custom_skill(name)
+            # A directory without SKILL.md (an interrupted write or a leftover
+            # shadow of a built-in skill) still has to be deletable, so the
+            # previous body is only read when one exists.
+            prev_content = self.read_custom_skill(name) if self.custom_skill_exists(name) else None
             try:
                 self.append_history(name, {**history_meta, "prev_content": prev_content})
             except OSError as e:

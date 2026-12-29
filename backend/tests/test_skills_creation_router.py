@@ -17,11 +17,14 @@ def _make_client(
     monkeypatch,
     *,
     system_role: str = "user",
+    storage: LocalSkillStorage | None = None,
+    user_id=None,
 ) -> tuple[TestClient, LocalSkillStorage]:
     skills_root = tmp_path / "skills"
     (skills_root / "public").mkdir(parents=True)
     (skills_root / "custom").mkdir(parents=True)
-    storage = LocalSkillStorage(host_path=str(skills_root))
+    if storage is None:
+        storage = LocalSkillStorage(host_path=str(skills_root))
 
     async def allow_scan(*args, **kwargs):
         return ScanResult(decision="allow", reason="ok")
@@ -34,7 +37,7 @@ def _make_client(
             email="router-test@example.com",
             password_hash="x",
             system_role=system_role,  # type: ignore[arg-type]
-            id=uuid4(),
+            id=user_id if user_id is not None else uuid4(),
         )
 
     app = make_authed_test_app(user_factory=user_factory)
@@ -105,6 +108,56 @@ def test_create_custom_skill_rejects_existing_name(tmp_path, monkeypatch):
 
     assert response.status_code == 409
     assert "already exists" in response.json()["detail"]
+
+
+class _NoShares:
+    """Minimal stand-in for ``SkillShareRepository`` without a database."""
+
+    async def list_sharees_for_skill(self, name):
+        return []
+
+    async def list_shares_for_shared_user(self, user_id):
+        return []
+
+
+def test_create_custom_skill_may_override_a_builtin(tmp_path, monkeypatch):
+    """Customising a built-in is done by creating a custom skill with the same name.
+
+    The built-in copy stays untouched; the custom copy only replaces it for
+    its owner.
+    """
+    skills_root = tmp_path / "skills"
+    user_id = uuid4()
+    storage = LocalSkillStorage(host_path=str(skills_root), enforce_owner_isolation=True)
+    monkeypatch.setattr(storage, "_current_user_id", lambda: str(user_id))
+
+    client, storage = _make_client(tmp_path, monkeypatch, storage=storage, user_id=user_id)
+    # The share repository needs a live database; a stub that reports no
+    # shares keeps the create route usable without one.
+    client.app.dependency_overrides[skills_router.get_skill_share_repo] = lambda: _NoShares()
+
+    async def _no_user_index(user_ids):
+        return {}
+
+    # Resolving owner e-mail addresses needs the users table.
+    monkeypatch.setattr(skills_router, "_build_user_email_index", _no_user_index)
+    public_dir = skills_root / "public" / "deep-research"
+    public_dir.mkdir(parents=True, exist_ok=True)
+    built_in = public_dir / "SKILL.md"
+    built_in.write_text(_valid_skill_md("deep-research", "Built-in version"), encoding="utf-8")
+
+    response = client.post(
+        "/api/skills/custom",
+        json={
+            "name": "deep-research",
+            "description": "Customised version",
+            "content": _valid_skill_md("deep-research", "Customised version"),
+        },
+    )
+
+    assert response.status_code == 200
+    assert storage.get_custom_skill_file("deep-research").exists()
+    assert "Built-in version" in built_in.read_text(encoding="utf-8")
 
 
 def test_ai_draft_returns_model_generated_skill_markdown(tmp_path, monkeypatch):

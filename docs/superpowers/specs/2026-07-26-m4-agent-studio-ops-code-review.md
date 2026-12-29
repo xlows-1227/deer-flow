@@ -7,7 +7,7 @@
 
 - 设计文档：[2026-07-12-multi-tenant-agent-publishing-design.md](./2026-07-12-multi-tenant-agent-publishing-design.md)
 - 开发计划：[2026-07-12-multi-tenant-agent-publishing-dev-plan.md](../plans/2026-07-12-multi-tenant-agent-publishing-dev-plan.md)
-- 参考格式：[2026-07-12-m1-agent-control-plane-code-review.md](./2026-07-12-m1-agent-control-plane-code-review.md)
+- 参考格式：[2026-07-12-m1-agent-control-plane-code-review.md](2026-07-12-m1-agent-control-plane-review-log.md#m1-r1)
 
 **评审范围：**
 

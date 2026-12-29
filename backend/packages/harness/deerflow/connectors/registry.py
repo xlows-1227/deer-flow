@@ -11,6 +11,7 @@ from deerflow.connectors.schemas import (
     DATABASE_QUERY,
     DATABASE_QUERY_SYSTEM_CATALOG,
     DATABASE_SCHEMA_INSPECT,
+    DATABASE_TABLE_SAMPLE,
     ONEDATA_CALL_API,
     ONEDATA_GET_PARAMS,
     ONEDATA_LIST_APIS,
@@ -85,6 +86,22 @@ CAPABILITY_CATALOG: dict[str, ConnectorCapabilityDefinition] = {
         category="query",
         default_granted=True,
         risk="high",
+    ),
+    DATABASE_TABLE_SAMPLE: ConnectorCapabilityDefinition(
+        name=DATABASE_TABLE_SAMPLE,
+        display_name={
+            "zh-CN": "试看几行表数据",
+            "en-US": "Preview a few rows",
+        },
+        description={
+            "zh-CN": "只抽取单张表的少量样例行（只读，固定加 LIMIT）。它包含在“查业务数据”里，单独勾选时不会放开任意 SELECT。",
+            "en-US": "Pull a small sample of rows from one table (read-only, always LIMITed). It is covered by \"Query business data\"; granting it alone does not open arbitrary SELECTs.",
+        },
+        category="query",
+        # Deliberately not implied by ownership: the narrow capability must be
+        # granted on purpose when the goal is sampling only.
+        default_granted=False,
+        risk="medium",
     ),
     DATABASE_SCHEMA_INSPECT: ConnectorCapabilityDefinition(
         name=DATABASE_SCHEMA_INSPECT,
@@ -262,6 +279,7 @@ def _build_default_registry() -> ConnectorRegistry:
         CONNECTOR_LIST,
         DATABASE_QUERY,
         DATABASE_QUERY_SYSTEM_CATALOG,
+        DATABASE_TABLE_SAMPLE,
         DATABASE_SCHEMA_INSPECT,
         DATABASE_EXPORT_RESULT,
         DATABASE_CONNECT_TEST,
@@ -271,9 +289,10 @@ def _build_default_registry() -> ConnectorRegistry:
         "mode": "read_only",
         "allow_write": False,
         "allow_ddl": False,
-        "max_rows": 10000,
-        "statement_timeout_ms": 30000,
-        "allow_multi_statement": False,
+        # ``max_rows`` and ``statement_timeout_ms`` are owned by the
+        # platform-level policy (``connectors.default_policy.database``): the
+        # row/timeout ceilings are a deployment-wide knob, and a type-level
+        # default would cap a larger platform value again.
         "require_limit": True,
         "require_read_only_account": False,
     }

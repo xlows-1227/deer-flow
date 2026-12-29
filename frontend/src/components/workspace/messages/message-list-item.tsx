@@ -853,6 +853,41 @@ function ReferencedFileCard({ file }: { file: ReferencedFile }) {
 const MessageContent = memo(MessageContent_);
 
 /**
+ * Cheap signature of a message's rendered content.
+ *
+ * The SDK hands out a new object per event, so the reference comparison is
+ * usually enough.  A layer that mutates a message in place would slip past
+ * the reference check, though, and the memoised item would keep showing the
+ * old text.  The signature catches that case without comparing the content
+ * itself.
+ */
+function messageContentSignature(message: Message | undefined): string {
+  if (!message) return "";
+  // The SDK type is a union of message shapes, so the rendered fields are
+  // read through a loose view of the object.
+  const raw = message as unknown as {
+    content?: unknown;
+    tool_calls?: unknown;
+  };
+  const content = raw.content;
+  let length = 0;
+  if (typeof content === "string") {
+    length = content.length;
+  } else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === "string") {
+        length += part.length;
+      } else if (part && typeof part === "object" && "text" in part) {
+        const text = (part as { text?: unknown }).text;
+        if (typeof text === "string") length += text.length;
+      }
+    }
+  }
+  const toolCalls = Array.isArray(raw.tool_calls) ? raw.tool_calls.length : 0;
+  return `${length}:${toolCalls}`;
+}
+
+/**
  * 流式回复时每个 token 都会触发一次父级重渲染；只有正在增长的那条消息
  * 需要更新。`message` 引用来自 SDK（每个事件生成新对象），因此按引用比较
  * 就足以让其余历史消息跳过整棵子树（Markdown / 工具卡片 / 复制按钮）。
@@ -861,9 +896,13 @@ function areMessageListItemPropsEqual(
   prev: MessageListItemProps,
   next: MessageListItemProps,
 ): boolean {
+  if (prev.message !== next.message) return false;
+  // 引用相同但内容被就地改写时，仍然要重绘。
+  if (messageContentSignature(prev.message) !== messageContentSignature(next.message)) {
+    return false;
+  }
   return (
     prev.className === next.className &&
-    prev.message === next.message &&
     prev.isLoading === next.isLoading &&
     prev.isStreaming === next.isStreaming &&
     prev.threadId === next.threadId &&

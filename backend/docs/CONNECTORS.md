@@ -38,12 +38,12 @@ Notes:
 
 - `database.query` and `database.schema.inspect` still exist, so existing grants
   and Skills keep working.
-- `database.table.sample` was retired as a standalone capability.
-  `sample_database_table` is just `SELECT * FROM schema.table LIMIT n` with
-  identifier checks, so it is authorized and audited as `database.query`
-  (`capability_matches` in `deerflow/connectors/schemas.py`). Grants, drafts, and
-  Release snapshots that still name `database.table.sample` are treated as
-  `database.query`, so old Releases keep running.
+- `database.table.sample` stays a narrow capability of its own: it authorizes
+  sampling a table (`sample_database_table` is a `SELECT * FROM schema.table
+  LIMIT n` with identifier checks) and nothing else. A `database.query` grant
+  covers it, so existing grants and Skills keep working; a grant that names
+  only `database.table.sample` does **not** authorize an arbitrary business
+  data `SELECT` (`capability_covers` in `deerflow/connectors/schemas.py`).
 - A query that references only system catalogs needs
   `database.query.system_catalog`; a query that references business tables needs
   `database.query`. A query that touches both needs both.
@@ -213,7 +213,7 @@ When `connectors.enabled` is true, DeerFlow exposes:
 
 These tools return only safe summaries and structured results. They never return host details, usernames, passwords, tokens, or full connection URLs.
 
-`call_connector_action` is the generic extension point for future connector categories. It still goes through connector grants, policy merge, secret resolution, adapter execution, and audit logging. Database query/schema-inspect capabilities are automatically routed back through the dedicated database safety paths. The capability must be declared by the connector type; arbitrary caller-supplied capability strings are rejected, and `connector.action.generic` requires an explicit grant. A legacy `database.table.sample` call is accepted and routed to `sample_database_table`, which authorizes `database.query`.
+`call_connector_action` is the generic extension point for future connector categories. It still goes through connector grants, policy merge, secret resolution, adapter execution, and audit logging. Database query/schema-inspect capabilities are automatically routed back through the dedicated database safety paths. The capability must be declared by the connector type; arbitrary caller-supplied capability strings are rejected, and `connector.action.generic` requires an explicit grant. A legacy `database.table.sample` call is accepted and routed to `sample_database_table`, which authorizes the narrow `database.table.sample` capability.
 
 ## SQL Safety
 
@@ -312,7 +312,9 @@ does not block queries or saving.
 
 `test()` reports:
 
-- `read_only_enforcement`: `session_transaction` or `statement_only`;
+- `read_only_enforcement`: `session_transaction` (the engine supports a
+  transaction-level read-only mode) or `account_privileges` (the account itself
+  is the only guarantee);
 - `read_only_enforced`: `true` when a transaction-level guarantee was verified,
   `false` when it failed, `null` when the engine has no transaction-level
   guarantee and `require_read_only_account` is off;

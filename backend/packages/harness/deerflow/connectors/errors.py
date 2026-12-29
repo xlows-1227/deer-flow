@@ -79,6 +79,12 @@ class ConnectorSqlFunctionNotAllowedError(ConnectorSqlSafetyError):
     code = "connector.sql.function_not_allowed"
 
 
+class ConnectorSqlCredentialTableError(ConnectorSqlSafetyError):
+    """The statement reads a system table that stores credentials or hashes."""
+
+    code = "connector.sql.credential_table_denied"
+
+
 class ConnectorSqlReadOnlySessionError(ConnectorSqlSafetyError):
     """The session/transaction could not be made read-only, so execution is denied."""
 

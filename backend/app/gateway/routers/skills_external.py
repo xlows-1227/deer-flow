@@ -252,48 +252,55 @@ def _same_user_id(left: str | None, right: str | None) -> bool:
     return bool(left and right and left.casefold() == right.casefold())
 
 
+def _skill_visible_to(
+    skill: Skill,
+    *,
+    user_uuid: str | None,
+    shared_names: set[str],
+) -> bool:
+    """Whether the caller identified by *user_uuid* may see *skill*.
+
+    Public skills are visible to everybody.  A custom skill is visible to its
+    owner and to the users it was shared with.  A custom copy that carries the
+    name of a built-in skill therefore hides the built-in one from exactly
+    those two groups — every other caller keeps seeing the built-in skill.
+    """
+    if skill.category == SkillCategory.PUBLIC:
+        return True
+    owner_id = _read_custom_skill_owner_id(skill.skill_dir)
+    if _same_user_id(owner_id, user_uuid):
+        return True
+    return skill.name in shared_names
+
+
 async def _filter_skills_for_psid(psid: str) -> list[Skill]:
     user_uuid = await _resolve_user_uuid(psid)
     storage = _get_storage_no_isolation()
-    all_skills = storage.load_skills(enabled_only=True)
 
     # Fetch skill grants shared with this user (owner-consistency verified).
     shared_names: set[str] = set()
     if user_uuid:
         shared_names = await _get_shared_skill_names(user_uuid)
 
-    visible: list[Skill] = []
-    for skill in all_skills:
-        if skill.category == SkillCategory.PUBLIC:
-            visible.append(skill)
-        elif skill.category == SkillCategory.CUSTOM:
-            owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-            if _same_user_id(owner_id, user_uuid):
-                visible.append(skill)
-            elif skill.name in shared_names:
-                visible.append(skill)
-    return visible
+    return storage.load_skills_for_caller(
+        is_visible=lambda skill: _skill_visible_to(skill, user_uuid=user_uuid, shared_names=shared_names),
+        enabled_only=True,
+    )
 
 
 async def _skill_accessible_to_psid(skill_id: str, psid: str) -> Skill | None:
     user_uuid = await _resolve_user_uuid(psid)
     storage = _get_storage_no_isolation()
-    all_skills = storage.load_skills(enabled_only=True)
-    skill = next((s for s in all_skills if s.name == skill_id), None)
-    if skill is None:
-        return None
-    if skill.category == SkillCategory.PUBLIC:
-        return skill
-    # Custom skill: check ownership
-    owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-    if _same_user_id(owner_id, user_uuid):
-        return skill
-    # Check if genuinely shared with this user (owner-consistency verified)
+
+    shared_names: set[str] = set()
     if user_uuid:
         shared_names = await _get_shared_skill_names(user_uuid)
-        if skill_id in shared_names:
-            return skill
-    return None
+
+    all_skills = storage.load_skills_for_caller(
+        is_visible=lambda skill: _skill_visible_to(skill, user_uuid=user_uuid, shared_names=shared_names),
+        enabled_only=True,
+    )
+    return next((s for s in all_skills if s.name == skill_id), None)
 
 
 async def _is_skill_owned_by_psid(skill_id: str, psid: str) -> bool:
@@ -302,12 +309,16 @@ async def _is_skill_owned_by_psid(skill_id: str, psid: str) -> bool:
     if not user_uuid:
         return False
     storage = _get_storage_no_isolation()
-    all_skills = storage.load_skills(enabled_only=True)
-    skill = next((s for s in all_skills if s.name == skill_id), None)
-    if skill is None or skill.category != SkillCategory.CUSTOM:
-        return False
-    owner_id = _read_custom_skill_owner_id(skill.skill_dir)
-    return _same_user_id(owner_id, user_uuid)
+    # Look at every copy: the custom copy is the one that can be owned, and it
+    # may be shadowed by (or shadow) a public skill carrying the same name.
+    candidates = storage.load_skill_candidates()
+    for skill in candidates.get(skill_id, []):
+        if skill.category != SkillCategory.CUSTOM:
+            continue
+        owner_id = _read_custom_skill_owner_id(skill.skill_dir)
+        if _same_user_id(owner_id, user_uuid):
+            return True
+    return False
 
 
 def _get_request_id(request: Request) -> str | None:
