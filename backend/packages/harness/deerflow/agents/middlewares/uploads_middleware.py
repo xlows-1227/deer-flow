@@ -9,7 +9,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
 
-from deerflow.config.paths import Paths, get_paths
+from deerflow.config.paths import VIEWABLE_IMAGE_EXTENSIONS, Paths, get_paths
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.file_conversion import extract_outline
 
@@ -17,6 +17,18 @@ logger = logging.getLogger(__name__)
 
 
 _OUTLINE_PREVIEW_LINES = 5
+
+# Image uploads never get a sibling ``.md``, so the document-oriented `grep`
+# hint would send the model down a dead end. ``VIEWABLE_IMAGE_EXTENSIONS`` is
+# what `view_image` decodes directly; gif/bmp are still images but have to be
+# re-encoded by the `image-reading` skill first.
+_IMAGE_UPLOAD_EXTENSIONS = VIEWABLE_IMAGE_EXTENSIONS | {".bmp", ".gif"}
+
+
+def _is_image_upload(file: dict) -> bool:
+    """True when this upload entry is an image rather than a document."""
+    suffix = (file.get("extension") or Path(file.get("filename") or "").suffix).lower()
+    return suffix in _IMAGE_UPLOAD_EXTENSIONS
 
 
 def _extract_outline_for_file(file_path: Path) -> tuple[list[dict], list[str]]:
@@ -89,7 +101,10 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         lines.append(f"- {file['filename']} ({size_str})")
         lines.append(f"  Path: {file['path']}")
         outline = file.get("outline") or []
-        if outline:
+        if _is_image_upload(file):
+            lines.append("  This is an image file — read it with your image-reading capability (`view_image`, or the `image-reading` skill), not `grep` / `read_file`.")
+            lines.append("    The question is about what is inside the image: once you have read it, answer that question rather than only describing the image.")
+        elif outline:
             truncated = outline[-1].get("truncated", False)
             visible = [e for e in outline if not e.get("truncated")]
             lines.append("  Document outline (use `read_file` with line ranges to read sections):")
@@ -141,6 +156,8 @@ class UploadsMiddleware(AgentMiddleware[UploadsMiddlewareState]):
         lines.append("  (e.g. `grep(pattern='revenue', path='/mnt/user-data/uploads/')`).")
         lines.append("- Use `glob` to find files by name pattern")
         lines.append("  (e.g. `glob(pattern='**/*.md', path='/mnt/user-data/uploads/')`).")
+        if any(_is_image_upload(file) for file in (*new_files, *historical_files)):
+            lines.append("- For image files, use `view_image` (or the `image-reading` skill) instead of `read_file` / `grep`.")
         lines.append("- Only fall back to web search if the file content is clearly insufficient to answer the question.")
         lines.append("</uploaded_files>")
 

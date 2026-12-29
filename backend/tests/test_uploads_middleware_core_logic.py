@@ -10,6 +10,7 @@ Covers:
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from deerflow.agents.middlewares.uploads_middleware import UploadsMiddleware
@@ -153,7 +154,12 @@ class TestFilesFromKwargs:
 
 class TestCreateFilesMessage:
     def _new_file(self, filename="notes.txt", size=1024):
-        return {"filename": filename, "size": size, "path": f"/mnt/user-data/uploads/{filename}"}
+        return {
+            "filename": filename,
+            "size": size,
+            "path": f"/mnt/user-data/uploads/{filename}",
+            "extension": Path(filename).suffix,
+        }
 
     def test_new_files_section_always_present(self, tmp_path):
         mw = _middleware(tmp_path)
@@ -196,6 +202,94 @@ class TestCreateFilesMessage:
         assert "(empty)" in msg
         assert "<uploaded_files>" in msg
         assert "</uploaded_files>" in msg
+
+
+# ---------------------------------------------------------------------------
+# Image entries
+# ---------------------------------------------------------------------------
+
+
+class TestImageEntries:
+    """Image uploads must be routed to image-reading, never to grep / read_file."""
+
+    def _new_file(self, filename="notes.txt", size=1024):
+        return {
+            "filename": filename,
+            "size": size,
+            "path": f"/mnt/user-data/uploads/{filename}",
+            "extension": Path(filename).suffix,
+        }
+
+    def _entry(self, mw: UploadsMiddleware, filename: str, size: int = 2048) -> str:
+        lines: list[str] = []
+        mw._format_file_entry(
+            {
+                "filename": filename,
+                "size": size,
+                "path": f"/mnt/user-data/uploads/{filename}",
+                "extension": Path(filename).suffix,
+            },
+            lines,
+        )
+        return "\n".join(lines)
+
+    @pytest.mark.parametrize(
+        "filename",
+        ["chart.png", "photo.jpg", "pic.jpeg", "shot.webp", "anim.gif", "scan.bmp", "UPPER.PNG"],
+    )
+    def test_image_entry_points_at_image_reading(self, tmp_path, filename):
+        entry = self._entry(_middleware(tmp_path), filename)
+        assert "view_image" in entry
+        assert "image-reading" in entry
+        assert "not `grep` / `read_file`" in entry
+        assert "answer that question rather than only describing the image" in entry
+        # Document-oriented guidance must not be attached to an image entry
+        assert "Use `grep` to search for keywords" not in entry
+        assert "Document outline" not in entry
+        assert "No structural headings detected" not in entry
+
+    def test_document_entry_keeps_grep_guidance(self, tmp_path):
+        entry = self._entry(_middleware(tmp_path), "data.csv")
+        assert "Use `grep` to search for keywords" in entry
+        assert "view_image" not in entry
+
+    def test_document_entry_with_outline_keeps_read_file_guidance(self, tmp_path):
+        mw = _middleware(tmp_path)
+        lines: list[str] = []
+        mw._format_file_entry(
+            {
+                "filename": "report.pdf",
+                "size": 2048,
+                "path": "/mnt/user-data/uploads/report.pdf",
+                "extension": ".pdf",
+                "outline": [{"title": "Intro", "line": 1}],
+            },
+            lines,
+        )
+        entry = "\n".join(lines)
+        assert "Document outline (use `read_file` with line ranges to read sections):" in entry
+        assert "view_image" not in entry
+
+    def test_mixed_upload_keeps_both_guidance(self, tmp_path):
+        """A document must keep its grep hint even when an image is uploaded alongside it."""
+        mw = _middleware(tmp_path)
+        msg = mw._create_files_message(
+            [
+                {"filename": "chart.png", "size": 2048, "path": "/mnt/user-data/uploads/chart.png", "extension": ".png"},
+                {"filename": "data.csv", "size": 2048, "path": "/mnt/user-data/uploads/data.csv", "extension": ".csv"},
+            ],
+            [],
+        )
+        assert "image-reading" in msg
+        assert "For image files, use `view_image` (or the `image-reading` skill) instead of `read_file` / `grep`." in msg
+        # The document entry still carries its own document-oriented hint
+        assert "Use `grep` to search for keywords" in msg[msg.index("data.csv") :]
+
+    def test_document_only_message_has_no_image_hint(self, tmp_path):
+        mw = _middleware(tmp_path)
+        msg = mw._create_files_message([self._new_file()], [])
+        assert "For image files" not in msg
+        assert "view_image" not in msg
 
 
 # ---------------------------------------------------------------------------
@@ -472,3 +566,27 @@ class TestBeforeAgent:
         content = result["messages"][-1].content
         assert "Document outline" not in content
         assert "grep" in content
+
+    def test_mixed_image_and_document_upload(self, tmp_path):
+        """Image + document in one message: both hints present, image hint wins for the image."""
+        mw = _middleware(tmp_path)
+        uploads_dir = _uploads_dir(tmp_path)
+        (uploads_dir / "chart.png").write_bytes(b"\x89PNG fake")
+        (uploads_dir / "data.csv").write_bytes(b"a,b\n")
+
+        msg = _human(
+            "what does this show?",
+            files=[
+                {"filename": "chart.png", "size": 10, "path": "/mnt/user-data/uploads/chart.png"},
+                {"filename": "data.csv", "size": 4, "path": "/mnt/user-data/uploads/data.csv"},
+            ],
+        )
+        result = mw.before_agent(self._state(msg), _runtime())
+
+        assert result is not None
+        content = result["messages"][-1].content
+        assert "image-reading" in content
+        assert "For image files, use `view_image`" in content
+        # The document entry keeps its own document-oriented hint
+        assert "Use `grep` to search for keywords" in content[content.index("data.csv") :]
+        assert "what does this show?" in content
