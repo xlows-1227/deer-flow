@@ -33,7 +33,24 @@ _RUN_BODY_ENVELOPE_ALLOWANCE = 64 * 1024
 _RUN_PATH_RE = re.compile(
     r"^/api/v1/agents/[^/]+/conversations/[^/]+/runs(?:/wait|/stream)?/?$"
 )
-_UPLOAD_PATH_SUFFIX = "/uploads"
+
+# Upload routes whose body policy lives inside the route: ``skills.MAX_SKILL_
+# ARCHIVE_UPLOAD_BYTES`` and ``files.MAX_UPLOAD_BYTES`` count the bytes while
+# streaming them to disk and answer their own 413, while ``uploads.*`` governs
+# the per-thread image/file routes. The gateway must not pre-empt them with the
+# prompt-only ceiling. Explicit patterns (never an ``endswith("/upload")`` test)
+# keep every other route on the default.
+#
+# Maintenance: a new upload route must be added to this table *and* to the
+# parametrized matrix in ``backend/tests/test_external_api_audit.py`` in the
+# same change, otherwise it silently inherits the 256 KiB prompt ceiling.
+_UPLOAD_ROUTE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^/api/skills/upload/?$"),
+    re.compile(r"^/api/skills/custom/[^/]+/upload/?$"),
+    re.compile(r"^/api/files/upload/?$"),
+    re.compile(r"^/api/threads/[^/]+/uploads/?$"),
+    re.compile(r"^/api/v1/agents/[^/]+/conversations/[^/]+/uploads/?$"),
+)
 
 # Column widths of ``external_api_audit_logs``. Every value is clamped before it
 # reaches the repository: PostgreSQL rejects an over-long varchar and the audit
@@ -60,8 +77,8 @@ _AUDIT_COLUMN_WIDTHS: dict[str, int] = {
 
 
 def _is_upload_path(path: str) -> bool:
-    """Multipart upload routes are bounded by ``uploads.*``, not by this cap."""
-    return path.rstrip("/").endswith(_UPLOAD_PATH_SUFFIX)
+    """Upload routes are bounded by their own archive/``uploads.*`` ceiling."""
+    return any(pattern.match(path) for pattern in _UPLOAD_ROUTE_PATTERNS)
 
 
 def _is_run_path(path: str) -> bool:
@@ -71,9 +88,11 @@ def _is_run_path(path: str) -> bool:
 def request_body_limit(path: str) -> int | None:
     """Return the body ceiling for *path*, or ``None`` when uncapped here.
 
-    * ``/uploads`` -> ``None``: multipart uploads are governed by
-      ``uploads.max_file_size`` / ``uploads.max_total_size`` inside the route,
-      so a 256 KB pre-check would reject every real image.
+    * upload routes (``_UPLOAD_ROUTE_PATTERNS``) -> ``None``: the archive and
+      file handlers count the bytes themselves while streaming to disk
+      (``skills.MAX_SKILL_ARCHIVE_UPLOAD_BYTES``, ``files.MAX_UPLOAD_BYTES``,
+      ``uploads.max_file_size``), so a 256 KB pre-check would reject every real
+      attachment or skill package.
     * run routes -> the per-message byte bound of the public API (+ envelope
       allowance).  That bound *is* ``public_api.total_bytes``: a run request
       may inline several large images (the configured budget allows eight
@@ -134,6 +153,20 @@ def _bounded_audit_payload(values: dict[str, Any]) -> dict[str, Any]:
     return bounded
 
 
+def _request_too_large_payload(limit: int, request_id: str | None) -> dict[str, Any]:
+    """413 body for both body-ceiling checks.
+
+    ``detail.message`` is what the browser clients read (``frontend/src/core/
+    skills/api.ts`` reads ``errorData.detail``), while ``error`` keeps the
+    documented External API envelope. Both carry the same content.
+    """
+    message = f"请求体超过网关限制，上限 {limit} 字节"
+    detail: dict[str, Any] = {"code": "request_too_large", "message": message}
+    if request_id:
+        detail["request_id"] = request_id
+    return {"error": dict(detail), "detail": detail}
+
+
 class _RequestBodyLimitMiddleware:
     """Stop oversized bodies on the ASGI ``receive`` channel.
 
@@ -179,13 +212,7 @@ class _RequestBodyLimitMiddleware:
                 limit,
             )
             request_id = (scope.get("state") or {}).get("request_id")
-            body = {
-                "error": {
-                    "code": "request_too_large",
-                    "message": f"Request body exceeds the {limit} byte limit.",
-                    **({"request_id": request_id} if request_id else {}),
-                }
-            }
+            body = _request_too_large_payload(limit, request_id)
             await send(
                 {
                     "type": "http.response.start",
@@ -246,13 +273,7 @@ class ExternalAuditMiddleware(BaseHTTPMiddleware):
         ):
             response = JSONResponse(
                 status_code=413,
-                content={
-                    "error": {
-                        "code": "request_too_large",
-                        "message": f"Request body exceeds the {body_limit} byte limit.",
-                        "request_id": request_id,
-                    }
-                },
+                content=_request_too_large_payload(body_limit, request_id),
             )
         else:
             try:

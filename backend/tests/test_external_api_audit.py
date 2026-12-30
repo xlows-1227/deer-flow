@@ -1,6 +1,9 @@
 import hashlib
+import io
+import zipfile
 
-from fastapi import FastAPI
+import pytest
+from fastapi import FastAPI, File, UploadFile
 from starlette.testclient import TestClient
 
 from app.gateway.external.agent_auth import AgentAPIAuthMiddleware
@@ -96,6 +99,12 @@ def test_oversized_external_request_is_rejected_before_route():
 
     assert response.status_code == 413
     assert response.json()["error"]["code"] == "request_too_large"
+    # The browser clients read ``detail.message``; the ``error`` envelope stays
+    # for the documented External API contract. Both must be present.
+    detail = response.json()["detail"]
+    assert detail["code"] == "request_too_large"
+    assert "请求体超过网关限制" in detail["message"]
+    assert str(256 * 1024) in detail["message"]
     assert repository.rows[0]["status_code"] == 413
 
 
@@ -285,3 +294,153 @@ def test_run_route_body_limit_is_not_clamped_to_a_second_constant(monkeypatch) -
 
     run_limit = audit.request_body_limit("/api/v1/agents/pa_1/conversations/c_1/runs/wait")
     assert run_limit == 120_000_000 + audit._RUN_BODY_ENVELOPE_ALLOWANCE
+
+
+def _oversized_zip(prefix: str = "skill") -> bytes:
+    """A real ~400 KiB archive: one stored member, well past the 256 KiB cap."""
+    buffer = io.BytesIO()
+    payload = bytes(index % 251 for index in range(400 * 1024))
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr(f"{prefix}/SKILL.md", payload)
+    return buffer.getvalue()
+
+
+# Every route in ``audit._UPLOAD_ROUTE_PATTERNS`` that accepts a multipart body.
+# A new upload route must be added here and in the exemption table together,
+# otherwise this matrix silently stops protecting it.
+_UPLOAD_ROUTE_MATRIX = [
+    ("/api/skills/upload", "file", "quality-recognition-fixed.zip"),
+    ("/api/skills/custom/quality-recognition/upload", "files", "references/notes.md"),
+    ("/api/files/upload", "files", "report.zip"),
+]
+
+
+@pytest.mark.parametrize(("path", "field", "filename"), _UPLOAD_ROUTE_MATRIX)
+def test_upload_route_matrix_accepts_a_body_over_the_prompt_ceiling(path: str, field: str, filename: str) -> None:
+    """A >256 KiB multipart body must reach every exempt upload route."""
+    app = FastAPI()
+    app.state.external_audit_repo = AuditRepo()
+    app.add_middleware(ExternalAuditMiddleware)
+    seen: list[int] = []
+
+    if field == "file":
+
+        async def single_file_handler(file: UploadFile = File(...)):
+            seen.append(len(await file.read()))
+            return {"ok": True}
+
+        handler = single_file_handler
+    else:
+
+        async def multi_file_handler(files: list[UploadFile] = File(...)):
+            total = 0
+            for upload in files:
+                total += len(await upload.read())
+            seen.append(total)
+            return {"ok": True}
+
+        handler = multi_file_handler
+
+    app.add_api_route(path, handler, methods=["POST"])
+
+    archive = _oversized_zip()
+    assert len(archive) > 256 * 1024
+
+    response = TestClient(app).post(
+        path,
+        files={field: (filename, archive, "application/zip")},
+        data={"folder_path": ""} if field == "files" else None,
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen == [len(archive)]
+
+
+def test_upload_route_query_string_does_not_lose_the_exemption() -> None:
+    """``scope["path"]`` excludes the query, so ``?token=...`` must not re-cap."""
+    app = FastAPI()
+    app.state.external_audit_repo = AuditRepo()
+    app.add_middleware(ExternalAuditMiddleware)
+    seen: list[int] = []
+
+    @app.post("/api/skills/upload")
+    async def upload_route(file: UploadFile = File(...)):
+        seen.append(len(await file.read()))
+        return {"ok": True}
+
+    archive = _oversized_zip()
+
+    response = TestClient(app).post(
+        "/api/skills/upload?token=abc",
+        files={"file": ("archive.zip", archive, "application/zip")},
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen == [len(archive)]
+
+
+def test_upload_exemption_table_is_explicit_and_does_not_leak() -> None:
+    """Only the enumerated upload routes are uncapped; look-alikes stay capped."""
+    from app.gateway.external import audit
+
+    for path in (
+        "/api/skills/upload",
+        "/api/skills/upload/",
+        "/api/skills/custom/quality-recognition/upload",
+        "/api/files/upload",
+        "/api/files/upload/",
+        "/api/threads/t_1/uploads",
+        "/api/v1/agents/pa_1/conversations/c_1/uploads",
+    ):
+        assert audit.request_body_limit(path) is None, path
+
+    for path in (
+        # Sibling names that only share a prefix.
+        "/api/skills/upload-archive",
+        "/api/skills/custom/quality-recognition/uploads",
+        "/api/files/upload/all",
+        "/api/skills",
+        "/api/v1/external/prompt",
+        "/api/v1/agents/pa_1/conversations",
+        # Sub-paths below an exempt route (the patterns are not ``startswith``).
+        "/api/skills/upload/extra",
+        "/api/skills/custom/quality-recognition/upload/extra",
+        "/api/files/upload/extra",
+        # Dot segments and encoded separators must fail closed.
+        "/api/skills/upload/../..",
+        "/api/skills/upload/..;/..",
+        "/api/skills/upload%2Fextra",
+    ):
+        assert audit.request_body_limit(path) == audit._MAX_REQUEST_BYTES, path
+
+
+def test_managed_json_route_still_rejects_a_body_over_the_ceiling() -> None:
+    """The exemption must not widen the guard for ordinary managed routes."""
+    app = FastAPI()
+    app.state.external_audit_repo = AuditRepo()
+    app.add_middleware(ExternalAuditMiddleware)
+
+    @app.post("/api/v1/external/test")
+    async def managed_route(payload: dict):
+        raise AssertionError("route must not execute")
+
+    oversized = _oversized_zip()
+
+    declared = TestClient(app).post(
+        "/api/v1/external/test",
+        headers={"Content-Type": "application/json"},
+        content=oversized,
+    )
+    assert declared.status_code == 413
+    assert declared.json()["detail"]["message"].startswith("请求体超过网关限制")
+
+    def chunked_body():
+        yield oversized
+
+    streamed = TestClient(app).post(
+        "/api/v1/external/test",
+        headers={"Content-Type": "application/json"},
+        content=chunked_body(),
+    )
+    assert streamed.status_code == 413
+    assert str(256 * 1024) in streamed.json()["detail"]["message"]
